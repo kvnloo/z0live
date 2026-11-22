@@ -61,6 +61,10 @@ transport_bench/10 (track F4j): measurement and schedules unchanged.
 transport_bench/11 (track F4l): measurement and schedules unchanged.
   --hybrid-gap-hold MS  (with --hybrid) sets Z0LIVE_UPLINK_HYBRID_GAP_HOLD_MS (one-shot park-exit gap hold; 0 = off).
                config.jitter_buffer[] adds gap_hold_ms and gap_holds (holds armed during the run).
+transport_bench/12 (track F4l-r2): measurement and schedules unchanged. Bug fix: config.jitter_buffer[] policy counters
+               (delay_end_ms, delay_raises, gap_holds) are now sampled at the END of the scored window (/11 sampled them
+               after warmup, before the window, so gap_holds always read 0). Window-start values are kept as
+               delay_window_start_ms, delay_raises_window_start, gap_holds_window_start.
 """
 from __future__ import annotations
 
@@ -79,7 +83,7 @@ import wave
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "transport_bench/11"
+VERSION = "transport_bench/12"
 NS = time.perf_counter_ns
 HERE = Path(__file__).resolve().parent
 ADAPTER_DIR = HERE.parent
@@ -814,6 +818,28 @@ def analyse(p: Probe, w: dict, t_lo: int, t_hi: int, wall_s: float, cpu_s: float
     return out
 
 
+def jb_info(jbs, start=None) -> list[dict]:
+    """config.jitter_buffer[]: buffer type/knobs plus policy counters. With start (the window-start snapshot), the
+    counters are this (end-of-window) sample and the start values are kept as *_window_start (transport_bench/12)."""
+    out = []
+    for k, j in enumerate(jbs):
+        pol = getattr(j, "policy", None)
+        d = {"type": type(j).__name__, "prefetch": j._prefetch, "capacity": j.capacity,
+             "guard": bool(getattr(j, "guard", False)), "paced": bool(getattr(j, "paced", False)),
+             "hybrid": bool(getattr(j, "hybrid", False)), "slack_ms": getattr(j, "slack_ms", None),
+             "delay_ms": getattr(j, "delay_ms", None),
+             "delay_end_ms": getattr(pol, "delay", None),
+             "delay_raises": getattr(pol, "raises", None),
+             "gap_hold_ms": getattr(j, "gap_hold_ms", None),
+             "gap_holds": getattr(pol, "holds", None)}
+        if start is not None:
+            s = start[k]
+            d.update({"delay_window_start_ms": s["delay_end_ms"], "delay_raises_window_start": s["delay_raises"],
+                      "gap_holds_window_start": s["gap_holds"]})
+        out.append(d)
+    return out
+
+
 async def adapter(args):
     os.environ.update({"HERMES_VOICE_ENGINE": "grok", "HERMES_MOBILE_VOICE_LANES": "0", "HERMES_MOBILE_VOICE_CHAT": "0",
                        "VOICE_WARM_HAIKU": "0", "HERMES_VOICE_HANDOFF": "off",
@@ -888,21 +914,14 @@ async def adapter(args):
                 await asyncio.sleep(0.05)
         await asyncio.sleep(args.warmup + args.reply_delay)
         jbs = [t.receiver._RTCRtpReceiver__jitter_buffer for t in call.mobile.getTransceivers() if t.kind == "audio"]
-        jb_info = [{"type": type(j).__name__, "prefetch": j._prefetch, "capacity": j.capacity,
-                    "guard": bool(getattr(j, "guard", False)), "paced": bool(getattr(j, "paced", False)),
-                    "hybrid": bool(getattr(j, "hybrid", False)), "slack_ms": getattr(j, "slack_ms", None),
-                    "delay_ms": getattr(j, "delay_ms", None),
-                    "delay_end_ms": getattr(getattr(j, "policy", None), "delay", None),
-                    "delay_raises": getattr(getattr(j, "policy", None), "raises", None),
-                    "gap_hold_ms": getattr(j, "gap_hold_ms", None),
-                    "gap_holds": getattr(getattr(j, "policy", None), "holds", None)}
-                   for j in jbs]
+        jb_start = jb_info(jbs)  # window start (after warmup); counters re-sampled at the end of the window below
         pilot = list(getattr(call, "uplink_jitter", []))
         c0 = [dict(j.counts) for j in pilot]
         mono_off = NS() - int(time.monotonic() * 1e9)
         ru0, t_lo = resource.getrusage(resource.RUSAGE_SELF), NS()
         await asyncio.sleep(args.seconds)
         ru1, t_hi = resource.getrusage(resource.RUSAGE_SELF), NS()
+        jb_end = jb_info(jbs, jb_start)  # transport_bench/12: policy counters at the END of the scored window
         c1 = [dict(j.counts) for j in pilot]
         cpu = (ru1.ru_utime + ru1.ru_stime) - (ru0.ru_utime + ru0.ru_stime)
         await asyncio.sleep(0.5)  # let in-flight frames of the window land
@@ -918,7 +937,7 @@ async def adapter(args):
     res["config"] = {"seconds": args.seconds, "warmup": args.warmup, "reply_chunk_ms": args.reply_chunk_ms,
                      "hops": args.hops, "qos": args.qos, "python": sys.version.split()[0], "engine": "grok", "frame_ms": 20,
                      "condition": args.condition, "seed": args.seed, "shaper": CONDITIONS[args.condition],
-                     "prefetch": args.prefetch, "adaptive": args.adaptive, "drain": args.drain, "jitter_buffer": jb_info}
+                     "prefetch": args.prefetch, "adaptive": args.adaptive, "drain": args.drain, "jitter_buffer": jb_end}
     sh = shaped(probe, w, t_lo, t_hi, concealed_ts=[ts for j in jbs for ts in getattr(j, "concealed_ts", ())])
     if sh:
         t_first = w["shape"][0][2]

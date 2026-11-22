@@ -1,11 +1,14 @@
 import hashlib
+import inspect
 import json
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "bench"))
 
+import transport_bench  # noqa: E402
 from transport_bench import CONDITIONS, FREEZE_AT_MS, FREEZE_MS, SHAPE_HEAD, shape_schedule  # noqa: E402
 
 
@@ -68,6 +71,45 @@ class ShaperScheduleTest(unittest.TestCase):
         self.assertNotIn(None, s + m)  # no loss
         # 2001 ms late = arrives with packet index + 100, the aiortc backward-misorder reset distance.
         self.assertEqual(round(2001.0 / 20), 100)
+
+
+class EndOfRunDiagnosticsTest(unittest.TestCase):
+    """F4l-r2: config.jitter_buffer[] policy counters (gap_holds, delay_end_ms, delay_raises) must be sampled at the END
+    of the scored window. transport_bench/11 sampled them after warmup, before the window, so gap_holds always read 0.
+    The window-start values stay under *_window_start names."""
+
+    def _buf(self, policy):
+        return SimpleNamespace(_prefetch=0, capacity=128, guard=True, hybrid=True, slack_ms=90, delay_ms="adaptive",
+                               gap_hold_ms=policy.gap_hold, policy=policy)
+
+    def test_gap_holds_read_after_a_hold_fires(self):
+        from test_audio_hybrid import drive, gap_hold, parked_with_later
+        h = gap_hold(40)
+        j = self._buf(h)
+        start = transport_bench.jb_info([j])
+        drive(h, parked_with_later([(560, 23)]), 600)  # one hold fires inside the "window"
+        self.assertEqual(h.holds, 1)
+        info = transport_bench.jb_info([j], start)[0]
+        self.assertEqual(info["gap_holds"], 1)
+        self.assertEqual(info["gap_holds_window_start"], 0)
+        self.assertEqual(info["gap_hold_ms"], 40)
+
+    def test_delay_fields_end_and_window_start(self):
+        pol = SimpleNamespace(gap_hold=0, holds=0, delay=0, raises=0)
+        j = self._buf(pol)
+        start = transport_bench.jb_info([j])
+        pol.delay, pol.raises = 60, 3
+        info = transport_bench.jb_info([j], start)[0]
+        self.assertEqual((info["delay_end_ms"], info["delay_raises"]), (60, 3))
+        self.assertEqual((info["delay_window_start_ms"], info["delay_raises_window_start"]), (0, 0))
+
+    def test_adapter_samples_after_the_scored_window(self):
+        src = inspect.getsource(transport_bench.adapter)
+        self.assertIn("jb_info(jbs, jb_start)", src)
+        self.assertGreater(src.index("jb_info(jbs, jb_start)"), src.index("await asyncio.sleep(args.seconds)"))
+
+    def test_version_12(self):
+        self.assertEqual(transport_bench.VERSION, "transport_bench/12")
 
 
 if __name__ == "__main__":
