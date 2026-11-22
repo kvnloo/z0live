@@ -429,6 +429,96 @@ class GapHoldTest(unittest.TestCase):
                 self.assertEqual((buf.policy.gap_hold, buf.gap_hold_ms), (want, want), raw)
 
 
+def gated(w=40, freeze=200, **kw):
+    return gap_hold(w, gap_hold_freeze=freeze, **kw)
+
+
+def view(slots):
+    return [(s.index, s.at, s.concealed) for s in slots]
+
+
+def freeze_then(t, index=30):
+    """0..19 on time (last arrival at 380), then silence until one on-time `index` arrives at t (parked at 530)."""
+    return [(20 * i, i) for i in range(20)] + [(t, index)]
+
+
+class FreezeGatedHoldTest(unittest.TestCase):
+    """F4m: the F4l gap hold fires ONLY when the park follows a freeze-like silence (no packet arrived for >= the gate,
+    200 ms). Otherwise the pacer is exactly F4j (hold 0). Gate 0 = ungated F4l hold (default)."""
+
+    def test_default_ungated_and_validated(self):
+        self.assertEqual(Hybrid().gap_hold_freeze, 0)
+        with self.assertRaises(ValueError):
+            Hybrid(gap_hold_freeze=-1)
+        h = gap_hold(40)  # ungated F4l: still fires after a 120 ms silence
+        drive(h, parked_with_later([(560, 23)]), 600)
+        self.assertEqual(h.holds, 1)
+
+    def test_short_gap_does_not_fire(self):
+        # parked_with_later: last arrival 19 at 380, 25 at 500 -> 120 ms silence < 200: behave exactly like F4j.
+        for extra in ([], [(560, 23)], [(520, 26), (540, 27), (560, 28)]):
+            a, m = gap_hold(0), gated()
+            self.assertEqual(view(drive(m, parked_with_later(extra), 700)),
+                             view(drive(a, parked_with_later(extra), 700)), extra)
+            self.assertEqual((m.holds, m.skipped), (0, a.skipped), extra)
+
+    def test_fires_after_freeze_silence(self):
+        for t in (580, 600):  # 200 and 220 ms with no arrival
+            h = gated()
+            at = {s.index: (s.at, s.concealed) for s in drive(h, freeze_then(t), 800)}
+            self.assertEqual(h.holds, 1, t)
+            self.assertEqual(at[30], (t + 40, False), t)  # held W=40, then resume at the oldest
+            a = gap_hold(0)
+            self.assertEqual({s.index: s.at for s in drive(a, freeze_then(t), 800)}[30], t)  # F4j: jump at once
+
+    def test_silence_just_under_gate_is_f4j(self):
+        a, m = gap_hold(0), gated()
+        self.assertEqual(view(drive(m, freeze_then(579), 800)), view(drive(a, freeze_then(579), 800)))
+        self.assertEqual(m.holds, 0)
+
+    def test_gap_index_released_after_freeze(self):
+        h = gated()
+        slots = drive(h, freeze_then(600) + [(615, 23)], 800)  # 23 is 155 ms late: past the grace, inside the hold
+        at = {s.index: (s.at, s.concealed) for s in slots}
+        self.assertEqual((at[23], at[30]), ((615, False), (640, False)))
+        self.assertEqual(h.holds, 1)
+
+    def test_one_hold_per_freeze_and_rearms_after_next_freeze(self):
+        h = gated()
+        ev = freeze_then(600) + [(600 + 20 * k, 30 + k) for k in range(1, 20)]  # resume on time to 49 at 980
+        ev += [(1300, 65)]  # second silence 320 ms, 65 on time -> parked again (50-52 PLC), second hold
+        drive(h, ev, 1500)
+        self.assertEqual(h.holds, 2)
+
+    def test_far_late_mid_and_reorder_unchanged(self):
+        mid = {i: 2001 for i in range(700, 705)}  # 699 -> 705 arrival gap 120 ms
+        sched = [(20 * i + mid.get(i, 0), i) for i in range(760)]
+        reo = [(20 * i + (65 if i % 33 == 7 else 0), i) for i in range(400)]  # ~3 % delayed 65 ms
+        for ev, until in ((sched, 15300), (reo, 8200)):
+            a, m = gap_hold(0, adaptive=True), gated(adaptive=True)
+            self.assertEqual(view(drive(m, ev, until)), view(drive(a, ev, until)))
+            self.assertEqual(m.holds, 0)
+
+    def test_far_late_sits_on_the_gate_boundary(self):
+        # Documented limit: at ideal loopback far_late has 499 at 9980 and 509 at 10180 = exactly 200 ms with no
+        # arrival, so a >= 200 gate still fires there (same real frames as A for W=40; 509 released 40 ms later).
+        a, m = gap_hold(0, adaptive=True), gated(adaptive=True)
+        ra, rm = drive(a, far_late_events(), 10600), drive(m, far_late_events(), 10600)
+        self.assertEqual(m.holds, 1)
+        self.assertEqual({s.index for s in rm if not s.concealed}, {s.index for s in ra if not s.concealed})
+        self.assertEqual({s.index: s.at for s in rm}[509] - {s.index: s.at for s in ra}[509], 40)
+
+    def test_adapter_reads_env_default_ungated(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("Z0LIVE_UPLINK_HYBRID_GAP_HOLD_FREEZE_MS", None)
+            buf = AudioHybridJitterBuffer()
+            self.assertEqual((buf.policy.gap_hold_freeze, buf.gap_hold_freeze_ms), (0, 0))
+        for raw, want in (("200", 200), ("junk", 0), ("-5", 0)):
+            with mock.patch.dict(os.environ, {"Z0LIVE_UPLINK_HYBRID_GAP_HOLD_FREEZE_MS": raw}):
+                buf = AudioHybridJitterBuffer()
+                self.assertEqual((buf.policy.gap_hold_freeze, buf.gap_hold_freeze_ms), (want, want), raw)
+
+
 class HybridFlagTest(unittest.TestCase):
     def test_hybrid_mode_installs_hybrid(self):
         r = RTCRtpReceiver("audio", SimpleNamespace(state="new"))

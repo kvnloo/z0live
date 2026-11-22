@@ -74,6 +74,21 @@ def gap_hold_ms() -> int:
     return value if value > 0 else 0
 
 
+# F4m: optional freeze gate for the F4l gap hold (ms), default 0 = ungated (F4l). With G > 0 the hold may arm only
+# when the park follows a freeze-like silence: no packet arrived for >= G ms (seen at the arrival that ends the
+# silence, or while it is still running). Otherwise the pacer is exactly F4j (hold 0).
+GAP_HOLD_FREEZE_ENV = "Z0LIVE_UPLINK_HYBRID_GAP_HOLD_FREEZE_MS"
+
+
+def gap_hold_freeze_ms() -> int:
+    """Z0LIVE_UPLINK_HYBRID_GAP_HOLD_FREEZE_MS as a non-negative int; unset or invalid = 0 (ungated)."""
+    try:
+        value = int(os.environ.get(GAP_HOLD_FREEZE_ENV, "0"))
+    except ValueError:
+        return 0
+    return value if value > 0 else 0
+
+
 @dataclass(frozen=True)
 class Slot:
     index: int
@@ -94,8 +109,8 @@ class Hybrid:
     def __init__(self, period=20, budget=3, guard=20, grace=50,
                  min_wait=36, catchup=5, window=32, history=128, warmup=8, rebase_run=3, rebase_slop=8, delay=0,
                  adaptive=False, adapt_min=40, adapt_max=60, adapt_margin=5, adapt_quantile=0.9, adapt_events=16,
-                 adapt_hold=3000, adapt_step=1, gap_hold=0):
-        if not (period >= catchup > 0 and budget > 0 and delay >= 0 and gap_hold >= 0 and
+                 adapt_hold=3000, adapt_step=1, gap_hold=0, gap_hold_freeze=0):
+        if not (period >= catchup > 0 and budget > 0 and delay >= 0 and gap_hold >= 0 and gap_hold_freeze >= 0 and
                 0 <= adapt_min <= adapt_max and adapt_margin >= 0 and 0 < adapt_quantile <= 1 and adapt_events > 0
                 and adapt_hold >= 0 and adapt_step > 0 and
                 grace >= min_wait >= guard >= 0 and window > 0 and
@@ -116,6 +131,9 @@ class Hybrid:
         self.hold_until = None  # active hold deadline (absolute ms)
         self.hold_end = None  # first index past the held gap; kept until the cursor passes it (one hold per gap)
         self.holds = 0
+        self.gap_hold_freeze = gap_hold_freeze  # F4m freeze gate (ms with no arrival); 0 = ungated F4l hold
+        self.last_arrival = None  # time of the newest offered packet (accepted or not)
+        self.froze = False  # a silence >= gap_hold_freeze ended since the last real release
         self.high = None
         self.probe = None
         self.pending = {}
@@ -135,6 +153,10 @@ class Hybrid:
 
     def offer(self, index, payload, now):
         self._time(now)
+        if (self.gap_hold_freeze and self.last_arrival is not None
+                and now - self.last_arrival >= self.gap_hold_freeze):
+            self.froze = True  # F4m: this arrival ends a freeze-like silence
+        self.last_arrival = now
         if self.next is None:
             self.next = index
         if index < self.next or index in self.pending:
@@ -177,10 +199,16 @@ class Hybrid:
     def _start_hold(self, now):
         """F4l: arm the one-shot gap hold when parked, the next index is absent and a later packet is buffered."""
         if (self.gap_hold and self.hold_end is None and self.run >= self.budget and self.pending
-                and self.next not in self.pending):
+                and self.next not in self.pending and self._after_freeze(now)):
             self.hold_until = now + self.gap_hold
             self.hold_end = min(self.pending)
             self.holds += 1
+
+    def _after_freeze(self, now):
+        """F4m: ungated (0), or no packet arrived for >= the gate before this park (ended or still running)."""
+        if not self.gap_hold_freeze:
+            return True
+        return self.froze or (self.last_arrival is not None and now - self.last_arrival >= self.gap_hold_freeze)
 
     def _holding(self):
         return self.hold_until is not None and bool(self.pending) and self.next not in self.pending
@@ -245,6 +273,7 @@ class Hybrid:
         if i in self.pending:
             self.run = 0
             self.last_plc = None
+            self.froze = False  # F4m: a real frame ends the freeze episode
             if (self.adaptive and self.delay and self.last_event is not None
                     and now - self.last_event >= self.adapt_hold):
                 self.delay = max(0, self.delay - self.adapt_step)  # F4j decay: next target 1 ms earlier, no gap
@@ -270,8 +299,9 @@ class AudioHybridJitterBuffer(JitterBuffer):
         self.hybrid = True
         self.policy = Hybrid(**{"min_wait": SHAPER_SLACK_MS, "grace": SHAPER_SLACK_MS,
                                 "delay": standing_delay_ms(), "adaptive": adaptive_delay(),
-                                "gap_hold": gap_hold_ms(), **tuning})
+                                "gap_hold": gap_hold_ms(), "gap_hold_freeze": gap_hold_freeze_ms(), **tuning})
         self.gap_hold_ms = self.policy.gap_hold
+        self.gap_hold_freeze_ms = self.policy.gap_hold_freeze
         self.slack_ms = self.policy.min_wait
         self.delay_ms = ADAPTIVE if self.policy.adaptive else self.policy.delay
         self.closed = False

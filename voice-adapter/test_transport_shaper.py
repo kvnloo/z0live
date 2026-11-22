@@ -108,8 +108,23 @@ class EndOfRunDiagnosticsTest(unittest.TestCase):
         self.assertIn("jb_info(jbs, jb_start)", src)
         self.assertGreater(src.index("jb_info(jbs, jb_start)"), src.index("await asyncio.sleep(args.seconds)"))
 
-    def test_version_12(self):
-        self.assertEqual(transport_bench.VERSION, "transport_bench/12")
+    def test_version_13(self):
+        self.assertEqual(transport_bench.VERSION, "transport_bench/13")
+
+
+class FreezeGateBenchTest(unittest.TestCase):
+    """F4m: transport_bench/13 = /12 + --hybrid-gap-hold-freeze MS; config.jitter_buffer[] reports gap_hold_freeze_ms."""
+
+    def test_jb_info_reports_freeze_gate(self):
+        pol = SimpleNamespace(gap_hold=40, gap_hold_freeze=200, holds=0, delay=0, raises=0)
+        j = SimpleNamespace(_prefetch=0, capacity=128, guard=True, hybrid=True, slack_ms=90, delay_ms="adaptive",
+                            gap_hold_ms=40, gap_hold_freeze_ms=200, policy=pol)
+        self.assertEqual(transport_bench.jb_info([j])[0]["gap_hold_freeze_ms"], 200)
+
+    def test_adapter_sets_freeze_env(self):
+        src = inspect.getsource(transport_bench.adapter)
+        self.assertIn("Z0LIVE_UPLINK_HYBRID_GAP_HOLD_FREEZE_MS", src)
+        self.assertIn("args.hybrid_gap_hold_freeze", src)
 
 
 if __name__ == "__main__":

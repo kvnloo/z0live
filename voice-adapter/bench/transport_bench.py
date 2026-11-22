@@ -65,6 +65,10 @@ transport_bench/12 (track F4l-r2): measurement and schedules unchanged. Bug fix:
                (delay_end_ms, delay_raises, gap_holds) are now sampled at the END of the scored window (/11 sampled them
                after warmup, before the window, so gap_holds always read 0). Window-start values are kept as
                delay_window_start_ms, delay_raises_window_start, gap_holds_window_start.
+transport_bench/13 (track F4m): measurement and schedules unchanged (= /12).
+  --hybrid-gap-hold-freeze MS  (with --hybrid-gap-hold) sets Z0LIVE_UPLINK_HYBRID_GAP_HOLD_FREEZE_MS: the gap hold
+               arms only after a silence of >= MS with no arrival (0 = ungated F4l). config.jitter_buffer[] adds
+               gap_hold_freeze_ms.
 """
 from __future__ import annotations
 
@@ -83,7 +87,7 @@ import wave
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "transport_bench/12"
+VERSION = "transport_bench/13"
 NS = time.perf_counter_ns
 HERE = Path(__file__).resolve().parent
 ADAPTER_DIR = HERE.parent
@@ -831,6 +835,7 @@ def jb_info(jbs, start=None) -> list[dict]:
              "delay_end_ms": getattr(pol, "delay", None),
              "delay_raises": getattr(pol, "raises", None),
              "gap_hold_ms": getattr(j, "gap_hold_ms", None),
+             "gap_hold_freeze_ms": getattr(j, "gap_hold_freeze_ms", None),
              "gap_holds": getattr(pol, "holds", None)}
         if start is not None:
             s = start[k]
@@ -869,6 +874,11 @@ async def adapter(args):
         os.environ["Z0LIVE_UPLINK_HYBRID_GAP_HOLD_MS"] = str(args.hybrid_gap_hold)
     else:
         os.environ.pop("Z0LIVE_UPLINK_HYBRID_GAP_HOLD_MS", None)
+    if args.hybrid_gap_hold_freeze:
+        assert args.hybrid_gap_hold, "--hybrid-gap-hold-freeze needs --hybrid-gap-hold"
+        os.environ["Z0LIVE_UPLINK_HYBRID_GAP_HOLD_FREEZE_MS"] = str(args.hybrid_gap_hold_freeze)
+    else:
+        os.environ.pop("Z0LIVE_UPLINK_HYBRID_GAP_HOLD_FREEZE_MS", None)
     import mobile_live as live
     import grok_leg
     from aiohttp import ClientSession
@@ -992,6 +1002,9 @@ def main():
                          "'adaptive' = F4j adaptive delay)")
     ap.add_argument("--hybrid-gap-hold", type=int, default=0, metavar="MS",
                     help="with --hybrid: Z0LIVE_UPLINK_HYBRID_GAP_HOLD_MS (F4l one-shot park-exit gap hold; 0 = off)")
+    ap.add_argument("--hybrid-gap-hold-freeze", type=int, default=0, metavar="MS",
+                    help="with --hybrid-gap-hold: Z0LIVE_UPLINK_HYBRID_GAP_HOLD_FREEZE_MS (F4m: hold only after a "
+                         ">= MS silence; 0 = ungated)")
     ap.add_argument("--fixtures", default=str(Path(os.environ.get("TMPDIR", tempfile.gettempdir())) / "transport_bench_fx"))
     ap.add_argument("--workdir", default="")
     ap.add_argument("--world-out", default="")
