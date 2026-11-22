@@ -23,6 +23,11 @@ from aiortc.jitterbuffer import JitterBuffer, JitterFrame
 
 from audio_pacer import RTP_STEP, plc_packet
 
+# F4h: the adapter's deadline slack (min_wait = grace) is a fixed 90 ms: the p99 arrival offset above the minimum of
+# the seeded bench shaper (transport_bench jitter25, seed 4100: 89.6 ms), not R20's adaptive 36-50 ms. A concealed
+# late arrival is ignored before it can train the offset history, so the floor itself has to cover the tail.
+SHAPER_SLACK_MS = 90
+
 
 @dataclass(frozen=True)
 class Slot:
@@ -155,7 +160,8 @@ class AudioHybridJitterBuffer(JitterBuffer):
         self.guard = True
         self.paced = False
         self.hybrid = True
-        self.policy = Hybrid(**tuning)
+        self.policy = Hybrid(**{"min_wait": SHAPER_SLACK_MS, "grace": SHAPER_SLACK_MS, **tuning})
+        self.slack_ms = self.policy.min_wait
         self.closed = False
         self.counts = Counter()
         self.concealed_ts = []  # raw RTP timestamps of PLC slots (bench accounting)

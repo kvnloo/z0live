@@ -10,7 +10,7 @@ from aiortc import RTCRtpReceiver
 from aiortc.rtp import RtpPacket
 
 import mobile_live
-from audio_hybrid import AudioHybridJitterBuffer, Hybrid, Slot
+from audio_hybrid import SHAPER_SLACK_MS, AudioHybridJitterBuffer, Hybrid, Slot
 
 
 def arrive(h, i, t, payload=b"opus"):
@@ -171,6 +171,40 @@ class HybridBufferTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(at[2] - at[1], 0.004)
         self.assertEqual(buf.counts["concealed"], 0)
         buf.close()
+
+
+class ShaperSlackTest(unittest.TestCase):
+    """F4h: the adapter's deadline slack is a fixed 90 ms (p99 arrival offset above the minimum of the seeded bench
+    shaper, jitter25), not R20's adaptive 36-50 ms. Concealed late arrivals never train the estimator, so a 65 ms
+    late packet must fit under the floor itself."""
+
+    def test_adapter_slack_is_calibrated_floor(self):
+        buf = AudioHybridJitterBuffer()
+        self.assertEqual(SHAPER_SLACK_MS, 90)
+        self.assertEqual((buf.policy.min_wait, buf.policy.grace, buf.slack_ms), (90, 90, 90))
+        self.assertEqual(Hybrid().min_wait, 36)  # the R20 policy defaults are unchanged
+
+    def test_65ms_late_head_waits_instead_of_plc(self):
+        h = Hybrid(min_wait=SHAPER_SLACK_MS, grace=SHAPER_SLACK_MS)
+        out = [arrive(h, i, 20 * i) for i in range(20)]
+        late = []
+        for t, i in sorted([(20 * 20 + 65, 20)] + [(20 * i, i) for i in range(21, 25)]):
+            h.offer(i, b"opus", t)
+            while h.deadline is not None and h.deadline <= t:
+                late.append(h.poll(t))
+        while h.next < 25:
+            late.append(h.poll(h.deadline))
+        slots = [s for s in out + late if s is not None]
+        self.assertEqual([s.index for s in slots], list(range(25)))
+        self.assertFalse(any(s.concealed for s in slots))
+
+    def test_lost_head_still_concealed_at_slack(self):
+        h = Hybrid(min_wait=SHAPER_SLACK_MS, grace=SHAPER_SLACK_MS)
+        for i in range(20):
+            arrive(h, i, 20 * i)
+        h.offer(21, b"opus", 420)
+        self.assertEqual(h.deadline, 20 * 20 + SHAPER_SLACK_MS)
+        self.assertEqual(h.poll(h.deadline), Slot(20, 490, True))
 
 
 class HybridFlagTest(unittest.TestCase):

@@ -51,6 +51,7 @@ transport_bench/6 (track F4e): measurement and the seven /5 schedules unchanged;
                longest_ws_write_gap_ms). longest_provider_gap_ms stays the output pause (any audio, PLC included).
 transport_bench/7 (track F4g): measurement and the seven /5 schedules unchanged; one new arm.
   --hybrid     sets Z0LIVE_UPLINK_DRAIN=hybrid (R20 hybrid pacer, audio_hybrid.py). config.jitter_buffer[].hybrid.
+transport_bench/8 (track F4h): measurement and schedules unchanged; config.jitter_buffer[] adds slack_ms (hybrid).
 """
 from __future__ import annotations
 
@@ -69,7 +70,7 @@ import wave
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "transport_bench/7"
+VERSION = "transport_bench/8"
 NS = time.perf_counter_ns
 HERE = Path(__file__).resolve().parent
 ADAPTER_DIR = HERE.parent
@@ -860,7 +861,7 @@ async def adapter(args):
         jbs = [t.receiver._RTCRtpReceiver__jitter_buffer for t in call.mobile.getTransceivers() if t.kind == "audio"]
         jb_info = [{"type": type(j).__name__, "prefetch": j._prefetch, "capacity": j.capacity,
                     "guard": bool(getattr(j, "guard", False)), "paced": bool(getattr(j, "paced", False)),
-                    "hybrid": bool(getattr(j, "hybrid", False))}
+                    "hybrid": bool(getattr(j, "hybrid", False)), "slack_ms": getattr(j, "slack_ms", None)}
                    for j in jbs]
         pilot = list(getattr(call, "uplink_jitter", []))
         c0 = [dict(j.counts) for j in pilot]
