@@ -57,6 +57,23 @@ def standing_delay_ms() -> int:
     return value if value > 0 else 0
 
 
+# F4l (R33): optional one-shot gap hold at park exit (ms), default 0 = off. Started only when the pacer is parked, the
+# next uncommitted index is absent and a later packet is buffered: instead of jumping to that later packet at once,
+# wait up to W ms (one deadline, never refreshed) for the gap. An index inside the gap is accepted even past the grace
+# and released at once; at expiry the pacer resumes at the oldest buffered frame. Grace, 3 PLC and oldest-first are
+# unchanged.
+GAP_HOLD_ENV = "Z0LIVE_UPLINK_HYBRID_GAP_HOLD_MS"
+
+
+def gap_hold_ms() -> int:
+    """Z0LIVE_UPLINK_HYBRID_GAP_HOLD_MS as a non-negative int; unset or invalid = 0 (off)."""
+    try:
+        value = int(os.environ.get(GAP_HOLD_ENV, "0"))
+    except ValueError:
+        return 0
+    return value if value > 0 else 0
+
+
 @dataclass(frozen=True)
 class Slot:
     index: int
@@ -77,8 +94,8 @@ class Hybrid:
     def __init__(self, period=20, budget=3, guard=20, grace=50,
                  min_wait=36, catchup=5, window=32, history=128, warmup=8, rebase_run=3, rebase_slop=8, delay=0,
                  adaptive=False, adapt_min=40, adapt_max=60, adapt_margin=5, adapt_quantile=0.9, adapt_events=16,
-                 adapt_hold=3000, adapt_step=1):
-        if not (period >= catchup > 0 and budget > 0 and delay >= 0 and
+                 adapt_hold=3000, adapt_step=1, gap_hold=0):
+        if not (period >= catchup > 0 and budget > 0 and delay >= 0 and gap_hold >= 0 and
                 0 <= adapt_min <= adapt_max and adapt_margin >= 0 and 0 < adapt_quantile <= 1 and adapt_events > 0
                 and adapt_hold >= 0 and adapt_step > 0 and
                 grace >= min_wait >= guard >= 0 and window > 0 and
@@ -95,6 +112,10 @@ class Hybrid:
         self.late_events = deque(maxlen=adapt_events)  # lateness (ms past the D=0 target) of recent events
         self.last_event = None
         self.raises = 0
+        self.gap_hold = gap_hold  # F4l one-shot park-exit gap hold (ms); 0 = off
+        self.hold_until = None  # active hold deadline (absolute ms)
+        self.hold_end = None  # first index past the held gap; kept until the cursor passes it (one hold per gap)
+        self.holds = 0
         self.high = None
         self.probe = None
         self.pending = {}
@@ -123,7 +144,8 @@ class Hybrid:
         # A parked stream does not replay a stale freeze backlog. Use the
         # existing reference before adding the candidate to the estimator.
         parked = self.run >= self.budget
-        if parked and offset > min(self.offsets) + self.grace:
+        held = self.hold_until is not None and now < self.hold_until and self.next <= index < self.hold_end
+        if parked and not held and offset > min(self.offsets) + self.grace:
             # Distinguish a sustained phase step from a batch of stale packets:
             # require adjacent indices AND approximately real-time progression.
             if self.pending:
@@ -149,7 +171,19 @@ class Hybrid:
             self._observe(index, offset, now)
         if not self.offsets or offset <= min(self.offsets) + self.grace:
             self.offsets.append(offset)
+        self._start_hold(now)
         return True
+
+    def _start_hold(self, now):
+        """F4l: arm the one-shot gap hold when parked, the next index is absent and a later packet is buffered."""
+        if (self.gap_hold and self.hold_end is None and self.run >= self.budget and self.pending
+                and self.next not in self.pending):
+            self.hold_until = now + self.gap_hold
+            self.hold_end = min(self.pending)
+            self.holds += 1
+
+    def _holding(self):
+        return self.hold_until is not None and bool(self.pending) and self.next not in self.pending
 
     def _observe(self, index, offset, now):
         """F4j: classify one accepted arrival; raise D at once on a reorder or a late head."""
@@ -175,6 +209,8 @@ class Hybrid:
         if self.next is None:
             return None
         service = self.now if self.last_at is None else self.last_at + self.catchup
+        if self._holding():
+            return max(self.now, service, self.hold_until)  # F4l: wait for the gap, then resume at the oldest
         if self.next in self.pending or (self.run >= self.budget and self.pending):
             ready = max(self.now, service)
             if self.delay and self.next in self.pending:
@@ -196,13 +232,16 @@ class Hybrid:
         self._time(now)
         if self.deadline != now:
             return None
-        if self.run >= self.budget and self.next not in self.pending:
+        if self._holding() or (self.run >= self.budget and self.next not in self.pending):
             target = min(self.pending)
             self.skipped += target - self.next
             self.next = target
+            self.hold_until = None  # F4l: expired (one-shot; hold_end blocks a re-arm until the gap is passed)
         i = self.next
         self.next += 1
         self.last_at = now
+        if self.hold_end is not None and self.next >= self.hold_end:
+            self.hold_until = self.hold_end = None  # gap passed: a later park may hold again
         if i in self.pending:
             self.run = 0
             self.last_plc = None
@@ -212,6 +251,7 @@ class Hybrid:
             return Slot(i, now, False, self.pending.pop(i))
         self.run += 1
         self.last_plc = now
+        self._start_hold(now)
         return Slot(i, now, True)
 
 
@@ -229,7 +269,9 @@ class AudioHybridJitterBuffer(JitterBuffer):
         self.paced = False
         self.hybrid = True
         self.policy = Hybrid(**{"min_wait": SHAPER_SLACK_MS, "grace": SHAPER_SLACK_MS,
-                                "delay": standing_delay_ms(), "adaptive": adaptive_delay(), **tuning})
+                                "delay": standing_delay_ms(), "adaptive": adaptive_delay(),
+                                "gap_hold": gap_hold_ms(), **tuning})
+        self.gap_hold_ms = self.policy.gap_hold
         self.slack_ms = self.policy.min_wait
         self.delay_ms = ADAPTIVE if self.policy.adaptive else self.policy.delay
         self.closed = False

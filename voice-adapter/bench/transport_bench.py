@@ -58,6 +58,9 @@ transport_bench/9 (track F4i): measurement and schedules unchanged.
 transport_bench/10 (track F4j): measurement and schedules unchanged.
   --hybrid-delay adaptive  sets Z0LIVE_UPLINK_HYBRID_DELAY_MS=adaptive (adaptive standing delay). config.jitter_buffer[]
                delay_ms = "adaptive"; adds delay_end_ms and delay_raises (policy state at the end of the run).
+transport_bench/11 (track F4l): measurement and schedules unchanged.
+  --hybrid-gap-hold MS  (with --hybrid) sets Z0LIVE_UPLINK_HYBRID_GAP_HOLD_MS (one-shot park-exit gap hold; 0 = off).
+               config.jitter_buffer[] adds gap_hold_ms and gap_holds (holds armed during the run).
 """
 from __future__ import annotations
 
@@ -76,7 +79,7 @@ import wave
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "transport_bench/10"
+VERSION = "transport_bench/11"
 NS = time.perf_counter_ns
 HERE = Path(__file__).resolve().parent
 ADAPTER_DIR = HERE.parent
@@ -835,6 +838,11 @@ async def adapter(args):
         os.environ["Z0LIVE_UPLINK_HYBRID_DELAY_MS"] = str(args.hybrid_delay)
     else:
         os.environ.pop("Z0LIVE_UPLINK_HYBRID_DELAY_MS", None)
+    if args.hybrid_gap_hold:
+        assert args.hybrid, "--hybrid-gap-hold needs --hybrid"
+        os.environ["Z0LIVE_UPLINK_HYBRID_GAP_HOLD_MS"] = str(args.hybrid_gap_hold)
+    else:
+        os.environ.pop("Z0LIVE_UPLINK_HYBRID_GAP_HOLD_MS", None)
     import mobile_live as live
     import grok_leg
     from aiohttp import ClientSession
@@ -885,7 +893,9 @@ async def adapter(args):
                     "hybrid": bool(getattr(j, "hybrid", False)), "slack_ms": getattr(j, "slack_ms", None),
                     "delay_ms": getattr(j, "delay_ms", None),
                     "delay_end_ms": getattr(getattr(j, "policy", None), "delay", None),
-                    "delay_raises": getattr(getattr(j, "policy", None), "raises", None)}
+                    "delay_raises": getattr(getattr(j, "policy", None), "raises", None),
+                    "gap_hold_ms": getattr(j, "gap_hold_ms", None),
+                    "gap_holds": getattr(getattr(j, "policy", None), "holds", None)}
                    for j in jbs]
         pilot = list(getattr(call, "uplink_jitter", []))
         c0 = [dict(j.counts) for j in pilot]
@@ -961,6 +971,8 @@ def main():
     ap.add_argument("--hybrid-delay", type=hybrid_delay_arg, default=0, metavar="MS|adaptive",
                     help="with --hybrid: Z0LIVE_UPLINK_HYBRID_DELAY_MS (F4i standing target delay; 0 = off; "
                          "'adaptive' = F4j adaptive delay)")
+    ap.add_argument("--hybrid-gap-hold", type=int, default=0, metavar="MS",
+                    help="with --hybrid: Z0LIVE_UPLINK_HYBRID_GAP_HOLD_MS (F4l one-shot park-exit gap hold; 0 = off)")
     ap.add_argument("--fixtures", default=str(Path(os.environ.get("TMPDIR", tempfile.gettempdir())) / "transport_bench_fx"))
     ap.add_argument("--workdir", default="")
     ap.add_argument("--world-out", default="")

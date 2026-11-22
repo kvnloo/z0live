@@ -355,6 +355,80 @@ class AdaptiveDelayTest(unittest.TestCase):
             self.assertFalse(AudioHybridJitterBuffer().policy.adaptive)
 
 
+def gap_hold(w, **kw):
+    return Hybrid(min_wait=SHAPER_SLACK_MS, grace=SHAPER_SLACK_MS, gap_hold=w, **kw)
+
+
+def parked_with_later(extra):
+    """0..19 on time, 20-22 never (PLC at 490/510/530 -> parked, next 23), 25 on time at 500, plus `extra`."""
+    return [(20 * i, i) for i in range(20)] + [(500, 25)] + extra
+
+
+def far_late_events(n=520):
+    """The bench far_late schedule at unit scale (ideal loopback): 500-501 +2001 ms, 502-508 +181 ms."""
+    late = {i: 2001 if i <= 501 else 181 for i in range(500, 509)}
+    return [(20 * i + late.get(i, 0), i) for i in range(n)]
+
+
+class GapHoldTest(unittest.TestCase):
+    """F4l (R33): one-shot gap hold at park exit. Started only when parked AND the next uncommitted index is absent
+    AND a later packet is buffered; releases the expected index as soon as it arrives (even past the grace); at
+    expiry resumes at the oldest buffered frame; later arrivals never refresh it. Default 0 = off (F4j unchanged)."""
+
+    def test_default_off_and_validated(self):
+        self.assertEqual(Hybrid().gap_hold, 0)
+        with self.assertRaises(ValueError):
+            Hybrid(gap_hold=-1)
+        h = Hybrid(min_wait=SHAPER_SLACK_MS, grace=SHAPER_SLACK_MS)
+        slots = drive(h, parked_with_later([(560, 23)]), 600)
+        self.assertEqual([(s.index, s.at, s.concealed) for s in slots][-4:],
+                         [(20, 490, True), (21, 510, True), (22, 530, True), (25, 535, False)])  # F4j: jump
+
+    def test_expected_index_within_hold_is_emitted_not_skipped(self):
+        h = gap_hold(40)
+        slots = drive(h, parked_with_later([(560, 23)]), 600)  # 23 is 100 ms late: past the 90 ms grace
+        got = [(s.index, s.at, s.concealed) for s in slots][-5:]
+        self.assertEqual(got, [(20, 490, True), (21, 510, True), (22, 530, True), (23, 560, False),
+                               (25, 570, False)])  # 24 never came: resume at the oldest buffered at expiry (530 + 40)
+        self.assertEqual((h.skipped, h.holds), (1, 1))
+
+    def test_nothing_arrives_resume_at_oldest_after_w(self):
+        h = gap_hold(40)
+        slots = drive(h, parked_with_later([]), 600)
+        self.assertEqual(slots[-1], Slot(25, 570, False, b"opus"))
+        self.assertEqual(h.skipped, 2)
+
+    def test_later_arrivals_do_not_refresh_the_hold(self):
+        h = gap_hold(40)
+        slots = drive(h, parked_with_later([(520, 26), (540, 27), (560, 28)]), 600)
+        at = {s.index: s.at for s in slots}
+        self.assertEqual((at[25], at[26], at[27], at[28]), (570, 575, 580, 585))
+        self.assertEqual(h.holds, 1)
+
+    def test_hold_starts_at_later_arrival_when_parked_empty(self):
+        h = gap_hold(40)
+        ev = [(20 * i, i) for i in range(20)] + [(600, 30)]  # parked at 530 with nothing buffered
+        slots = drive(h, ev, 700)
+        self.assertEqual(slots[-1], Slot(30, 640, False, b"opus"))
+
+    def test_far_late_w80_catches_503_w40_does_not(self):
+        for w, want in ((0, set()), (40, set()), (80, {503})):
+            h = gap_hold(w, adaptive=True)
+            real = {s.index for s in drive(h, far_late_events(), 10600) if not s.concealed}
+            self.assertEqual(real & set(range(500, 509)), want, w)
+            self.assertIn(509, real)
+
+    def test_adapter_reads_env_default_off(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("Z0LIVE_UPLINK_HYBRID_GAP_HOLD_MS", None)
+            buf = AudioHybridJitterBuffer()
+            self.assertEqual((buf.policy.gap_hold, buf.gap_hold_ms), (0, 0))
+        for raw, want in (("40", 40), ("80", 80), ("junk", 0), ("-5", 0)):
+            with mock.patch.dict(os.environ, {"Z0LIVE_UPLINK_HYBRID_GAP_HOLD_MS": raw}):
+                buf = AudioHybridJitterBuffer()
+                self.assertEqual((buf.policy.gap_hold, buf.gap_hold_ms), (want, want), raw)
+
+
 class HybridFlagTest(unittest.TestCase):
     def test_hybrid_mode_installs_hybrid(self):
         r = RTCRtpReceiver("audio", SimpleNamespace(state="new"))
