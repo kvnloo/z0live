@@ -1162,9 +1162,10 @@ def uplink_drain() -> bool:
 
 def uplink_drain_mode() -> str:
     """Empty = off (default), "drain" = Z0LIVE_UPLINK_DRAIN=1 (R13 drain-1), "guard" = Z0LIVE_UPLINK_DRAIN=guard (R15:
-    drain-1 that ignores packets behind its origin instead of resetting the ring; bench-only, F4d)."""
+    drain-1 that ignores packets behind its origin instead of resetting the ring; bench-only, F4d), "paced" =
+    Z0LIVE_UPLINK_DRAIN=paced (R17 clock-d20: guarded, one slot per 20 ms tick, PLC slot on a hole; audio_pacer.py)."""
     raw = os.environ.get("Z0LIVE_UPLINK_DRAIN", "").strip()
-    return {"1": "drain", "guard": "guard"}.get(raw, "")
+    return {"1": "drain", "guard": "guard", "paced": "paced"}.get(raw, "")
 
 
 def install_uplink_drain(transceivers) -> list:
@@ -1173,6 +1174,9 @@ def install_uplink_drain(transceivers) -> list:
     mode = uplink_drain_mode()
     if not mode:
         return []
+    if mode == "paced":
+        from audio_pacer import install as install_paced
+        return [jb for t in transceivers if t.kind == "audio" for jb in [install_paced(t.receiver)] if jb is not None]
     from audio_drain import install
     guard = mode == "guard"
     return [jb for t in transceivers if t.kind == "audio" for jb in [install(t.receiver, guard)] if jb is not None]
