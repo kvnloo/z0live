@@ -14,6 +14,7 @@ services the policy; a loop.call_at timer services it again at the policy deadli
 through the receiver's own decoder queue, like audio_pacer.install.
 """
 import asyncio
+import os
 from collections import Counter, deque
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -27,6 +28,20 @@ from audio_pacer import RTP_STEP, plc_packet
 # the seeded bench shaper (transport_bench jitter25, seed 4100: 89.6 ms), not R20's adaptive 36-50 ms. A concealed
 # late arrival is ignored before it can train the offset history, so the floor itself has to cover the tail.
 SHAPER_SLACK_MS = 90
+
+# F4i (H_F8): optional standing target delay D (ms), default 0 = off. With D > 0 a ready head is held until
+# low arrival phase + index * 20 + D (a small playout buffer), and a missing head is concealed only at that target
+# plus the slack above. Out of scope: the far-late park/jump path is unchanged.
+DELAY_ENV = "Z0LIVE_UPLINK_HYBRID_DELAY_MS"
+
+
+def standing_delay_ms() -> int:
+    """Z0LIVE_UPLINK_HYBRID_DELAY_MS as a non-negative int; unset or invalid = 0 (off)."""
+    try:
+        value = int(os.environ.get(DELAY_ENV, "0"))
+    except ValueError:
+        return 0
+    return value if value > 0 else 0
 
 
 @dataclass(frozen=True)
@@ -47,8 +62,8 @@ class Hybrid:
     """
 
     def __init__(self, period=20, budget=3, guard=20, grace=50,
-                 min_wait=36, catchup=5, window=32, history=128, warmup=8, rebase_run=3, rebase_slop=8):
-        if not (period >= catchup > 0 and budget > 0 and
+                 min_wait=36, catchup=5, window=32, history=128, warmup=8, rebase_run=3, rebase_slop=8, delay=0):
+        if not (period >= catchup > 0 and budget > 0 and delay >= 0 and
                 grace >= min_wait >= guard >= 0 and window > 0 and
                 history >= warmup > 0 and rebase_run >= 2 and 0 <= rebase_slop < period):
             raise ValueError("invalid tuning")
@@ -56,6 +71,7 @@ class Hybrid:
         self.grace, self.min_wait, self.catchup = grace, min_wait, catchup
         self.window, self.warmup = window, warmup
         self.rebase_run, self.rebase_slop = rebase_run, rebase_slop
+        self.delay = delay  # F4i standing target delay (ms); 0 = R20 release on arrival
         self.probe = None
         self.pending = {}
         self.offsets = deque(maxlen=history)
@@ -115,14 +131,18 @@ class Hybrid:
             return None
         service = self.now if self.last_at is None else self.last_at + self.catchup
         if self.next in self.pending or (self.run >= self.budget and self.pending):
-            return max(self.now, service)
+            ready = max(self.now, service)
+            if self.delay and self.next in self.pending:
+                # F4i: hold a ready head until its standing target (low phase + slot + D).
+                ready = max(ready, self.next * self.period + min(self.offsets) + self.delay)
+            return ready
         if self.run >= self.budget:
             return None
         lo = min(self.offsets)
         delay = self.grace
         if len(self.offsets) >= self.warmup:
             delay = min(self.grace, max(self.min_wait, max(self.offsets) - lo + self.guard))
-        due = self.next * self.period + lo + delay
+        due = self.next * self.period + lo + self.delay + delay
         if self.last_plc is not None:
             due = max(due, self.last_plc + self.period)
         return max(self.now, service, due)
@@ -160,8 +180,10 @@ class AudioHybridJitterBuffer(JitterBuffer):
         self.guard = True
         self.paced = False
         self.hybrid = True
-        self.policy = Hybrid(**{"min_wait": SHAPER_SLACK_MS, "grace": SHAPER_SLACK_MS, **tuning})
+        self.policy = Hybrid(**{"min_wait": SHAPER_SLACK_MS, "grace": SHAPER_SLACK_MS,
+                                "delay": standing_delay_ms(), **tuning})
         self.slack_ms = self.policy.min_wait
+        self.delay_ms = self.policy.delay
         self.closed = False
         self.counts = Counter()
         self.concealed_ts = []  # raw RTP timestamps of PLC slots (bench accounting)

@@ -207,6 +207,76 @@ class ShaperSlackTest(unittest.TestCase):
         self.assertEqual(h.poll(h.deadline), Slot(20, 490, True))
 
 
+def drive(h, events, until):
+    """Feed (t, index) arrivals in time order, polling at every deadline; return slots released before `until`."""
+    out, events = [], sorted(events)
+    k = 0
+    while True:
+        dl = h.deadline
+        if k < len(events) and (dl is None or events[k][0] <= dl):
+            t = events[k][0]
+            while k < len(events) and events[k][0] == t:
+                h.offer(events[k][1], b"opus", t)
+                k += 1
+        elif dl is not None and dl <= until:
+            t = dl
+        else:
+            return out
+        while h.deadline is not None and h.deadline <= t:
+            s = h.poll(t)
+            if s is None:
+                break
+            out.append(s)
+
+
+class StandingDelayTest(unittest.TestCase):
+    """F4i (H_F8): a standing target delay D. A ready head is held until low phase + index * 20 + D; PLC only past
+    that target plus the slack. D = 0 is the unchanged R20/F4h policy."""
+
+    def test_default_is_zero_and_validated(self):
+        self.assertEqual(Hybrid().delay, 0)
+        with self.assertRaises(ValueError):
+            Hybrid(delay=-1)
+
+    def test_clean_frames_released_at_standing_target(self):
+        h = Hybrid(min_wait=SHAPER_SLACK_MS, grace=SHAPER_SLACK_MS, delay=40)
+        slots = drive(h, [(1000 + 20 * i, i) for i in range(10)], 1300)  # stop before the tail PLC for index 10
+        self.assertEqual([(s.index, s.at, s.concealed) for s in slots], [(i, 1040 + 20 * i, False) for i in range(10)])
+
+    def test_65ms_late_head_absorbed_without_plc_and_short_pause(self):
+        h = Hybrid(min_wait=SHAPER_SLACK_MS, grace=SHAPER_SLACK_MS, delay=40)
+        ev = [(20 * i, i) for i in range(25) if i != 20] + [(20 * 20 + 65, 20)]
+        slots = drive(h, ev, 600)  # stop before the tail PLC for index 25 (due 25 * 20 + 40 + 90)
+        self.assertEqual([s.index for s in slots], list(range(25)))
+        self.assertFalse(any(s.concealed for s in slots))
+        at = {s.index: s.at for s in slots}
+        self.assertEqual(at[19], 19 * 20 + 40)
+        self.assertEqual(at[20], 20 * 20 + 65)  # released on arrival, 25 ms past its target
+        self.assertEqual(at[20] - at[19], 45)  # vs ~85 ms with D = 0 (F4h)
+        h60 = Hybrid(min_wait=SHAPER_SLACK_MS, grace=SHAPER_SLACK_MS, delay=60)
+        at60 = {s.index: s.at for s in drive(h60, ev, 600)}
+        self.assertEqual(at60[20] - at60[19], 25)
+
+    def test_lost_head_concealed_at_target_plus_slack(self):
+        h = Hybrid(min_wait=SHAPER_SLACK_MS, grace=SHAPER_SLACK_MS, delay=60)
+        slots = drive(h, [(20 * i, i) for i in range(20)] + [(420, 21)], 500)
+        self.assertEqual(slots[-1], Slot(19, 19 * 20 + 60, False, b"opus"))
+        self.assertEqual(h.deadline, 20 * 20 + 60 + SHAPER_SLACK_MS)
+        self.assertEqual(h.poll(h.deadline), Slot(20, 550, True))
+        self.assertEqual(h.poll(555), Slot(21, 555, False, b"opus"))  # past its target: catch-up spacing
+
+    def test_adapter_reads_env_default_off(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("Z0LIVE_UPLINK_HYBRID_DELAY_MS", None)
+            buf = AudioHybridJitterBuffer()
+            self.assertEqual((buf.policy.delay, buf.delay_ms), (0, 0))
+        for raw, want in (("40", 40), ("60", 60), ("junk", 0), ("-5", 0)):
+            with mock.patch.dict(os.environ, {"Z0LIVE_UPLINK_HYBRID_DELAY_MS": raw}):
+                buf = AudioHybridJitterBuffer()
+                self.assertEqual((buf.policy.delay, buf.delay_ms), (want, want), raw)
+                self.assertEqual(buf.slack_ms, SHAPER_SLACK_MS)
+
+
 class HybridFlagTest(unittest.TestCase):
     def test_hybrid_mode_installs_hybrid(self):
         r = RTCRtpReceiver("audio", SimpleNamespace(state="new"))

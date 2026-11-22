@@ -52,6 +52,9 @@ transport_bench/6 (track F4e): measurement and the seven /5 schedules unchanged;
 transport_bench/7 (track F4g): measurement and the seven /5 schedules unchanged; one new arm.
   --hybrid     sets Z0LIVE_UPLINK_DRAIN=hybrid (R20 hybrid pacer, audio_hybrid.py). config.jitter_buffer[].hybrid.
 transport_bench/8 (track F4h): measurement and schedules unchanged; config.jitter_buffer[] adds slack_ms (hybrid).
+transport_bench/9 (track F4i): measurement and schedules unchanged.
+  --hybrid-delay MS  (with --hybrid) sets Z0LIVE_UPLINK_HYBRID_DELAY_MS (standing target delay). config.jitter_buffer[]
+               adds delay_ms.
 """
 from __future__ import annotations
 
@@ -70,7 +73,7 @@ import wave
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "transport_bench/8"
+VERSION = "transport_bench/9"
 NS = time.perf_counter_ns
 HERE = Path(__file__).resolve().parent
 ADAPTER_DIR = HERE.parent
@@ -814,6 +817,11 @@ async def adapter(args):
                                              else "guard" if args.drain_guard else "1")
     else:
         os.environ.pop("Z0LIVE_UPLINK_DRAIN", None)
+    if args.hybrid_delay:
+        assert args.hybrid, "--hybrid-delay needs --hybrid"
+        os.environ["Z0LIVE_UPLINK_HYBRID_DELAY_MS"] = str(args.hybrid_delay)
+    else:
+        os.environ.pop("Z0LIVE_UPLINK_HYBRID_DELAY_MS", None)
     import mobile_live as live
     import grok_leg
     from aiohttp import ClientSession
@@ -861,7 +869,8 @@ async def adapter(args):
         jbs = [t.receiver._RTCRtpReceiver__jitter_buffer for t in call.mobile.getTransceivers() if t.kind == "audio"]
         jb_info = [{"type": type(j).__name__, "prefetch": j._prefetch, "capacity": j.capacity,
                     "guard": bool(getattr(j, "guard", False)), "paced": bool(getattr(j, "paced", False)),
-                    "hybrid": bool(getattr(j, "hybrid", False)), "slack_ms": getattr(j, "slack_ms", None)}
+                    "hybrid": bool(getattr(j, "hybrid", False)), "slack_ms": getattr(j, "slack_ms", None),
+                    "delay_ms": getattr(j, "delay_ms", None)}
                    for j in jbs]
         pilot = list(getattr(call, "uplink_jitter", []))
         c0 = [dict(j.counts) for j in pilot]
@@ -934,6 +943,8 @@ def main():
                     help="Z0LIVE_UPLINK_DRAIN=paced (R17 clock-d20: one slot per 20 ms tick, PLC slot on a hole)")
     ap.add_argument("--hybrid", action="store_true",
                     help="Z0LIVE_UPLINK_DRAIN=hybrid (R20: release on arrival, deadline PLC for a missing head)")
+    ap.add_argument("--hybrid-delay", type=int, default=0, metavar="MS",
+                    help="with --hybrid: Z0LIVE_UPLINK_HYBRID_DELAY_MS (F4i standing target delay; 0 = off)")
     ap.add_argument("--fixtures", default=str(Path(os.environ.get("TMPDIR", tempfile.gettempdir())) / "transport_bench_fx"))
     ap.add_argument("--workdir", default="")
     ap.add_argument("--world-out", default="")
