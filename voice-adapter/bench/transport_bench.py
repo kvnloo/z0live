@@ -55,6 +55,9 @@ transport_bench/8 (track F4h): measurement and schedules unchanged; config.jitte
 transport_bench/9 (track F4i): measurement and schedules unchanged.
   --hybrid-delay MS  (with --hybrid) sets Z0LIVE_UPLINK_HYBRID_DELAY_MS (standing target delay). config.jitter_buffer[]
                adds delay_ms.
+transport_bench/10 (track F4j): measurement and schedules unchanged.
+  --hybrid-delay adaptive  sets Z0LIVE_UPLINK_HYBRID_DELAY_MS=adaptive (adaptive standing delay). config.jitter_buffer[]
+               delay_ms = "adaptive"; adds delay_end_ms and delay_raises (policy state at the end of the run).
 """
 from __future__ import annotations
 
@@ -73,7 +76,7 @@ import wave
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "transport_bench/9"
+VERSION = "transport_bench/10"
 NS = time.perf_counter_ns
 HERE = Path(__file__).resolve().parent
 ADAPTER_DIR = HERE.parent
@@ -106,6 +109,16 @@ FAR_AT = 500  # 10 s media time
 SHAPE_HEAD = 50          # first 1 s unshaped: stable origin for aiortc's jitter buffer and timestamp mapper
 FREEZE_AT_MS = 15000     # media time of the freeze start (inside the scored window for --warmup 3 --seconds 30)
 FREEZE_MS = 300
+
+
+def hybrid_delay_arg(text: str):
+    """--hybrid-delay: a non-negative int (ms) or 'adaptive' (F4j)."""
+    if text.strip().lower() == "adaptive":
+        return "adaptive"
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("--hybrid-delay must be >= 0 or 'adaptive'")
+    return value
 
 
 def shape_schedule(condition: str, seed: int, n: int) -> list:
@@ -870,7 +883,9 @@ async def adapter(args):
         jb_info = [{"type": type(j).__name__, "prefetch": j._prefetch, "capacity": j.capacity,
                     "guard": bool(getattr(j, "guard", False)), "paced": bool(getattr(j, "paced", False)),
                     "hybrid": bool(getattr(j, "hybrid", False)), "slack_ms": getattr(j, "slack_ms", None),
-                    "delay_ms": getattr(j, "delay_ms", None)}
+                    "delay_ms": getattr(j, "delay_ms", None),
+                    "delay_end_ms": getattr(getattr(j, "policy", None), "delay", None),
+                    "delay_raises": getattr(getattr(j, "policy", None), "raises", None)}
                    for j in jbs]
         pilot = list(getattr(call, "uplink_jitter", []))
         c0 = [dict(j.counts) for j in pilot]
@@ -943,8 +958,9 @@ def main():
                     help="Z0LIVE_UPLINK_DRAIN=paced (R17 clock-d20: one slot per 20 ms tick, PLC slot on a hole)")
     ap.add_argument("--hybrid", action="store_true",
                     help="Z0LIVE_UPLINK_DRAIN=hybrid (R20: release on arrival, deadline PLC for a missing head)")
-    ap.add_argument("--hybrid-delay", type=int, default=0, metavar="MS",
-                    help="with --hybrid: Z0LIVE_UPLINK_HYBRID_DELAY_MS (F4i standing target delay; 0 = off)")
+    ap.add_argument("--hybrid-delay", type=hybrid_delay_arg, default=0, metavar="MS|adaptive",
+                    help="with --hybrid: Z0LIVE_UPLINK_HYBRID_DELAY_MS (F4i standing target delay; 0 = off; "
+                         "'adaptive' = F4j adaptive delay)")
     ap.add_argument("--fixtures", default=str(Path(os.environ.get("TMPDIR", tempfile.gettempdir())) / "transport_bench_fx"))
     ap.add_argument("--workdir", default="")
     ap.add_argument("--world-out", default="")

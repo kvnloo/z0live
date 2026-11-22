@@ -277,6 +277,84 @@ class StandingDelayTest(unittest.TestCase):
                 self.assertEqual(buf.slack_ms, SHAPER_SLACK_MS)
 
 
+def reorder_events(late_at, late_ms=65, n=200):
+    """Clean 20 ms arrivals 0..n-1, except the indices in `late_at`, which arrive `late_ms` late."""
+    return [(20 * i + (late_ms if i in late_at else 0), i) for i in range(n)]
+
+
+def adaptive():
+    return Hybrid(min_wait=SHAPER_SLACK_MS, grace=SHAPER_SLACK_MS, adaptive=True)
+
+
+class AdaptiveDelayTest(unittest.TestCase):
+    """F4j: adaptive standing delay. D = 0 while clean; a reorder or a late head (> one period past its target)
+    raises D at once to a rolling-quantile lateness target + margin, clamped to 40-60 ms; after a quiet hold D
+    decays 1 ms per released real frame (never a pause). PLC slack (90 ms) and park/jump are unchanged."""
+
+    def test_default_off_and_validated(self):
+        h = Hybrid()
+        self.assertFalse(h.adaptive)
+        self.assertEqual(h.delay, 0)
+        with self.assertRaises(ValueError):
+            Hybrid(adaptive=True, adapt_min=60, adapt_max=40)
+
+    def test_clean_stream_keeps_zero_delay(self):
+        h = adaptive()
+        slots = drive(h, [(20 * i, i) for i in range(100)], 2000)
+        self.assertEqual([(s.index, s.at, s.concealed) for s in slots], [(i, 20 * i, False) for i in range(100)])
+        self.assertEqual((h.delay, h.raises), (0, 0))
+
+    def test_small_jitter_does_not_raise(self):
+        h = adaptive()
+        drive(h, [(20 * i + (i * 7) % 15, i) for i in range(100)], 2000)  # <= 14 ms late, in order
+        self.assertEqual((h.delay, h.raises), (0, 0))
+
+    def test_reorder_raises_to_clamped_target_and_absorbs_the_next(self):
+        h = adaptive()
+        slots = drive(h, reorder_events({20, 40}, n=60), 1100)
+        self.assertFalse(any(s.concealed for s in slots))
+        at = {s.index: s.at for s in slots}
+        self.assertEqual(at[20] - at[19], 85)  # first event: D was 0, same pause as F4h
+        self.assertEqual(h.delay, 60)  # 65 ms late + 5 margin, clamped to 60
+        self.assertEqual(at[21], 21 * 20 + 60)  # raise costs no extra pause: the stream was already behind
+        self.assertEqual(at[40] - at[39], 25)  # second event absorbed (F4i H60 behaviour)
+        self.assertEqual(h.raises, 2)
+
+    def test_target_floor_is_40(self):
+        h = adaptive()
+        drive(h, reorder_events({20}, late_ms=25, n=40), 600)  # 25 ms late, out of order -> 30, clamped up to 40
+        self.assertEqual(h.delay, 40)
+
+    def test_decay_back_to_zero_without_a_pause(self):
+        h = adaptive()
+        slots = drive(h, reorder_events({20}, n=400), 8000)
+        self.assertEqual(h.delay, 0)
+        real = [s.at for s in slots if not s.concealed and s.index > 20]
+        self.assertLessEqual(max(b - a for a, b in zip(real, real[1:])), 20)  # shrinking never opens a gap
+        at = {s.index: s.at for s in slots}
+        self.assertEqual(at[150], 150 * 20 + 60)  # held for the quiet hold (3 s) before decaying
+        self.assertEqual(at[399], 399 * 20)
+
+    def test_lost_head_does_not_raise(self):
+        h = adaptive()
+        slots = drive(h, [(20 * i, i) for i in range(40) if i != 20], 900)
+        self.assertEqual(Slot(20, 20 * 20 + SHAPER_SLACK_MS, True), [s for s in slots if s.index == 20][0])
+        self.assertEqual((h.delay, h.raises), (0, 0))
+
+    def test_adapter_env_adaptive(self):
+        with mock.patch.dict(os.environ, {"Z0LIVE_UPLINK_HYBRID_DELAY_MS": "adaptive"}):
+            buf = AudioHybridJitterBuffer()
+            self.assertTrue(buf.policy.adaptive)
+            self.assertEqual((buf.policy.delay, buf.delay_ms, buf.slack_ms), (0, "adaptive", SHAPER_SLACK_MS))
+        with mock.patch.dict(os.environ, {"Z0LIVE_UPLINK_HYBRID_DELAY_MS": "40"}):
+            buf = AudioHybridJitterBuffer()
+            self.assertFalse(buf.policy.adaptive)
+            self.assertEqual(buf.delay_ms, 40)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("Z0LIVE_UPLINK_HYBRID_DELAY_MS", None)
+            self.assertFalse(AudioHybridJitterBuffer().policy.adaptive)
+
+
 class HybridFlagTest(unittest.TestCase):
     def test_hybrid_mode_installs_hybrid(self):
         r = RTCRtpReceiver("audio", SimpleNamespace(state="new"))

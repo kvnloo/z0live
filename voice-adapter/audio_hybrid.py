@@ -35,8 +35,21 @@ SHAPER_SLACK_MS = 90
 DELAY_ENV = "Z0LIVE_UPLINK_HYBRID_DELAY_MS"
 
 
+# F4j: Z0LIVE_UPLINK_HYBRID_DELAY_MS=adaptive selects an adaptive standing delay instead of a fixed D: D = 0 while the
+# stream is clean; a reorder (index below the newest accepted) or a late head (> one period past its target) raises D
+# at once to a rolling high quantile of recent event lateness + margin, clamped to 40-60 ms (R27 reorder-optimizer
+# idea, simplified: no histogram cost). After a quiet hold D decays by 1 ms per released real frame, so shrinking only
+# shortens inter-frame spacing and never opens a pause. Slack and park/jump are unchanged (far-late arrivals past the
+# grace do not train it).
+ADAPTIVE = "adaptive"
+
+
+def adaptive_delay() -> bool:
+    return os.environ.get(DELAY_ENV, "").strip().lower() == ADAPTIVE
+
+
 def standing_delay_ms() -> int:
-    """Z0LIVE_UPLINK_HYBRID_DELAY_MS as a non-negative int; unset or invalid = 0 (off)."""
+    """Z0LIVE_UPLINK_HYBRID_DELAY_MS as a non-negative int; unset or invalid (incl. "adaptive") = 0."""
     try:
         value = int(os.environ.get(DELAY_ENV, "0"))
     except ValueError:
@@ -62,8 +75,12 @@ class Hybrid:
     """
 
     def __init__(self, period=20, budget=3, guard=20, grace=50,
-                 min_wait=36, catchup=5, window=32, history=128, warmup=8, rebase_run=3, rebase_slop=8, delay=0):
+                 min_wait=36, catchup=5, window=32, history=128, warmup=8, rebase_run=3, rebase_slop=8, delay=0,
+                 adaptive=False, adapt_min=40, adapt_max=60, adapt_margin=5, adapt_quantile=0.9, adapt_events=16,
+                 adapt_hold=3000, adapt_step=1):
         if not (period >= catchup > 0 and budget > 0 and delay >= 0 and
+                0 <= adapt_min <= adapt_max and adapt_margin >= 0 and 0 < adapt_quantile <= 1 and adapt_events > 0
+                and adapt_hold >= 0 and adapt_step > 0 and
                 grace >= min_wait >= guard >= 0 and window > 0 and
                 history >= warmup > 0 and rebase_run >= 2 and 0 <= rebase_slop < period):
             raise ValueError("invalid tuning")
@@ -71,7 +88,14 @@ class Hybrid:
         self.grace, self.min_wait, self.catchup = grace, min_wait, catchup
         self.window, self.warmup = window, warmup
         self.rebase_run, self.rebase_slop = rebase_run, rebase_slop
-        self.delay = delay  # F4i standing target delay (ms); 0 = R20 release on arrival
+        self.delay = delay  # F4i standing target delay (ms); 0 = R20 release on arrival. F4j: current adaptive D
+        self.adaptive = bool(adaptive)
+        self.adapt_min, self.adapt_max, self.adapt_margin = adapt_min, adapt_max, adapt_margin
+        self.adapt_quantile, self.adapt_hold, self.adapt_step = adapt_quantile, adapt_hold, adapt_step
+        self.late_events = deque(maxlen=adapt_events)  # lateness (ms past the D=0 target) of recent events
+        self.last_event = None
+        self.raises = 0
+        self.high = None
         self.probe = None
         self.pending = {}
         self.offsets = deque(maxlen=history)
@@ -121,9 +145,30 @@ class Hybrid:
             self.next = index
         self.probe = None
         self.pending[index] = payload
+        if self.adaptive:
+            self._observe(index, offset, now)
         if not self.offsets or offset <= min(self.offsets) + self.grace:
             self.offsets.append(offset)
         return True
+
+    def _observe(self, index, offset, now):
+        """F4j: classify one accepted arrival; raise D at once on a reorder or a late head."""
+        reordered = self.high is not None and index < self.high
+        self.high = index if self.high is None else max(self.high, index)
+        if not self.offsets:
+            return
+        late = offset - min(self.offsets)
+        if late > self.grace:  # far-late / post-park path: not a sizing sample (R27; F4k scope)
+            return
+        if not ((reordered and late > self.delay) or late > self.delay + self.period):
+            return
+        self.late_events.append(late)
+        s = sorted(self.late_events)
+        q = s[min(len(s) - 1, int(self.adapt_quantile * len(s)))]
+        target = min(self.adapt_max, max(self.adapt_min, q + self.adapt_margin))
+        self.delay = max(self.delay, target)
+        self.last_event = now
+        self.raises += 1
 
     @property
     def deadline(self):
@@ -161,6 +206,9 @@ class Hybrid:
         if i in self.pending:
             self.run = 0
             self.last_plc = None
+            if (self.adaptive and self.delay and self.last_event is not None
+                    and now - self.last_event >= self.adapt_hold):
+                self.delay = max(0, self.delay - self.adapt_step)  # F4j decay: next target 1 ms earlier, no gap
             return Slot(i, now, False, self.pending.pop(i))
         self.run += 1
         self.last_plc = now
@@ -181,9 +229,9 @@ class AudioHybridJitterBuffer(JitterBuffer):
         self.paced = False
         self.hybrid = True
         self.policy = Hybrid(**{"min_wait": SHAPER_SLACK_MS, "grace": SHAPER_SLACK_MS,
-                                "delay": standing_delay_ms(), **tuning})
+                                "delay": standing_delay_ms(), "adaptive": adaptive_delay(), **tuning})
         self.slack_ms = self.policy.min_wait
-        self.delay_ms = self.policy.delay
+        self.delay_ms = ADAPTIVE if self.policy.adaptive else self.policy.delay
         self.closed = False
         self.counts = Counter()
         self.concealed_ts = []  # raw RTP timestamps of PLC slots (bench accounting)
