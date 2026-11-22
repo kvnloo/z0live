@@ -43,6 +43,12 @@ transport_bench/5 (track F4d): measurement identical to /4; the six /4 schedules
   --condition far_late      packets 500-501 +2001 ms, 502-508 +181 ms (R15 far-late, frame k = packet 500 + k).
   --condition far_late_mid  packets 700-704 +2001 ms (R15 far-late-midstream, frames 200-204).
   --drain-guard  sets Z0LIVE_UPLINK_DRAIN=guard (R15 guarded drain-1). config.jitter_buffer[].guard records it.
+transport_bench/6 (track F4e): measurement and the seven /5 schedules unchanged; one new arm.
+  --paced      sets Z0LIVE_UPLINK_DRAIN=paced (R17 clock-d20 pacer, audio_pacer.py). config.jitter_buffer[].paced.
+  result["shaped"] adds: concealed_frames (scored source slots the pacer replaced with a PLC request; these are no
+               longer counted as delivered, so delivered + concealed + missing = expected), longest_real_gap_ms
+               (worst pause between ws writes that carry at least one REAL frame; for arms without PLC this equals
+               longest_ws_write_gap_ms). longest_provider_gap_ms stays the output pause (any audio, PLC included).
 """
 from __future__ import annotations
 
@@ -61,7 +67,7 @@ import wave
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "transport_bench/5"
+VERSION = "transport_bench/6"
 NS = time.perf_counter_ns
 HERE = Path(__file__).resolve().parent
 ADAPTER_DIR = HERE.parent
@@ -598,23 +604,29 @@ def install(probe: Probe):
         aev.Handle._run = run
 
 
-def shaped(p: Probe, w: dict, t_lo: int, t_hi: int, grace_ns: int = 1_000_000_000) -> dict:
+def shaped(p: Probe, w: dict, t_lo: int, t_hi: int, grace_ns: int = 1_000_000_000, concealed_ts=()) -> dict:
     """Per uplink frame the phone sent in [t_lo, t_hi - grace] (unshaped send time): delivered to the provider ws
     (and when), or missing. Missing = lost on the network or dropped by the receiver (late/overflow)."""
     r = p.r
     if not r["rx"] or not w.get("shape"):
         return {}
     first_raw = r["rx"][0][0]
-    written = {}
+    plc = {(ts - first_raw) % (1 << 32) for ts in concealed_ts}  # /6: pacer PLC slots are not real frames
+    written, real_writes = {}, []
     for _t0, t1, _n, frames in r["append"]:
         for pts, _ in frames:
-            written.setdefault(pts, t1)
-    added, missing_idx, lost_net = [], [], 0
+            if pts not in plc:
+                written.setdefault(pts, t1)
+        if any(pts not in plc for pts, _ in frames) and t_lo <= t1 <= t_hi:
+            real_writes.append(t1)
+    added, missing_idx, lost_net, concealed = [], [], 0, 0
     sent = [row for row in w["shape"] if t_lo <= row[2] <= t_hi - grace_ns]
     for k, (ts, _seq, t_nom, d) in enumerate(sent):
         pts = (ts - first_raw) % (1 << 32)
         if pts in written:
             added.append(written[pts] - t_nom)
+        elif pts in plc:
+            concealed += 1
         else:
             missing_idx.append(k)
             lost_net += d < 0
@@ -632,6 +644,7 @@ def shaped(p: Probe, w: dict, t_lo: int, t_hi: int, grace_ns: int = 1_000_000_00
     def q(x):
         return round(pct(ms, x), 2) if ms else None
     return {"frames_expected": len(sent), "frames_delivered": len(added), "missing_frames": len(missing_idx),
+            "concealed_frames": concealed, "longest_real_gap_ms": gap(real_writes),
             "missing_lost_on_network": lost_net, "missing_dropped_by_receiver": len(missing_idx) - lost_net,
             "longest_missing_run_ms": 20 * best,
             "longest_provider_gap_ms": gap([t for t, _n in w["appends"] if t_lo <= t <= t_hi]),
@@ -791,10 +804,10 @@ async def adapter(args):
         os.environ["Z0LIVE_ADAPTIVE_UPLINK_JITTER"] = "1"
     else:
         os.environ.pop("Z0LIVE_ADAPTIVE_UPLINK_JITTER", None)
-    if args.drain or args.drain_guard:
+    if args.drain or args.drain_guard or args.paced:
         assert not args.adaptive and args.prefetch is None, "--drain replaces the stock buffer; use it alone"
-        assert not (args.drain and args.drain_guard), "--drain and --drain-guard are separate arms"
-        os.environ["Z0LIVE_UPLINK_DRAIN"] = "guard" if args.drain_guard else "1"
+        assert args.drain + args.drain_guard + args.paced == 1, "--drain, --drain-guard and --paced are separate arms"
+        os.environ["Z0LIVE_UPLINK_DRAIN"] = "paced" if args.paced else "guard" if args.drain_guard else "1"
     else:
         os.environ.pop("Z0LIVE_UPLINK_DRAIN", None)
     import mobile_live as live
@@ -843,7 +856,8 @@ async def adapter(args):
         await asyncio.sleep(args.warmup + args.reply_delay)
         jbs = [t.receiver._RTCRtpReceiver__jitter_buffer for t in call.mobile.getTransceivers() if t.kind == "audio"]
         jb_info = [{"type": type(j).__name__, "prefetch": j._prefetch, "capacity": j.capacity,
-                    "guard": bool(getattr(j, "guard", False))} for j in jbs]
+                    "guard": bool(getattr(j, "guard", False)), "paced": bool(getattr(j, "paced", False))}
+                   for j in jbs]
         pilot = list(getattr(call, "uplink_jitter", []))
         c0 = [dict(j.counts) for j in pilot]
         mono_off = NS() - int(time.monotonic() * 1e9)
@@ -866,7 +880,7 @@ async def adapter(args):
                      "hops": args.hops, "qos": args.qos, "python": sys.version.split()[0], "engine": "grok", "frame_ms": 20,
                      "condition": args.condition, "seed": args.seed, "shaper": CONDITIONS[args.condition],
                      "prefetch": args.prefetch, "adaptive": args.adaptive, "drain": args.drain, "jitter_buffer": jb_info}
-    sh = shaped(probe, w, t_lo, t_hi)
+    sh = shaped(probe, w, t_lo, t_hi, concealed_ts=[ts for j in jbs for ts in getattr(j, "concealed_ts", ())])
     if sh:
         t_first = w["shape"][0][2]
         sh["freeze_in_window"] = bool(CONDITIONS[args.condition]["freeze"]
@@ -911,6 +925,8 @@ def main():
     ap.add_argument("--drain", action="store_true", help="Z0LIVE_UPLINK_DRAIN=1 (R13 drain-1 buffer, prefetch 1)")
     ap.add_argument("--drain-guard", action="store_true",
                     help="Z0LIVE_UPLINK_DRAIN=guard (R15: drain-1 that ignores packets behind its origin)")
+    ap.add_argument("--paced", action="store_true",
+                    help="Z0LIVE_UPLINK_DRAIN=paced (R17 clock-d20: one slot per 20 ms tick, PLC slot on a hole)")
     ap.add_argument("--fixtures", default=str(Path(os.environ.get("TMPDIR", tempfile.gettempdir())) / "transport_bench_fx"))
     ap.add_argument("--workdir", default="")
     ap.add_argument("--world-out", default="")
