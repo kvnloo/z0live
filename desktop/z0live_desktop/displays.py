@@ -35,6 +35,22 @@ current view. Say what the result says: it moved only when the result is ok; a r
 timeout means it did not (or may not have) happened. Never claim the screen changed without an ok result.
 """
 
+CARD_GUIDANCE = """
+The globe can also show sourced cards. For a question about what is happening somewhere (flights, ships,
+quakes, fires, a satellite pass, public cameras, news, storms) call globe with show_card; for "brief me on
+X" call globe with brief and {place}. Read back the result: its value, source and freshness, and its
+unknowns. A needs-key or unavailable result means no data was shown; say which source is missing.
+"""
+
+
+def guidance_for(display_tools):
+    """Persona guidance for this mint: the globe paragraph, plus the card paragraph when the display has cards."""
+    names = set()
+    for tool in display_tools or ():
+        if tool.get("name") == "globe":
+            names = set(tool.get("parameters", {}).get("properties", {}).get("action", {}).get("enum", []))
+    return GUIDANCE + (CARD_GUIDANCE if "show_card" in names else "")
+
 
 class DisplayError(ValueError):
     pass

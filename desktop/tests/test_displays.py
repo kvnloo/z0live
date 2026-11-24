@@ -193,6 +193,26 @@ class BrokerDisplayTests(unittest.TestCase):
                 self.store.new_session(self.other, {"client": "web", "tools": [
                     {"type": "function", "name": "globe", "parameters": {"type": "object"}}]})
 
+    def test_card_guidance_only_when_the_display_offers_cards(self):
+        from z0live_desktop.displays import CARD_GUIDANCE, GUIDANCE, guidance_for
+
+        self.assertEqual(guidance_for([]), GUIDANCE)
+        self.store.displays.register(self.device, {"display": "gev", "tools": TOOLS})
+        plain = guidance_for(self.store.displays.mint_tools())
+        self.assertEqual(plain, GUIDANCE)
+        self.assertNotIn("show_card", plain)
+        cards = TOOLS + [
+            {"name": "show_card", "description": "Show a card from a real GEV query"},
+            {"name": "brief", "description": "Brief card"},
+        ]
+        self.store.displays.register(self.device, {"display": "gev", "tools": cards})
+        with_cards = guidance_for(self.store.displays.mint_tools())
+        self.assertTrue(with_cards.startswith(GUIDANCE))
+        self.assertTrue(with_cards.endswith(CARD_GUIDANCE))
+        self.assertIn("needs-key", with_cards)
+        globe = self.store.displays.mint_tools()[0]
+        self.assertIn("show_card", globe["parameters"]["properties"]["action"]["enum"])
+
     def test_mint_persona_lists_globe_only_when_available(self):
         from z0live_desktop import core
 

@@ -276,8 +276,8 @@ def mint(context, tools, display_tools=()):
     live_tools = builtin_tools() + display_tools + tools
     guidance = ""
     if display_tools:
-        from .displays import GUIDANCE
-        guidance = GUIDANCE
+        from .displays import guidance_for
+        guidance = guidance_for(display_tools)
     instructions = (
         INSTRUCTIONS
         + guidance
