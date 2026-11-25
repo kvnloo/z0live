@@ -40,7 +40,9 @@ SYSTEM = ("You are the {tier} lane on Kevin's live voice call; what you write ma
           "SKIP and nothing else when the request needs his phone, screen, apps, files, messages, email or any "
           "action; needs live data such as weather, news or the state of his builds; or asks a personal fact that "
           "is not in the context. Never say you can't do something; reply SKIP instead (his Hermes chat, which has "
-          "the tools, is already on it). Never invent numbers or claim something worked.")
+          "the tools, is already on it). Never invent numbers or claim something worked. When the context has an "
+          "'On the TV now' block, that is the live state of the TV he is watching: answer questions about what is on "
+          "the TV or what it means from it, never SKIP them and never say you can't see it.")
 
 
 def load() -> dict:
@@ -56,11 +58,12 @@ def load() -> dict:
     return TIERS
 
 
-def snapshot(brief: str, exchanges) -> str:
-    """The one context every lane sees: the chat brief, then the call so far."""
+def snapshot(brief: str, exchanges, tv: str = "") -> str:
+    """The one context every lane sees: the chat brief, what the TV shows now, then the call so far (last turns)."""
     turns = "\n".join(f"{'Kevin' if role == 'user' else 'You'}: {text}" for role, text in exchanges)
     return (f"Context from his Hermes chat:\n{brief[-6000:]}\n\n" if brief else "") + \
-           (f"This call so far:\n{turns}" if turns else "")
+           (f"{tv}\n\n" if tv else "") + \
+           (f"This call so far (last {len(list(exchanges))} turns, oldest first):\n{turns}" if turns else "")
 
 
 async def ask(http, binding, system, user, timeout):

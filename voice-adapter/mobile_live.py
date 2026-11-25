@@ -40,6 +40,8 @@ import chat_continuity  # noqa: E402 - sibling module (voice turns land in the o
 import call_brief  # noqa: E402 - sibling module (context packet in the session instructions)
 import grok_leg  # noqa: E402 - sibling module (Grok Voice as the voice model)
 import tiers  # noqa: E402 - sibling module (fast/medium/slow model lanes)
+import tv_context  # noqa: E402 - sibling module (what the z0 lanes TV shows, for every lane)
+TV_BASE = os.environ.get("Z0LIVE_TV_BASE", "http://127.0.0.1:8793")
 import guest_voice  # noqa: E402
 import answer_delivery  # noqa: E402 - sibling module (what each voice has actually said)
 from subscription_leg import Speaker, SubscriptionLeg  # noqa: E402
@@ -103,11 +105,14 @@ def _ttft_key():
     return ""
 
 
+CALL_TURNS = 10  # every lane gets the call's last 10 finished turns (N160, 11-25: lanes saw only his last sentence)
 FAST_SYSTEM = ("You are the instant fast lane ({who}) on Kevin's live voice call; this very answer is the fast lane he "
                "hears first. Answer in one or two short spoken sentences from the context. Never guess whether something "
                "worked or what he heard. If the context can't answer it, reply with exactly SKIP (slower lanes are already "
                "checking; never say so yourself). Most important fact first. Never invent numbers. "
-               "Kevin's Hermes chat runs on his PC with adb to his phone: it can screenshot and read his screen, watch logs and run commands. Never say you can't see his screen or aren't connected to the call. Screen, phone and action requests: reply SKIP so the chat does them.")
+               "Kevin's Hermes chat runs on his PC with adb to his phone: it can screenshot and read his screen, watch logs and run commands. Never say you can't see his screen or aren't connected to the call. Screen, phone and action requests: reply SKIP so the chat does them. "
+               "Exception: an 'On the TV now' block in the ask is the live state of the TV he is watching; answer what is "
+               "on the TV or what it means from it.")
 
 
 class WarmHaiku:
@@ -477,7 +482,7 @@ class Protocol:
         self.turn_text = {"user": "", "assistant": ""}
         self.last_user = ""
         self.last_delegation = ""
-        self.exchanges = deque(maxlen=8)  # finished (role, text) turns, for the z0live handoff
+        self.exchanges = deque(maxlen=CALL_TURNS)  # finished (role, text) turns: lane context and the z0live handoff
         self.seen = deque(maxlen=256)
         self.started_at = time.monotonic()
 
@@ -1885,7 +1890,8 @@ class Call:
         tiers are traced, not spoken: on 11-20 three tier answers and Hermes landed within 4.4 s and the voice
         spoke a garbled merge. Lanes go quiet once a newer request starts or Hermes answers."""
         began, cfg = time.monotonic(), tiers.load()
-        context = tiers.snapshot(self.context_text, list(self.protocol.exchanges))
+        tv = await self.tv_now(did)
+        context = tiers.snapshot(self.context_text, list(self.protocol.exchanges), tv)
         said = self.__dict__.setdefault("tier_said", {}).setdefault(did, [])
 
         async def one(name):
@@ -1901,6 +1907,23 @@ class Call:
                 said.append(text)
                 self.counts["tier_first_spoken"] += 1
                 self.trace("lanes.spoken", did=did, tier=name, model=model, first=True)
+
+    async def tv_now(self, did, wait=1.0):
+        """What the TV shows right now (tv_context, cached 5 s), or "" if the TV server is slow or down."""
+        began = time.monotonic()
+        try:
+            tv = await asyncio.wait_for(asyncio.to_thread(tv_context.text, TV_BASE, wait), wait + 0.2)
+        except Exception:  # noqa: BLE001 - no TV block is better than a late lane
+            tv = ""
+        self.trace("lanes.context", did=did, tv=bool(tv), tv_view=tv.split(": the ", 1)[-1][:40] if tv else None,
+                   turns=len(self.protocol.exchanges), s=round(time.monotonic() - began, 3))
+        return tv
+
+    def recent_block(self, tv):
+        """The per-ask preamble for the warm fast lane: the TV now, then the call's last turns."""
+        turns = "\n".join(f"{'Kevin' if r == 'user' else 'You'}: {t}" for r, t in self.protocol.exchanges)
+        return ((tv + "\n\n") if tv else "") + (
+            f"This call so far (last {len(self.protocol.exchanges)} turns, oldest first):\n{turns}\n\n" if turns else "")
 
     async def start_haiku(self):
         began, haiku = time.monotonic(), self.haiku
@@ -1961,8 +1984,10 @@ class Call:
         if SESSION_WORDS.search(request or ""):
             facts = await asyncio.to_thread(live_sessions)
             self.trace("delegation.sessions", did=did, n=len(facts.splitlines()))
-        ask = request + (f"\n\nLive Hermes sessions right now (newest first):\n{facts}\nSummarize the top few in at most "
-                         "three short spoken sentences, most important first." if facts else "")
+        pre = self.recent_block(await self.tv_now(did))
+        ask = (pre + "Kevin just said: " if pre else "") + request + (
+            f"\n\nLive Hermes sessions right now (newest first):\n{facts}\nSummarize the top few in at most "
+            "three short spoken sentences, most important first." if facts else "")
         text = ""
         if self.haiku:
             began = time.monotonic()
