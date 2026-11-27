@@ -14,4 +14,8 @@ if [ ! -x "$DIR/voice-adapter/.venv/bin/python" ]; then
   "$DIR/voice-adapter/.venv/bin/pip" install -q --disable-pip-version-check -r "$DIR/voice-adapter/requirements.lock"
 fi
 "$REPO/deploy/macos/rolling-restart.sh" "$DIR"
+# Point the Hermes chat tool (plugin link) at this release so typed z0live tools match the voice slot.
+# Only an existing symlink is moved; a real directory there is left alone. New chats pick it up.
+LINK=${Z0LIVE_PLUGIN_LINK:-$HOME/.hermes/profiles/tek/plugins/z0live}
+if [ -L "$LINK" ]; then ln -sfn "$DIR" "$LINK"; echo "plugin link $LINK -> $DIR"; fi
 echo "$(date '+%F %T') released $SHA via rolling restart" | tee -a "$HOME/.local/share/z0live/deploy.log"
