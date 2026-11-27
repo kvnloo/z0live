@@ -255,7 +255,7 @@ The client is the user's existing Hermes chat with its chosen model, tools and a
 When you delegate, say at most a short neutral line such as "Let me check." The request may
 already be running, may wait in line or may be refused, so never promise new work, say you are
 taking it on or handling it, or promise receipts or a follow-up. The client's answer, queued
-notice or refusal says what happened; say that.
+notice or refusal says what happened; say that. While work runs, stay quiet unless Kevin asks.
 Do not claim work happened until the client returns its actual result. Progress arriving on
 the commentary channel is silent context, not something to read aloud. Present an Agent
 Final Message as your own concise answer. Never narrate routing or backend plumbing.
@@ -275,22 +275,11 @@ REFRESH_LOCK = threading.Lock()
 HOST_DELEGATION = os.environ.get("HERMES_MOBILE_VOICE_CLIENT_DELEGATION", "") != "1"
 HERMES_BIN = os.environ.get("HERMES_BIN", str(Path.home() / ".hermes/hermes-agent/venv/bin/hermes"))
 DELEGATION_TIMEOUT_SECONDS = 600
-# Fire-and-receipt (A0190/A0124): a request made while this call's chat turn runs goes to a Hermes background agent
-# beside it, so a 95-411 s turn no longer holds (or redirects) it. A Hermes request still running after
-# RECEIPT_SECONDS gets one spoken receipt; its answer is spoken when it lands. SIDE_MAX bounds the background agents
-# one call may run at once; past it, a request waits in the call's line (QUEUE_MAX) and the voice says so. It is
-# never submitted into the busy chat: the dashboard redirects the running turn, so the request had no answer of its
-# own and the running request was answered with the redirect's words.
-RECEIPT_SECONDS = float(os.environ.get("Z0LIVE_RECEIPT_SECONDS", "8"))
-RECEIPT = "Still working on that in Hermes; ask anything else meanwhile."  # says what runs, promises nothing
+# Bound the background agents one call may run at once. Requests beyond the bound queue
+# rather than redirecting a busy chat.
 SIDE_MAX = 3
-# Task H (11-27): after that one receipt the voice went silent for up to 224 s (chat turns of 232 and 338 s; a fold
-# into a busy turn got no line at all for 184 s). A request still running hears its elapsed time at PROGRESS_AT, and at
-# CAP_SECONDS one honest line saying where its answer will land; the work goes on and its answer is still spoken if the
-# call is open. Background agents answered 6 of 7 requests in 2.8-6.5 s (all 11-27 ones by 16 s), so past 90 s is the
-# tail that went silent. A status line waits for a gap: never over Kevin, never over the voice's own reply.
-PROGRESS_AT = (30, 60)
-CAP_SECONDS = float(os.environ.get("Z0LIVE_CAP_SECONDS", "90"))
+# Keep recognizing the old reminders in recorded call replays.
+RECEIPT = "Still working on that in Hermes; ask anything else meanwhile."
 PROGRESS = "Still on that in Hermes, {seconds} seconds so far."
 CAP = ("No answer on that after {seconds} seconds. It keeps running in Hermes; if it finishes while we're still on, "
        "you'll hear it here, and it lands {where} and on the TV.")
@@ -872,7 +861,8 @@ class GPTGuest:
                         "For questions about your work or history, delegate to your own Hermes, then speak "
                         "its answer. When you delegate, say at most a short neutral line such as \"Let me check\"; "
                         "never promise new work, say you are taking it on or handling it, or promise receipts or a "
-                        "follow-up. Never invent work. Notes about what Hermes said are silent background.")
+                        "follow-up. While work runs, stay quiet unless Kevin asks. Never invent work. "
+                        "Notes about what Hermes said are silent background.")
         self.subscription = self.new_subscription(active=True) if config else None
         self.protocol = Protocol(host_delegation=True)
         self.closed = False
@@ -1476,7 +1466,6 @@ class Call:
         self.host_slots = turn_slots.TurnSlots(HOST_MAX, QUEUE_MAX)
         self.chat_slots = turn_slots.TurnSlots(1 + SIDE_MAX, QUEUE_MAX)
         self.told_queued: dict[str, float] = {}  # did -> when the voice was told it is queued (no "still working")
-        self.hermes_path: dict[str, str] = {}  # did -> where its Hermes run went: background, chat or host (WHERE)
         self.protocol = Protocol(host_delegation=HOST_DELEGATION)
         self.counts = Counter()
         self.created = time.monotonic()
@@ -1903,7 +1892,6 @@ class Call:
             job = self.spawn(self.ask_hermes(did, request))
             self.pending_delegations.add(job)
             job.add_done_callback(self.pending_delegations.discard)
-            self.spawn(self.receipt(did, job))
             self.latest_did = did  # an older question's lanes go quiet once this one starts
             self.watch_lane_cards(did, request)
             if TIERS_ON:
@@ -2278,7 +2266,6 @@ class Call:
                     # The dashboard is down or refused the run before it began: the CLI is all that is left.
                     self.trace("delegation.dashboard_unreachable", did=did, error=type(exc).__name__,
                                detail=str(exc)[:200])
-        self.hermes_path[did] = "host"
         async with self.host_slots.slot(did, self.queued_notice(did)):
             self.dequeued(did)
             context = self.host_context()
@@ -2334,7 +2321,6 @@ class Call:
                 if self.__dict__.get("chat_turn") == did:
                     self.chat_turn = None
             if answer:
-                self.hermes_path[did] = "chat"
                 self.counts["chat_turns"] += 1
                 self.trace("delegation.chat", did=did, chat=sid)
                 return answer
@@ -2344,7 +2330,6 @@ class Call:
         return await self.ask_background(did, request, sid)
 
     async def ask_background(self, did, request, sid):
-        self.hermes_path[did] = "background"
         # A read-only indexed read, 0.4 ms on tek's 265k-message store (11-27); inline, so the replay clock never
         # advances under it the way a thread hop let it.
         memory = chat_continuity.chat_memory(self.profile, sid)
@@ -2396,61 +2381,6 @@ class Call:
 
     async def sleep(self, seconds):  # the replay runs this on its own clock
         await asyncio.sleep(seconds)
-
-    async def until(self, job, at):
-        """Wait until `at` (monotonic) or the job ends; True while the job still runs on an open call."""
-        if (wait := at - time.monotonic()) > 0 and not job.done():
-            timer = asyncio.ensure_future(self.sleep(wait))
-            try:
-                await asyncio.wait({job, timer}, return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                timer.cancel()
-        return not job.done() and not self.closed
-
-    def floor_busy(self):
-        """Kevin is talking, the voice is mid-reply or was just handed a line: the lane cards' gate (card_floor_free).
-        The duplex floor queues a status line itself (lane=True)."""
-        return not self.duplex and not self.card_floor_free(time.monotonic())
-
-    async def receipt(self, did, job):
-        """Status lines for a Hermes request still running: a receipt at RECEIPT_SECONDS, its elapsed time at
-        PROGRESS_AT, then at CAP_SECONDS one honest line saying where the answer will land, and no more. Each waits
-        for a gap in the talk (a line deferred past the next mark gives way to it). None for a request a lane already
-        answered or one not yet running (it was told it is queued); its answer is spoken whenever it lands."""
-        began = time.monotonic()
-        marks = ([(RECEIPT_SECONDS, "receipt")] + [(s, "progress") for s in PROGRESS_AT if RECEIPT_SECONDS < s < CAP_SECONDS]
-                 + [(CAP_SECONDS, "cap")])
-        for i, (mark, kind) in enumerate(marks):
-            if not await self.until(job, began + mark):
-                return
-            if did in self.__dict__.get("first_said", {}):
-                return
-            if "running" not in (self.host_slots.state(did), self.chat_slots.state(did)):
-                continue  # still queued: "still working on it" would not be true
-            limit = began + (marks[i + 1][0] if i + 1 < len(marks) else DELEGATION_TIMEOUT_SECONDS)
-            while self.floor_busy():
-                if time.monotonic() >= limit or not await self.until(job, min(limit, time.monotonic() + 0.5)):
-                    break
-            if job.done() or self.closed or self.floor_busy():
-                if job.done() or self.closed:
-                    return
-                self.trace("delegation.status_deferred", did=did, kind=kind)
-                continue
-            now = time.monotonic()
-            if kind == "progress" and now - self.__dict__.get("status_at", float("-inf")) < 10:
-                continue  # another request's line just played: one status line at a time for the call
-            seconds = int(now - began) // 5 * 5
-            if kind == "receipt":
-                text = RECEIPT
-            elif kind == "progress":
-                text = PROGRESS.format(seconds=seconds)
-            else:
-                text = CAP.format(seconds=seconds, where=WHERE[self.hermes_path.get(did, "background")])
-            self.status_at = now
-            self.counts["receipts" if kind == "receipt" else f"status_{kind}"] += 1
-            self.trace("delegation.receipt" if kind == "receipt" else f"delegation.{kind}", did=did,
-                       s=round(now - began, 3), path=self.hermes_path.get(did))
-            self.speak_for(did, text, lane=True)  # a status line: the answer supersedes it unsaid, as a lane guess
 
     async def audio_health(self):
         """Once a second for the first 60 s: frames each way and event-loop lag (choppy starts, 11-16)."""

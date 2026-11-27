@@ -368,7 +368,7 @@ def register(ctx) -> None:
                       check_fn=lambda: bool(lines and _secret(PROGRESS_TOKEN_ENV)),
                       schema={"name": "z0live_say",
                               "description": "Send a stock progress line to the live call for this Hermes session. "
-                                             "Use during work, not for the final answer.",
+                                             "Use only when the caller asks for a progress update.",
                               "parameters": {"type": "object", "additionalProperties": False, "required": ["text"],
                                              "properties": {"text": {"type": "string", "enum": lines}}}},
                       description="Speak a progress line in the linked live call", emoji="🎙️")

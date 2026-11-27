@@ -150,15 +150,6 @@ class ReplayContract(unittest.TestCase):
         self.assertLess(report["own_answer_s"]["d2"], 10)  # its own work (6 s), not the long turn's 95 s
         self.assertLess(report["own_answer_s"]["d1"], 100)  # the long work still lands, spoken when it does
 
-    def test_a_long_hermes_request_gets_a_spoken_receipt_within_seconds(self):
-        # A0190: "On it", then minutes of silence (8 of 23 delegations ran over 60 s on 11-20).
-        rows = (turn(5, 10, "user", "Check how much of my usage I have left across every account", "u1")
-                + delegation(9.8, "d1", "usage left") + turn(10, 11, "assistant", "On it.", "a1")
-                + hermes("d1", 95, "You have about forty percent left on the main account."))
-        report = run(rows)
-        self.assertLessEqual(report["receipt_s"].get("d1", 999), 12)
-        self.assertEqual(report["duplicate_finals"], {})
-
     def test_a_failed_background_agent_is_spoken_not_silent(self):
         rows = (turn(5, 10, "user", "Check every server we run", "u1") + delegation(9.8, "d1", "servers")
                 + turn(10, 11, "assistant", "On it.", "a1") + hermes("d1", 60, "All servers are up.")
@@ -410,8 +401,7 @@ class PeopleOnTheCall(unittest.TestCase):
         self.assertIn("d3", report["own_answer_s"])
         about = ["".join(c.get("text", "") for c in e.get("content", []))
                  for _, e in neutral.sent if e.get("delegation_item_id") == "d3" and e.get("channel") == "speakable"]
-        answers = [text for text in about if mobile_live.RECEIPT not in text]  # the receipt: the run really runs
-        self.assertTrue(answers[0].startswith(replay.FINAL) and "already going as card 7" in answers[0], about)
+        self.assertTrue(about[0].startswith(replay.FINAL) and "already going as card 7" in about[0], about)
         self.assertFalse([text for text in about if mobile_live.promises_new_work(text)])
 
     def test_a_request_the_bot_talks_over_is_judged_on_the_whole_utterance(self):
@@ -735,7 +725,7 @@ def replay_rows(rows, **kw):
     return r, asyncio.run(r.run())
 
 
-class HermesPathNeverSilent(unittest.TestCase):
+class HermesBackgroundPath(unittest.TestCase):
     """Task H, 11-27: the deep-answer path was slow or silent. Chat turns took 24.9, 232 and 338 s with one receipt
     and then silence; background agents answered in 5.5-16 s (calls 120608 and 121336). Call 114034 folded its one
     request into a chat turn already running from outside the call: no receipt, then 184 s of silence."""
@@ -775,43 +765,22 @@ class HermesPathNeverSilent(unittest.TestCase):
         self.assertEqual(report["held"], [])
         self.assertIn("210 gigabytes", report["answers"].get("d1", ""))
 
-    def test_a_long_request_hears_progress_with_elapsed_time_then_an_honest_cap_and_still_gets_its_answer(self):
-        # 120608 at 84.9 s: one receipt at 8 s, then 224 s of silence before the chat turn answered.
-        rows = (turn(80, 84.5, "user", "Sort every photo from the trip into albums by day", "u1")
-                + delegation(84.9, "d1", "sort the trip photos") + turn(85, 86, "assistant", "Let me check.", "a1")
-                + hermes("d1", 232, "The trip photos are sorted into six albums."))
-        import mobile_live
-        r, report = replay_rows(rows)
-        lines = said_to(r, "d1")
-        status = [(round(t - 84.9, 1), x) for t, x in lines if mobile_live.status_line(x)]
-        self.assertTrue(status and status[0][0] <= 9, status)
-        progress = [s for s in status if "seconds" in s[1] and "No answer" not in s[1]]
-        self.assertGreaterEqual(len(progress), 2, status)
-        self.assertTrue(any("30 seconds" in x for _, x in progress), status)
-        cap = [s for s in status if s[1].startswith("No answer")]
-        self.assertEqual(len(cap), 1, status)
-        self.assertTrue(85 <= cap[0][0] <= 100, cap)
-        self.assertIn("TV", cap[0][1])
-        self.assertTrue(all(t <= cap[0][0] for t, _ in status), "nothing repeats past the cap")
-        for _, x in status:
-            self.assertFalse(mobile_live.promises_new_work(x), x)
-        self.assertIn("sorted into six albums", report["answers"].get("d1", ""), "the late answer is still spoken")
-        self.assertEqual(report["receipt_s"].get("d1", 999) <= 9, True)
-
-    def test_no_progress_line_while_kevin_is_talking(self):
-        rows = (turn(5, 10, "user", "Check how much of my usage I have left across every account", "u1")
-                + delegation(9.8, "d1", "usage left") + turn(10, 11, "assistant", "On it.", "a1")
-                + hermes("d1", 120, "You have about forty percent left on the main account.")
-                + [{"t": 14.0, "src": "provider", "rx": {"type": "turn.created", "turn": {"id": "u2", "role": "user",
-                                                                                          "transcript": "And"}}},
-                   {"t": 14.0, "input_loud": True}, {"t": 50.0, "input_loud": False},
-                   {"t": 50.2, "src": "provider", "rx": {"type": "turn.done", "turn": {
-                       "id": "u2", "role": "user", "transcript": "And a long story about the bike ride that keeps going"}}}])
-        import mobile_live
+    def test_overlapping_long_requests_only_send_their_results(self):
+        # The voice gives one brief hand-off for each ask. Both requests run past the old
+        # reminder timers, and the second is an explicit status question during the first.
+        rows = (turn(80, 84.5, "user", "Sort the trip photos into albums by day", "u1")
+                + delegation(84.9, "d1", "sort the trip photos")
+                + turn(85, 86, "assistant", "Let me check.", "a1")
+                + hermes("d1", 232, "The trip photos are sorted into six albums.")
+                + turn(95, 97, "user", "How far along is the photo sorting?", "u2")
+                + delegation(97.1, "d2", "photo sorting status")
+                + turn(98, 99, "assistant", "Let me check.", "a2")
+                + hermes("d2", 120, "The photos are still being sorted."))
         r, _ = replay_rows(rows)
-        status = [t for t, x in said_to(r, "d1") if mobile_live.status_line(x)]
-        self.assertFalse([t for t in status if 14.0 <= t < 50.2], status)
-        self.assertTrue(any(50.2 <= t <= 55 for t in status), ("the deferred line plays once he stops", status))
+        self.assertEqual([text for _, text in said_to(r, "d1")],
+                         ["The trip photos are sorted into six albums."])
+        self.assertEqual([text for _, text in said_to(r, "d2")],
+                         ["The photos are still being sorted."])
 
     def test_a_quick_background_answer_hears_no_status_line(self):
         rows = (turn(5, 10, "user", "What is on my calendar today?", "u1") + delegation(9.8, "d1", "calendar")

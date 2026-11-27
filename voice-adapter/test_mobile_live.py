@@ -285,7 +285,7 @@ class ConcurrentHostTurnTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_new_request_reaches_hermes_while_an_earlier_one_runs(self):
         call, sent = await self.call()
         call.protocol.seen.extend(['d1', 'd2'])
-        with patch.object(live.subprocess, 'run', side_effect=self.hermes), patch.object(live, 'RECEIPT_SECONDS', 30):
+        with patch.object(live.subprocess, 'run', side_effect=self.hermes):
             first = asyncio.ensure_future(call.host_delegate('d1', "What's on my phone versus staging?"))
             await asyncio.sleep(0.2)
             began = live.time.monotonic()
@@ -313,7 +313,7 @@ class ConcurrentHostTurnTests(unittest.IsolatedAsyncioTestCase):
             self.release.wait(10)
             return 'done: ' + request
 
-        with patch.object(live, 'run_hermes', busy), patch.object(live, 'RECEIPT_SECONDS', 30):
+        with patch.object(live, 'run_hermes', busy):
             jobs = [asyncio.ensure_future(call.host_delegate(did, f'request {did}')) for did in dids]
             await asyncio.sleep(0.3)
             self.assertEqual(len(self.runs), live.HOST_MAX)
@@ -349,7 +349,7 @@ class NoLinkedChatTests(unittest.IsolatedAsyncioTestCase):
         cli = MagicMock(side_effect=AssertionError("a cold CLI run on a call"))
         with patch.object(live.chat_continuity, 'newest_chat', return_value='gui9'), \
                 patch.object(live.chat_continuity, 'ask_background', background), \
-                patch.object(live, 'run_hermes', cli), patch.object(live, 'RECEIPT_SECONDS', 30):
+                patch.object(live, 'run_hermes', cli):
             await asyncio.wait_for(call.host_delegate('d1', 'what is the weather in the garden'), 5)
         cli.assert_not_called()
         self.assertEqual([sid for sid, _ in asked], ['gui9'])
@@ -364,7 +364,7 @@ class NoLinkedChatTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(live.chat_continuity, 'newest_chat', return_value='gui9'), \
                 patch.object(live.chat_continuity, 'ask_background', background), \
-                patch.object(live, 'run_hermes', return_value='cli answer'), patch.object(live, 'RECEIPT_SECONDS', 30):
+                patch.object(live, 'run_hermes', return_value='cli answer'):
             await asyncio.wait_for(call.host_delegate('d1', 'what is the weather in the garden'), 5)
         self.assertTrue(any('cli answer' in str(e) for e in sent))
 
@@ -378,7 +378,7 @@ class NoLinkedChatTests(unittest.IsolatedAsyncioTestCase):
         cli = MagicMock(return_value='second run')
         with patch.object(live.chat_continuity, 'newest_chat', return_value='gui9'), \
                 patch.object(live.chat_continuity, 'ask_background', background), \
-                patch.object(live, 'run_hermes', cli), patch.object(live, 'RECEIPT_SECONDS', 30):
+                patch.object(live, 'run_hermes', cli):
             await asyncio.wait_for(call.host_delegate('d1', 'what is the weather in the garden'), 5)
         cli.assert_not_called()
         self.assertTrue(any("couldn" in str(e) and "finish" in str(e) for e in sent), sent)
@@ -398,8 +398,7 @@ class NoLinkedChatTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(live.chat_continuity, 'ask_background', refused), \
                 patch.object(live.chat_continuity, 'ask_chat', ask_chat), \
-                patch.object(live, 'run_hermes', MagicMock(side_effect=AssertionError("CLI"))), \
-                patch.object(live, 'RECEIPT_SECONDS', 30):
+                patch.object(live, 'run_hermes', MagicMock(side_effect=AssertionError("CLI"))):
             await asyncio.wait_for(call.host_delegate('d1', 'what is on the TV'), 5)
         self.assertEqual(turns, [('chat1', True)], "only an idle-checked chat turn")
         self.assertTrue(any('chat turn answer' in str(e) for e in sent))
@@ -407,7 +406,7 @@ class NoLinkedChatTests(unittest.IsolatedAsyncioTestCase):
         call2, sent2 = await self.call()  # no linked chat: the anchor refused -> the CLI, never a silent failure
         with patch.object(live.chat_continuity, 'newest_chat', return_value='gui9'), \
                 patch.object(live.chat_continuity, 'ask_background', refused), \
-                patch.object(live, 'run_hermes', return_value='cli answer'), patch.object(live, 'RECEIPT_SECONDS', 30):
+                patch.object(live, 'run_hermes', return_value='cli answer'):
             await asyncio.wait_for(call2.host_delegate('d1', 'what is on the TV'), 5)
         self.assertTrue(any('cli answer' in str(e) for e in sent2))
 
@@ -476,7 +475,7 @@ class BoundedHostQueueTests(unittest.IsolatedAsyncioTestCase):
         call = await self.call()
         running = [f"r{i}" for i in range(live.HOST_MAX)]
         waiting = [f"w{i}" for i in range(getattr(live, "QUEUE_MAX", 3))]  # the bound: 3 waiting
-        with patch.object(live, 'run_hermes', self.fake), patch.object(live, 'RECEIPT_SECONDS', 30):
+        with patch.object(live, 'run_hermes', self.fake):
             jobs = await self.start(call, running + waiting + ["over"])
             self.assertTrue(await self.until(lambda: jobs["over"].done()), "a request past the bound waits silently")
             said = " ".join(self.said("over"))
@@ -492,7 +491,7 @@ class BoundedHostQueueTests(unittest.IsolatedAsyncioTestCase):
     async def test_queue_positions_are_spoken_and_runs_start_in_order(self):
         call = await self.call()
         running = [f"r{i}" for i in range(live.HOST_MAX)]
-        with patch.object(live, 'run_hermes', self.fake), patch.object(live, 'RECEIPT_SECONDS', 30):
+        with patch.object(live, 'run_hermes', self.fake):
             jobs = await self.start(call, running + ["w1", "w2"])
             self.assertTrue(any("number 1" in s for s in self.said("w1")), self.said("w1"))
             self.assertTrue(any("number 2" in s for s in self.said("w2")), self.said("w2"))
@@ -512,7 +511,7 @@ class BoundedHostQueueTests(unittest.IsolatedAsyncioTestCase):
     async def test_each_answer_lands_on_its_own_request_when_runs_end_out_of_order(self):
         call = await self.call()
         dids = ["a", "b", "c"]
-        with patch.object(live, 'run_hermes', self.fake), patch.object(live, 'RECEIPT_SECONDS', 30):
+        with patch.object(live, 'run_hermes', self.fake):
             jobs = await self.start(call, dids)
             for did in reversed(dids):
                 self.release(did)
@@ -525,7 +524,7 @@ class BoundedHostQueueTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_failed_run_says_so_and_frees_its_slot_for_the_next_in_line(self):
         call = await self.call()
         running = ["fail0"] + [f"r{i}" for i in range(1, live.HOST_MAX)]
-        with patch.object(live, 'run_hermes', self.fake), patch.object(live, 'RECEIPT_SECONDS', 30):
+        with patch.object(live, 'run_hermes', self.fake):
             jobs = await self.start(call, running + ["w1"])
             self.release("fail0")
             await asyncio.wait_for(jobs["fail0"], 5)
@@ -539,7 +538,7 @@ class BoundedHostQueueTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_cancelled_queued_request_never_runs_and_the_line_moves_up(self):
         call = await self.call()
         running = [f"r{i}" for i in range(live.HOST_MAX)]
-        with patch.object(live, 'run_hermes', self.fake), patch.object(live, 'RECEIPT_SECONDS', 30):
+        with patch.object(live, 'run_hermes', self.fake):
             jobs = await self.start(call, running + ["w1", "w2"])
             # The unit a drop or a close cancels: the request's own Hermes job, while it waits at the head of the line.
             job = next(j for j in call.pending_delegations if j.get_coro().cr_frame.f_locals.get("did") == "w1")
@@ -556,7 +555,7 @@ class BoundedHostQueueTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_closed_call_runs_none_of_its_queued_requests(self):
         call = await self.call()
         running = [f"r{i}" for i in range(live.HOST_MAX)]
-        with patch.object(live, 'run_hermes', self.fake), patch.object(live, 'RECEIPT_SECONDS', 30):
+        with patch.object(live, 'run_hermes', self.fake):
             jobs = await self.start(call, running + ["w1"])
             await call.close('test')
             for did in running:
@@ -564,20 +563,6 @@ class BoundedHostQueueTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*jobs.values(), return_exceptions=True)
             await asyncio.sleep(0.1)
         self.assertNotIn("w1", self.started, "a request queued on a closed call still ran Hermes")
-
-    async def test_a_queued_request_gets_no_still_working_receipt(self):
-        call = await self.call()
-        running = [f"r{i}" for i in range(live.HOST_MAX)]
-        # The queued notice is a line handed to the voice: status lines wait HANDED_SECONDS after it (lane cards' gate).
-        with patch.object(live, 'run_hermes', self.fake), patch.object(live, 'RECEIPT_SECONDS', 0.2), \
-                patch.object(live.lane_cards, 'HANDED_SECONDS', 0.1):
-            jobs = await self.start(call, running + ["w1"])
-            await asyncio.sleep(0.8)
-            self.assertFalse(any(live.RECEIPT in s for s in self.said("w1")), "the receipt claims a queued run works")
-            self.assertTrue(any(live.RECEIPT in s for s in self.said("r0")), "a running request keeps its receipt")
-            for did in running + ["w1"]:
-                self.release(did)
-            await asyncio.wait_for(asyncio.gather(*jobs.values()), 5)
 
 
 class IntegrationTests(unittest.IsolatedAsyncioTestCase):
