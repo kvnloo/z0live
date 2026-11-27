@@ -745,19 +745,21 @@ class AudioBridge(MediaStreamTrack):
         self.call.counts[self.counter] += 1
         call = self.call
         prior_on = self.level.on
-        if self.direction == "input" and not call.muted:
+        input_muted = self.direction == "input" and (
+            call.muted or (call.passthru and call.passthru.hold_phone_input()))
+        if self.direction == "input" and not input_muted:
             if self.level.frame(frame):
                 call.input_loud_at = time.monotonic()
             if prior_on is None and self.level.on is not None:
                 call.trace.begin_turn(self.level.on - call.output_loud_at <= OUTPUT_FRAME_GRACE)
         if self.direction == "output" and call.duplex:
             frame = call.duplex.output(frame)
-        if self.direction == "input" and not call.heard_user and self.level.on is not None and not call.muted:
+        if self.direction == "input" and not call.heard_user and self.level.on is not None and not input_muted:
             call.heard_user = True
             call.trace("output.gate_open", gated_frames=call.counts["output_gated"])
         # The voice must not speak before Kevin does: GPT-Live sometimes starts a turn (a lone "Mm-h", a sniff,
         # "He Hey") ~0.4 s into the session while the persona context lands. Silence its audio until he speaks.
-        if (self.direction == "input" and call.muted) or (self.direction == "output" and not call.heard_user):
+        if input_muted or (self.direction == "output" and not call.heard_user):
             if self.direction == "output":
                 call.counts["output_gated"] += 1
             for plane in frame.planes:
@@ -1724,6 +1726,9 @@ class Call:
             if self.guest:
                 self.spawn(self.start_guest(brief))
             persona = PERSONA + ("\n" + guest_voice.PRIMARY_NOTE if isinstance(self.guest, guest_voice.GuestVoice) else "")
+            if self.passthru and self.passthru.asr_port:
+                persona += ("\nIf Kevin asks about the other participants or what they said, delegate his question "
+                            "to Hermes so it can use the recent meeting transcript.")
             self.opening_context = self.brief_events(persona + "\n" + brief, channel)
             for event in self.opening_context:
                 self.send(event, True, turn_id=0)
@@ -2012,6 +2017,9 @@ class Call:
         spoke a garbled merge. Lanes go quiet once a newer request starts or Hermes answers."""
         began, cfg = time.monotonic(), tiers.load()
         context = tiers.snapshot(self.context_text, list(self.protocol.exchanges), live=live_picture())
+        room = self.passthru.context() if self.passthru else ""
+        if room:
+            context += f"\n\n{room}"
         said = self.__dict__.setdefault("tier_said", {}).setdefault(did, [])
 
         async def one(name):
@@ -2183,8 +2191,11 @@ class Call:
                          for role, text in list(self.protocol.exchanges)[-6:])
         ask = (f"Said on this call so far:\n{said}\n\n" if said else "") + (f"{tv}\n\n" if tv else "") + \
             f"Kevin now asks: {ask}"
+        room = self.passthru.context() if self.passthru else ""
+        if room:
+            ask = f"{room}\n\n{ask}"
         text = ""
-        if self.haiku:
+        if self.haiku and not room:
             began = time.monotonic()
             try:
                 text = await self.haiku.ask(ask)
@@ -2313,6 +2324,8 @@ class Call:
         (CHAT_TURNS, or the background run was refused before it began). Never folded into a running turn: 114034's
         request joined a turn Kevin had going, got no line of its own and was silent for 184 s."""
         sid = sid or self.chat
+        if self.passthru and self.passthru.context():
+            return await self.ask_background(did, request, sid)
         if not CHAT_TURNS:
             try:
                 return await self.ask_background(did, request, sid)
@@ -2360,7 +2373,8 @@ class Call:
         """What a Hermes that starts without the call's chat needs to place a request: the chat the call opened from
         and the call's recent words. Tek's Hermes got only the words to it, so "the glass crash in PR 28" was looked
         up in the wrong repo (11-22 film call, take 7)."""
-        if not (self.context_text or self.call_note):
+        room = self.passthru.context() if self.passthru else ""
+        if not (self.context_text or self.call_note or room):
             return ""
         # The written brief the primary voice opened with (without its voice-only framing): it can name what the
         # chat's lines do not ("PR 28" is kvnloo/hermes-android#28). Without one, the primary's brief is a digest of
@@ -2370,7 +2384,8 @@ class Call:
         said = "\n".join(f"{'Caller' if role == 'user' else 'Voice'}: {' '.join(text.split())[:400]}"
                          for role, text in list(self.protocol.exchanges)[-6:])
         return (f"{CALL_CONTEXT}{note}{chat}"
-                + (f"\n\nSaid on the call so far:\n{said}" if said else ""))
+                + (f"\n\nSaid on the call so far:\n{said}" if said else "")
+                + (f"\n\n{room}" if room else ""))
 
     async def run_host(self, did, request):
         """One Hermes run on this host, in a slot of host_slots (beside any the call already has going)."""
@@ -2593,7 +2608,8 @@ class Call:
             if task is not current:
                 task.cancel()
         await asyncio.gather(self.mobile.close(), self.subscription.close(), *([self.leg.close()] if self.leg else []),
-                             *(voice.close() for voice in {self.guest, self.duplex} if voice), return_exceptions=True)
+                             *(voice.close() for voice in {self.guest, self.duplex} if voice),
+                             *([self.passthru.stop(reason)] if self.passthru else []), return_exceptions=True)
         if self.relay:
             await self.relay.close()
             self.counts.update({"relay_" + k: v for k, v in self.relay.counts.items()})

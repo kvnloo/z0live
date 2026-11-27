@@ -5,11 +5,11 @@ be captured, so the phone cannot merge a Meet call into the z0 call. Instead a b
 joins the same meeting as "z0" (passthru/meeting_leg.mjs). This module bridges that browser to the
 live z0 call:
 
-  meeting participants ──browser tap──▶ RoomAudio (counted, bounded; heard by no provider leg for now)
+  meeting participants ──browser tap──▶ RoomAudio (optionally transcribed for context)
   z0's voice (provider output) ──AudioBridge tee──▶ browser mic ──▶ meeting
 
 Group flow safety: Kevin's provider leg hears his phone alone, so nobody in the meeting can talk to his full
-profile. Routing the room to a sandboxed guest leg is separate, tracked work; until then no leg hears it.
+profile. An opt-in local transcriber makes room speech available as quoted background for Kevin's requests.
 Every command needs Kevin's phone leg (loud, unmuted) and then a spoken "confirm" on the phone while the room
 is quiet (``handle``/``judge``).
 
@@ -38,6 +38,8 @@ import time
 from typing import Callable
 
 import numpy as np
+
+from room_context import RoomContext, configured_port
 
 HERE = Path(__file__).resolve().parent
 LEG_SCRIPT = HERE / "passthru" / "meeting_leg.mjs"
@@ -156,14 +158,19 @@ class RoomAudio:
         self.dropped = self.received = 0
         self.loud_at = float("-inf")
 
-    def push(self, pcm: bytes):
-        a = np.frombuffer(pcm, dtype=np.int16)
+    def push(self, pcm: bytes, context: RoomContext | None = None):
+        if len(pcm) % 2:
+            return
+        a = np.frombuffer(pcm, dtype="<i2")
         for i in range(0, len(a) - FRAME + 1, FRAME):
             if len(self.chunks) == self.chunks.maxlen:
                 self.dropped += 1
             chunk = a[i:i + FRAME]
-            if np.abs(chunk).max(initial=0) > 900:
+            loud = int(chunk.max()) > 900 or int(chunk.min()) < -900
+            if loud:
                 self.loud_at = time.monotonic()
+            if context is not None:
+                context.push(chunk, loud)
             self.chunks.append(chunk)
             self.received += 1
 
@@ -235,6 +242,8 @@ class Passthru:
         self.script = script
         self.token = secrets.token_urlsafe(24)
         self.room = RoomAudio()
+        self.asr_port = configured_port()
+        self.room_context: RoomContext | None = None
         self.floor = Floor()
         self.proc: asyncio.subprocess.Process | None = None
         self.ws = None
@@ -253,6 +262,18 @@ class Passthru:
     def active(self) -> bool:
         return self.proc is not None and self.proc.returncode is None
 
+    def context(self) -> str:
+        return self.room_context.context() if self.active and self.room_context else ""
+
+    def hold_phone_input(self) -> bool:
+        # Reject likely speaker bleed before either realtime provider's VAD sees it.
+        return bool(self.room_context and self.active and time.monotonic() - self.room.loud_at < 0.5)
+
+    def clear_context(self):
+        if self.room_context:
+            self.room_context.close()
+            self.room_context = None
+
     def trace(self, ev, **data):
         # Room keys/passwords live in URL fragments (Element Call, Excalidraw...); traces never hold one.
         clean = {k: (re.sub(r"(https?://[^\s#\"']+)#[^\s\"']*", r"\1#<fragment>", v) if isinstance(v, str) else v)
@@ -262,8 +283,9 @@ class Passthru:
     # -- lifecycle
     async def start(self, url: str, ws_url: str = "", *, share: str = "", headless: bool = True, create: str = ""):
         """Join ``url``, or with ``create=<recipe>`` start a new meeting on that service (link via wait_link)."""
-        if self.active:
+        if self.proc:
             await self.stop("rejoin")
+        self.room = RoomAudio()
         self.url, self.started_at = url, time.monotonic()
         self.link = asyncio.get_running_loop().create_future()
         if not ws_url:
@@ -274,6 +296,8 @@ class Passthru:
         self.proc = await asyncio.create_subprocess_exec(
             self.node, str(self.script), json.dumps(cfg), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL)
+        if self.asr_port:
+            self.room_context = RoomContext(self.asr_port, self.call.spawn, self.trace)
         self.trace("start", url=url, share=share, floor=self.floor.policy, pid=self.proc.pid)
         self.call.spawn(self._read())
 
@@ -297,6 +321,8 @@ class Passthru:
             self.trace("leg." + name, **{k: v for k, v in ev.items() if k != "t"})
         if proc:
             await proc.wait()
+            if self.proc is proc:
+                self.clear_context()
             self.trace("exit", code=proc.returncode)
 
     async def wait_link(self, timeout: float) -> str:
@@ -362,6 +388,7 @@ class Passthru:
         return f"ws://127.0.0.1:{port}/ws"
 
     async def stop(self, reason: str):
+        self.clear_context()
         if not self.proc:
             return
         proc, self.proc = self.proc, None
@@ -415,8 +442,8 @@ class Passthru:
         self.ws = ws
         self.trace("socket", href=str(hello.get("href", ""))[:200], frame=hello.get("frame"))
         async for msg in ws:
-            if msg.type.name == "BINARY":
-                self.room.push(msg.data)
+            if msg.type.name == "BINARY" and self.ws is ws:
+                self.room.push(msg.data, self.room_context)
         if self.ws is ws:
             self.ws = None
 
