@@ -16,7 +16,7 @@ const previewResult = fixture?.tool_result ?? {ok:true, kind:'preview', voice:'c
 const hash = b => createHash('sha256').update(b).digest('hex');
 const data = (value={ok:true}) => ({ok:true,json:async()=>value,text:async()=>''});
 
-async function requestPreview(mode) {
+async function requestPreview(mode, {deferResponseDone=false}={}) {
   const state = {}, sent = [], posts = [], played = [], revoked = [];
   let closed = 0, releaseRender;
   const render = new Promise(r=>releaseRender=r);
@@ -35,6 +35,7 @@ async function requestPreview(mode) {
       if(p==='/v1/realtime/session')return data({session_id:'isolated',value:'fixture'});
       if(p==='/v1/events'||p==='/v1/sessions/isolated/end')return data();
       if(p==='/v1/tools/set_voice_preference')return data(previewResult);
+      if(p==='/v1/tools/configure_lanes')return data({ok:true,say:'Lanes unchanged.'});
       if(p==='/v1/voice/preview') {
         if(mode==='render_failed')return data({ok:false,say:"I couldn't render that sample."});
         if(mode==='fetch_failed')throw Error('network down');
@@ -54,7 +55,7 @@ async function requestPreview(mode) {
   await emit({type:'conversation.item.input_audio_transcription.completed',item_id:'input1',transcript:'Let me hear Cedar.'});
   await emit({type:'response.created',response:{id:'r1'}});
   const tool = emit({type:'response.function_call_arguments.done',response_id:'r1',call_id:'x',name:'set_voice_preference',arguments:JSON.stringify({request:'Let me hear Cedar.'})});
-  await emit({type:'response.done',response:{id:'r1'}});
+  if(!deferResponseDone)await emit({type:'response.done',response:{id:'r1',status:'completed'}});
   const outputs = ()=>sent.filter(e=>e.type==='conversation.item.create').map(e=>JSON.parse(e.item.output));
   const continuations = ()=>sent.filter(e=>e.type==='response.create');
   const hasFetch = ()=>posts.some(([p])=>p==='/v1/voice/preview');
@@ -76,6 +77,40 @@ test('renderer rejection reaches Realtime as a failure, without closing the call
   assert.equal(r.continuations().length,1);
   assert.equal(r.closed(),0);
 });
+
+test('fast rejection waits for a completed response before dispatching its receipt',async()=>{
+  const r = await requestPreview('render_failed',{deferResponseDone:true});
+  await r.tool;
+  assert(r.hasFetch());
+  assert.equal(r.continuations().length,0);
+  assert.equal(r.outputs().length,0);
+  await r.emit({type:'response.done',response:{id:'r1',status:'completed'}});
+  assert.match(r.outputs()[0].say,/couldn.t play.*Cedar/i);
+  assert.equal(r.continuations().length,1);
+});
+
+for (const resumeBeforeDone of [false,true]) {
+  test(`barge-in discards a queued rejection even if speech ${resumeBeforeDone?'has stopped':'continues'} at response.done`,async()=>{
+    const r = await requestPreview('render_failed',{deferResponseDone:true});
+    await r.tool; // The render rejected before the original response ended.
+    assert(r.hasFetch());
+    assert.equal(r.continuations().length,0);
+    await r.emit({type:'input_audio_buffer.speech_started',item_id:'input2'});
+    const stop = ()=>r.emit({type:'input_audio_buffer.speech_stopped',item_id:'input2'});
+    if(resumeBeforeDone)await stop();
+    await r.emit({type:'response.done',response:{id:'r1',status:'cancelled'}});
+    assert.equal(r.continuations().length,0,'stale preview must not start a response');
+    assert.deepEqual(r.outputs(),[{ok:false,kind:'preview',voice:'cedar',playback:'cancelled'}]);
+    assert.equal(r.played.length,0);
+    if(!resumeBeforeDone)await stop();
+    await r.emit({type:'input_audio_buffer.committed',item_id:'input2'});
+    await r.emit({type:'response.created',response:{id:'r2'}});
+    await r.emit({type:'response.function_call_arguments.done',response_id:'r2',call_id:'y',name:'configure_lanes',arguments:'{}'});
+    await r.emit({type:'response.done',response:{id:'r2',status:'completed'}});
+    assert.equal(r.continuations().length,1,'next ordinary tool still starts its response');
+    assert.equal(r.outputs()[1].say,'Lanes unchanged.');
+  });
+}
 
 test('Cedar preview completes before the Realtime receipt', async()=>{
   const r = await requestPreview('success');

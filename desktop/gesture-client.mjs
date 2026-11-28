@@ -58,9 +58,24 @@ await page.evaluate(({base,token})=>{
   req:(p,b,signal)=>req(p,b,AbortSignal.any([signal,AbortSignal.timeout(45000)])),
   sid:()=>sid,busy:()=>userSpeaking||outputPlaying||active||creating,sink:previewSink,
  });
+ const previewReceipts=[];
+ const toolOutput=(call_id,result)=>send({type:'conversation.item.create',item:{type:'function_call_output',call_id,output:JSON.stringify(result)}});
+ // Stage the output as well as the continuation: a later turn must not see an interrupted receipt in its context.
+ const flushPreviewReceipts=()=>{
+  let ready=false;
+  for(const {turn,callId,result} of previewReceipts.splice(0)){
+   if(turn===utterance&&!userSpeaking){toolOutput(callId,result);ready=true;}
+   else toolOutput(callId,{ok:false,kind:'preview',voice:result.voice,playback:'cancelled'});
+  }
+  return ready;
+ };
  const create=()=>{if(active||creating||pending)return;creating=true;send({type:'response.create'});};
- const advance=()=>{if(continuation&&!active&&!creating&&!pending){continuation=false;create();}};
- const end=async()=>{dead=true;preview.stop();clearInterval(timer);stream?.getTracks().forEach(t=>t.stop());pc?.close();pc=dc=stream=null;const old=sid;sid=null;starting=false;active=creating=continuation=userSpeaking=outputPlaying=false;pending=0;if(old)await req('/v1/sessions/'+old+'/end',{}).catch(()=>{});state.textContent='Ready — no microphone capture';};
+ const advance=()=>{
+  if(active||creating||pending)return;
+  const previewReady=flushPreviewReceipts();
+  if(continuation||previewReady){continuation=false;create();}
+ };
+ const end=async()=>{dead=true;preview.stop();previewReceipts.length=0;clearInterval(timer);stream?.getTracks().forEach(t=>t.stop());pc?.close();pc=dc=stream=null;const old=sid;sid=null;starting=false;active=creating=continuation=userSpeaking=outputPlaying=false;pending=0;if(old)await req('/v1/sessions/'+old+'/end',{}).catch(()=>{});state.textContent='Ready — no microphone capture';};
  const start=async()=>{
   if(starting)return;starting=true;dead=false;state.textContent='Connecting';
   try{
@@ -84,7 +99,7 @@ await page.evaluate(({base,token})=>{
     const e=JSON.parse(data);
     voiceTurn.observe(e);
     if(e.type==='response.created'){active=true;creating=false;event('floor','',{state:'assistant'});}
-    if(e.type==='input_audio_buffer.speech_started'){userSpeaking=true;utterance++;event('floor','',{state:'user',barge_in:true});preview.stop();send({type:'response.cancel'});send({type:'output_audio_buffer.clear'});}
+    if(e.type==='input_audio_buffer.speech_started'){userSpeaking=true;utterance++;event('floor','',{state:'user',barge_in:true});preview.stop();send({type:'response.cancel'});send({type:'output_audio_buffer.clear'});flushPreviewReceipts();}
     if(e.type==='input_audio_buffer.speech_stopped'){userSpeaking=false;event('floor','',{state:'quiet'});}
     if(e.type==='output_audio_buffer.started'){outputPlaying=true;previewSink.stop();}
     if(e.type==='output_audio_buffer.stopped'||e.type==='output_audio_buffer.cleared')outputPlaying=false;
@@ -112,11 +127,16 @@ await page.evaluate(({base,token})=>{
       }
       // A preview's receipt must not wait on a ledger POST that can outlive this turn.
       const ledger={name:e.name,call_id:e.call_id,success:!!result.ok};
-      if(!sample)await event('tool_result','',ledger);
-      if(sid!==call)return;
-      send({type:'conversation.item.create',item:{type:'function_call_output',call_id:e.call_id,output:JSON.stringify(result)}});
-      if(!cancelled)continuation=true;
-      if(sample)event('tool_result','',ledger);
+      if(sample){
+       if(cancelled)toolOutput(e.call_id,result);
+       else previewReceipts.push({turn,callId:e.call_id,result});
+       event('tool_result','',ledger);
+      }else{
+       await event('tool_result','',ledger);
+       if(sid!==call)return;
+       toolOutput(e.call_id,result);
+       continuation=true;
+      }
      }catch{if(sid===call)state.textContent='Tool unavailable';}finally{if(sid===call){pending--;advance();}}
     }
     if(e.type==='response.done'){active=false;creating=false;event('floor','',{state:'quiet'});advance();}
