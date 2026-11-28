@@ -37,7 +37,7 @@ class ClassifyTests(unittest.TestCase):
             "Optimize voice call setup with advisor lanes": "z0live",
             "the lanes need to start utilizing the semantic router endpoints and evals better": "tokens",
             "Recreate the launch video in fframes": "meetings",
-            "What crashed groot": "groot",
+            "What crashed the GPU workstation": "gpu-workstation",
             "is delegate_task working again": "hermes",
         }
         for text, want in cases.items():

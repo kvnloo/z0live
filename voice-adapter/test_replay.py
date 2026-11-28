@@ -56,7 +56,7 @@ class ReplayContract(unittest.TestCase):
         self.assertEqual(report["unanswered"], [])
 
     def test_a_request_past_the_side_bound_is_queued_not_folded_into_the_running_turn(self):
-        # Take 7 of the 11-22 film call, chat path: The owner's long-run ask waited behind a running turn while the voice
+        # Take 7 of the 11-22 film call, chat path: the owner's long-run ask waited behind a running turn while the voice
         # said "Got it, I'll handle that". With the chat turn and SIDE_MAX background agents busy, the next request
         # was still submitted into the busy chat: the dashboard redirected the running turn, so that request had no
         # answer of its own and the first request was answered with the redirect's words. Now it waits for a free

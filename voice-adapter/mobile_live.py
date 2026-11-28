@@ -18,6 +18,8 @@ import logging
 import os
 import signal
 from pathlib import Path
+
+from claude_env import child_env
 import selectors
 import shutil
 import sqlite3
@@ -105,17 +107,8 @@ def live_sessions(hours: float = 3.0, limit: int = 12) -> str:
 
 
 def _ttft_key():
-    """GROQ_API_KEY from the process env (a bws-synced env file on hosts without the ttft bot), else the ttft
-    bot's env (bws-deployed on groot); never logged."""
-    if os.environ.get("GROQ_API_KEY"):
-        return os.environ["GROQ_API_KEY"].strip()
-    try:
-        for line in (Path.home() / ".hermes/profiles/ttft/.env").read_text().splitlines():
-            if line.startswith("GROQ_API_KEY="):
-                return line.split("=", 1)[1].strip().strip("'\"")
-    except OSError:
-        pass
-    return ""
+    """Read the key only from the adapter's service environment; never log it."""
+    return os.environ.get("GROQ_API_KEY", "").strip()
 
 
 FAST_SYSTEM = ("You are the instant fast lane ({who}) on the owner's live voice call; this very answer is the fast lane he "
@@ -176,12 +169,11 @@ class WarmHaiku:
         self.stale = 0  # results still owed to asks that timed out; the next ask must skip them
 
     async def start(self):
-        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(Path.home() / ".claude-sub2"), "FAST_LANE_CHILD": "1"}
         self.proc = await asyncio.create_subprocess_exec(
             *SCOPE, "claude", "-p", "--model", "haiku", "--input-format", "stream-json", "--output-format", "stream-json",
             "--verbose", "--tools", "", "--strict-mcp-config", "--append-system-prompt", self.system,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-            env=env, cwd=str(Path.home()), limit=1 << 22)
+            env=child_env(), cwd=str(Path.home()), limit=1 << 22)
         await self.ask("Reply with just: ready", 30)  # pays the cold start before the owner's first question
 
     async def ask(self, text, timeout=8):
@@ -217,7 +209,7 @@ class WarmHaiku:
 LANE_MERGE_WAIT = 20  # seconds after the first lane lands before speaking the merge without the stragglers
 LANE_POLL = 1.0
 FABLE_SCRIPT = os.environ.get("FAST_LANE_FABLE_SCRIPT", str(Path(__file__).with_name("fable_lanes.py")))
-# The dashboard that validates the phone's bearer. groot binds it to loopback; the Studio binds its tailnet IP.
+# The dashboard that validates the phone's bearer. The desktop host binds it to loopback; the Studio binds its tailnet IP.
 UPSTREAM_HOST = os.environ.get("HERMES_DASHBOARD_UPSTREAM", "127.0.0.1:9119")
 UPSTREAM = f"http://{UPSTREAM_HOST}"
 SIGNALING = "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas"
@@ -255,6 +247,8 @@ def promises_new_work(text: str) -> bool:
 
 # How a voice's own hand-off line starts a promise (PROMISE): its transcript runs with its audio, so the floor mutes the
 # line at these words, before the rest is heard (takes 15 and 16: "Mm-hm. I'll take that", "Okay, I'll take that").
+# The resume cue as a voice says it ("To finish what I was saying, ..."), at the start of what it said.
+RESUME_CUE = re.compile(r"^\W*" + re.escape(answer_delivery.RESUME_PREFIX.rstrip(": ")) + r"\W*", re.I)
 PROMISE_OPENER = re.compile(r"\b(i'?ll|i will|i'?m (taking|handling|on)|on it)\b", re.I)
 
 
@@ -455,7 +449,7 @@ FULL = ("I can't take that one right now: {running} requests are running and {wa
 # partials go to the broker's lanes, a delegation gets the lane answer at once, and Hermes' slow
 # answer is spoken only if it changes it. Off without the relay token file or with
 # HERMES_MOBILE_VOICE_LANES=0; then this adapter behaves exactly as before.
-Z0LIVE_DESKTOP = os.environ.get("Z0LIVE_DESKTOP", "/mnt/zer0models/workspace/zer0/products/z0live/desktop")
+Z0LIVE_DESKTOP = os.environ.get("Z0LIVE_DESKTOP", str(Path(__file__).resolve().parents[1] / "desktop"))
 LaneRelay = covered = None
 if os.environ.get("HERMES_MOBILE_VOICE_LANES", "1") != "0":
     sys.path.insert(0, Z0LIVE_DESKTOP)
@@ -834,9 +828,14 @@ class Protocol:
         return result
 
 
+def profile_home(profile):
+    """A named Hermes profile's home, or the default ~/.hermes when no profile is set."""
+    return Path.home() / ".hermes" / "profiles" / profile if profile else Path.home() / ".hermes"
+
+
 # Local per-call traces. Read them with trace_report.py.
 _TRACE_ENV = "HERMES_MOBILE_VOICE_TRACE_DIR"
-_TRACE_DEFAULT = Path("/mnt/zer0models/sft-svlm/data/voice-traces/hermes-mobile-live")
+_TRACE_DEFAULT = Path.home() / ".local/share/z0live/voice-traces"
 _TRACE_CONFIGURED = Path(os.environ.get(_TRACE_ENV, _TRACE_DEFAULT)).expanduser()
 _TEST_TRACE_SESSION = None
 
@@ -1088,6 +1087,7 @@ class GPTGuest:
         channel = self.subscription and self.subscription.channel
         if not self.closed and channel and channel.readyState == "open":
             channel.send(json.dumps(event))
+            context_sent(self.trace, event, 0, leg="guest")
 
     def note(self, text):
         for part in chunks(text):
@@ -1354,9 +1354,12 @@ class GPTGuest:
                     if reply.spoken.strip():
                         target: Leg = "guest" if source == "primary" else "primary"
                         # Only the gist: with the whole reply as context, the other voice re-told it when the owner
-                        # came back to it (11-21 probe). Its first sentence keeps it oriented.
-                        gist = re.match(r"\s*(.{1,200}?[.!?])(?=\s|$)", reply.spoken)
-                        gist = (gist.group(1) if gist else reply.spoken.strip()[:200]).strip()
+                        # came back to it (11-21 probe). Its first sentence keeps it oriented. Never the resume cue:
+                        # take 20's guest got "starting: To finish what I was saying, that's already running, ..."
+                        # just before its own hand-back, which opens with the same cue, and finished Hermes's sentence.
+                        said = RESUME_CUE.sub("", reply.spoken, count=1)
+                        gist = re.match(r"\s*(.{1,200}?[.!?])(?=\s|$)", said)
+                        gist = (gist.group(1) if gist else said.strip()[:200]).strip()
                         length = min(len(gist), self.note_budget[target])
                         if length:
                             self.note_budget[target] -= length
@@ -1705,6 +1708,50 @@ async def ask_guest_host(http, profile, session, request, context=""):
         return answer
 
 
+def uplink_prefetch() -> int:
+    """Phone-uplink aiortc JitterBuffer prefetch (frames) for the Grok WebSocket path. Default 2: F4a-0 bench
+    (transport_bench/2, loopback + seeded shaper; live radios unverified) measured -40 ms uplink p50 vs stock 4 and no
+    more missing frames than stock 4 under jitter/loss/freeze. Z0LIVE_UPLINK_PREFETCH=4 restores the aiortc default;
+    values outside 1..4 fall back to 4."""
+    raw = os.environ.get("Z0LIVE_UPLINK_PREFETCH", "2").strip()
+    return int(raw) if raw in ("1", "2", "3", "4") else 4
+
+
+def set_uplink_prefetch(receiver, prefetch: int) -> bool:
+    """Set the prefetch of a stock aiortc audio JitterBuffer before receive starts; anything else is left alone."""
+    from aiortc.jitterbuffer import JitterBuffer
+    jb = getattr(receiver, "_RTCRtpReceiver__jitter_buffer", None)
+    if (type(jb) is not JitterBuffer or getattr(receiver, "_RTCRtpReceiver__kind", None) != "audio"
+            or getattr(receiver, "_RTCRtpReceiver__started", True)):
+        return False
+    jb._prefetch = prefetch
+    return True
+
+
+def uplink_drain() -> bool:
+    """Z0LIVE_UPLINK_DRAIN=1 opts the Grok-path phone uplink into the R13 drain-1 jitter buffer (audio_drain.py).
+    Default off: bench-only evidence (F4c, transport_bench/4); live radios unverified."""
+    return bool(uplink_drain_mode())
+
+
+def uplink_drain_mode() -> str:
+    """Empty = off (default), "drain" = Z0LIVE_UPLINK_DRAIN=1 (R13 drain-1), "guard" = Z0LIVE_UPLINK_DRAIN=guard (R15:
+    drain-1 that ignores packets behind its origin instead of resetting the ring; bench-only, F4d)."""
+    raw = os.environ.get("Z0LIVE_UPLINK_DRAIN", "").strip()
+    return {"1": "drain", "guard": "guard"}.get(raw, "")
+
+
+def install_uplink_drain(transceivers) -> list:
+    """Install the drain-1 buffer on each stock audio receiver when the flag is on; returns the installed buffers.
+    Must run before receive starts and before the prefetch knob / adaptive pilot (both leave a drain buffer alone)."""
+    mode = uplink_drain_mode()
+    if not mode:
+        return []
+    from audio_drain import install
+    guard = mode == "guard"
+    return [jb for t in transceivers if t.kind == "audio" for jb in [install(t.receiver, guard)] if jb is not None]
+
+
 class Call:
     def __init__(self, manager, profile: str = ""):
         self.manager = manager
@@ -1712,6 +1759,7 @@ class Call:
         self.id = "hermes-subscription-" + uuid.uuid4().hex
         self.trace = Trace(self.id, _call_trace_dir())
         self.mobile = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        self.uplink_jitter = []
         self.subscription = self.new_subscription(active=True)
         self.primary_audio: Speaker | None = None
         self.microphone: tuple[MediaRelay, AudioBridge] | None = None
@@ -2065,6 +2113,26 @@ class Call:
                 await self.read_environment(tv=False)
             except Exception as exc:  # noqa: BLE001 - the call opens without the block, never fails for it
                 self.trace("env.read_failed", error=type(exc).__name__)
+            if self.leg and uplink_drain():
+                drained = install_uplink_drain(self.mobile.getTransceivers())
+                self.uplink_jitter.extend(drained)
+                self.trace("uplink.drain", installed=len(drained))
+            if self.leg and os.environ.get("Z0LIVE_ADAPTIVE_UPLINK_JITTER") == "1":
+                from adaptive_jitter import install
+
+                for t in self.mobile.getTransceivers():
+                    if t.kind == "audio":
+                        jb = install(t.receiver)
+                        if jb is not None:
+                            self.uplink_jitter.append(jb)
+                self.trace("uplink.jitter_pilot", installed=len(self.uplink_jitter))
+            if self.leg:
+                prefetch = uplink_prefetch()
+                if prefetch != 4:
+                    changed = sum(set_uplink_prefetch(t.receiver, prefetch)
+                                  for t in self.mobile.getTransceivers() if t.kind == "audio")
+                    self.trace("uplink.prefetch", prefetch=prefetch, receivers=changed)
+
             if self.leg:  # Grok Voice: a WebSocket, no provider peer; its speech is our own track
                 if not any(t.kind == "audio" for t in self.mobile.getTransceivers()):
                     raise ValueError("An audio track is required")
@@ -3495,7 +3563,7 @@ class Call:
 
     async def run_fable_lanes(self, did, request):
         """Start the Haiku+Fable lanes here: the chat's plugin hook does not fire for dashboard turns."""
-        root = Path.home() / ".hermes" / "profiles" / (self.profile or "clean") / "cache" / "fast-lane"
+        root = profile_home(self.profile) / "cache" / "fast-lane"
         if not (root / "fable-on").exists():
             return
         try:
@@ -3513,7 +3581,7 @@ class Call:
     async def fable_lanes(self, did, since, request=""):
         """Collect this question's helper lanes silently, then speak ONE merged update. Speaking each lane
         made a 22 s monologue (11-16 call); the owner wants the most important fact first and little else."""
-        root = Path.home() / ".hermes" / "profiles" / (self.profile or "clean") / "cache" / "fast-lane" / "fable"
+        root = profile_home(self.profile) / "cache" / "fast-lane" / "fable"
         heard, answers, first = set(), [], None
         want = self.__dict__.get("lane_n", {}).get(did, 5)
         while not self.closed and getattr(self, "latest_did", did) == did:
@@ -4068,7 +4136,10 @@ class Call:
         how = handoff.mode()
         if how == "off" or reason not in handoff.PHONE_CLOSES or not self.protocol.exchanges:
             return
-        serial = os.environ.get("HERMES_VOICE_PHONE", "192.168.1.2:40059")
+        serial = os.environ.get("HERMES_VOICE_PHONE", "").strip()
+        if not serial:
+            self.trace("handoff.skipped", reason="HERMES_VOICE_PHONE not configured", mode=how)
+            return
         try:
             front = await asyncio.to_thread(handoff.foreground, serial)  # traced only
             if not handoff.decide(reason, front, how):
@@ -4093,6 +4164,9 @@ class Call:
         for task in list(self.tasks):
             if task is not current:
                 task.cancel()
+        for jb in self.uplink_jitter:
+            jb.close()
+            self.trace("uplink.jitter_summary", counts=dict(jb.counts))
         await asyncio.gather(self.mobile.close(), self.subscription.close(), *([self.leg.close()] if self.leg else []),
                              *(voice.close() for voice in {self.guest, self.duplex} if voice), return_exceptions=True)
         if self.relay:

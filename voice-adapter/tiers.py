@@ -78,8 +78,7 @@ CONDUCTOR_STATE = Path(os.environ.get("Z0LIVE_CONDUCTOR", str(Path.home() / ".lo
 # "Turbo mode stacks ... sr:free" when the owner turns turbo on. So the router lane races only while the TV conductor is
 # in turbo/ultra (his spoken switch), and gets the bare request (race() never sends it the brief, TV or call). In
 # normal mode any router binding, even one written into the layout, is dropped. Z0LIVE_SR_FAST=off disables it.
-SR_FAST = {"provider": "custom", "model": os.environ.get("Z0LIVE_SR_FAST_MODEL", "vllm-sr/turbo"),
-           "base_url": lane_layout.SR_URL}
+SR_FAST = {"provider": "custom", "model": os.environ.get("Z0LIVE_SR_FAST_MODEL", "vllm-sr/turbo")}
 SR_MODES = ("turbo", "ultra")
 
 
@@ -96,10 +95,11 @@ def for_request(cfg: dict, mode: str | None = None) -> dict:
     """The tiers one request races: `cfg` with the router lane added to the fast tier in turbo/ultra, and every router
     (base_url) binding removed otherwise. Never mutates `cfg`."""
     mode = conductor_mode() if mode is None else mode
-    allow = mode in SR_MODES and os.environ.get("Z0LIVE_SR_FAST", "auto") != "off"
-    out = {t: [b for b in bs if allow or not b.get("base_url")] for t, bs in cfg.items()}
+    allow = bool(lane_layout.SR_URL) and mode in SR_MODES and os.environ.get("Z0LIVE_SR_FAST", "auto") != "off"
+    out = {t: [b for b in bs if not is_router(b) or (allow and b.get("base_url") == lane_layout.SR_URL)]
+           for t, bs in cfg.items()}
     if allow and not any(b.get("base_url") for b in out.get("fast", [])):
-        out["fast"] = [SR_FAST] + list(out.get("fast", []))
+        out["fast"] = [dict(SR_FAST, base_url=lane_layout.SR_URL)] + list(out.get("fast", []))
     return {t: bs for t, bs in out.items() if bs}
 
 
@@ -146,7 +146,7 @@ async def ask_router(http, binding, system, user, timeout):
     """A semantic-router lane (vllm-sr on the mbp, OpenAI-compatible): it picks a free upstream per request, so the
     adapter calls it directly; lane_server stays Hermes-logins only. Only lane_layout.SR_URL is allowed."""
     import time
-    if binding.get("base_url") != lane_layout.SR_URL:
+    if not lane_layout.SR_URL or binding.get("base_url") != lane_layout.SR_URL:
         raise RuntimeError("base_url not allowed")
     began = time.monotonic()
     body = {"model": binding["model"], "max_tokens": 300, "temperature": 0,
@@ -160,8 +160,12 @@ async def ask_router(http, binding, system, user, timeout):
     return {"text": text, "first_s": round(time.monotonic() - began, 3)}
 
 
+def is_router(binding):
+    return binding.get("provider") == "custom" or bool(binding.get("base_url"))
+
+
 async def ask(http, binding, system, user, timeout):
-    if binding.get("base_url"):
+    if is_router(binding):
         return await ask_router(http, binding, system, user, timeout)
     body = {**binding, "system": system, "user": user, "max_tokens": 300, "timeout": timeout}
     async with http.post(URL, json=body, timeout=ClientTimeout(total=timeout + 2)) as resp:
@@ -176,7 +180,7 @@ async def race(http, tier, bindings, context, request):
     system = SYSTEM.format(tier=tier) + ("\n\n" + context if context else "")
     # A router lane goes to third-party free hosts: it gets the request only, never the chat brief, TV or call.
     bare = SYSTEM.format(tier=tier)
-    jobs = {asyncio.ensure_future(ask(http, b, bare if b.get("base_url") else system, request, DEADLINE[tier])):
+    jobs = {asyncio.ensure_future(ask(http, b, bare if is_router(b) else system, request, DEADLINE[tier])):
             b["model"] for b in bindings}
     errors, pending = {}, set(jobs)
     try:

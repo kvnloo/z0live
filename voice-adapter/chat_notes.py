@@ -1,5 +1,4 @@
-"""The Hermes chat a call is bound to is told when the call starts and ends (Kevin 11-28: "when I start a call,
-I want the session to also be aware that a call started").
+"""Notify the bound Hermes chat when a voice call starts and ends.
 
 Two writers, two files, no shared lock:
 - the voice adapter (mobile_live.Call) writes ``<dir>/<profile>/<chat>.json``: the call episode bound to that chat

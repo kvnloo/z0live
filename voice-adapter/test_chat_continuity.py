@@ -89,7 +89,7 @@ class AskChat(unittest.IsolatedAsyncioTestCase):
         cc.WS = f"ws://127.0.0.1:{port}/api/ws"
         try:
             async with ClientSession() as http:
-                text = await asyncio.wait_for(cc.ask_chat(http, "tok", "clean", "gui1c", "is it up?", 10,
+                text = await asyncio.wait_for(cc.ask_chat(http, "tok", "main", "gui1c", "is it up?", 10,
                                                                 only_if_idle=only_if_idle), 10)
         finally:
             await runner.cleanup()
@@ -100,8 +100,8 @@ class AskChat(unittest.IsolatedAsyncioTestCase):
                                                  ("message.complete", "live1", " done ")])
         self.assertEqual(text, "done")
         self.assertEqual(seen[0], ("token", "tok"))
-        self.assertEqual((seen[1][1]["session_id"], seen[1][1]["profile"]), ("gui1c", "clean"))
-        self.assertEqual(seen[2], ("prompt.submit", {"session_id": "live1", "text": "is it up?", "profile": "clean"}))
+        self.assertEqual((seen[1][1]["session_id"], seen[1][1]["profile"]), ("gui1c", "main"))
+        self.assertEqual(seen[2], ("prompt.submit", {"session_id": "live1", "text": "is it up?", "profile": "main"}))
 
     async def test_a_request_that_joins_the_running_turn_has_no_answer_of_its_own(self):
         # The running turn's message.complete belongs to the request that started it (11-20: one final x 11).
@@ -328,7 +328,7 @@ class ChatMemory(unittest.TestCase):
 
 
 class LiveNotStaleTests(unittest.TestCase):
-    """11-28 13:55: the call repeated a morning setup note ("groot did the TV installs") as if it were current; the TV
+    """11-28 13:55: the call repeated a morning setup note ("the former host did the TV installs") as if it were current; the TV
     had been pointed at the Studio since. Memory must say it is history, carry clock times, and tell the reader to
     check device facts live."""
 
@@ -341,12 +341,12 @@ class LiveNotStaleTests(unittest.TestCase):
                 db.executescript("CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, "
                                  "content TEXT, timestamp REAL);")
                 db.executemany("INSERT INTO messages(session_id, role, content, timestamp) VALUES (?,?,?,?)",
-                               [("c", "assistant", "groot did the TV install with sdb", morning),
+                               [("c", "assistant", "the former host did the TV install with sdb", morning),
                                 ("c", "user", "the TV now points at the Studio", now)])
             text = cc.chat_memory("", "c", db_path)
         self.assertTrue(text.startswith(cc.HISTORY_NOTE))
         self.assertIn("check it live with a tool now", text)
-        self.assertIn("[09:05] Assistant: groot did the TV install with sdb", text)
+        self.assertIn("[09:05] Assistant: the former host did the TV install with sdb", text)
         self.assertIn("[13:50] User: the TV now points at the Studio", text)
         self.assertLess(text.index("[09:05]"), text.index("[13:50]"))
 

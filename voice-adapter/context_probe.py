@@ -121,7 +121,7 @@ async def probe(history, *, prompt=None, prepare=None, hermes_answer=HERMES_ANSW
         original_trace_dir = live.TRACE_DIR
         try:
             live.TRACE_DIR = Path(traces)
-            call = live.Call(manager, profile=os.environ.get("PROBE_PROFILE", "poteto"))
+            call = live.Call(manager, profile=os.environ.get("PROBE_PROFILE", "default"))
         finally:
             live.TRACE_DIR = original_trace_dir
         manager.calls[call.id] = call

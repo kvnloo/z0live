@@ -19,7 +19,7 @@ from pathlib import Path
 
 import owner
 
-BRIEF_DIR = Path(os.environ.get("HERMES_VOICE_BRIEF_DIR", "/mnt/zer0models/workspace/zer0/data/z0live/call-briefs"))
+BRIEF_DIR = Path(os.environ.get("HERMES_VOICE_BRIEF_DIR", str(Path.home() / ".local/share/z0live/call-briefs")))
 FRESH_S = 3 * 3600
 CAPABILITY = owner.fill("The owner's Hermes chat is a separate agent on his PC with adb to his phone: it can screenshot and read "
               "his screen, watch logs and run commands, and the owner has approved it watching his screen. You reach it "
