@@ -135,7 +135,7 @@ class StoreTests(unittest.TestCase):
 
     def test_realtime_receipt_names_cedar(self):
         r = self.run_("switch to a deeper voice", engine="realtime")
-        self.assertTrue(r["say"].startswith("Next call uses Cedar"))
+        self.assertTrue(r["say"].startswith("Next OpenAI Realtime call uses Cedar"))
 
     def test_named_voice_for_other_engine_is_refused_without_writing(self):
         r = self.run_("use cedar")  # a gpt-realtime voice; the phone call runs GPT-Live
@@ -334,6 +334,27 @@ class CallWiringTests(unittest.IsolatedAsyncioTestCase):
                 call.bot_ask.assert_called_once_with("d1", said)
                 self.assertEqual(call.spoken, [])
 
+    async def test_media_speed_delegates_but_speaking_pace_saves(self):
+        call = self.stub()
+        call.approvals, call.approval_quiet_until = [], 0
+        call.lane_command = lambda did, request: False
+        call.bot_ask = mock.Mock(return_value=True)
+        before = self.file.read_bytes()
+        for i, said in enumerate(("Use my audio sample to make the video go faster.",
+                                  "Read faster versions of that article.", "Speed up the video.")):
+            with self.subTest(said=said):
+                call.bot_ask.reset_mock()
+                did = f"m{i}"
+                await call.host_delegate(*self.queue_turn(call, did, said, said))
+                call.bot_ask.assert_called_once_with(did, said)
+                self.assertEqual(self.file.read_bytes(), before)
+                self.assertEqual((getattr(call, "spoken"), getattr(call, "spawned")), ([], []))
+        call.bot_ask.reset_mock()
+        await call.host_delegate(*self.queue_turn(call, "pace", "Talk faster.", "increase speaking pace"))
+        call.bot_ask.assert_not_called()
+        self.assertEqual(vp.primary(self.file)["speed"], 1)
+        self.assertEqual(vp.primary(self.file)["history"][-1]["said"], "Talk faster.")
+
     async def test_model_wording_cannot_intercept_explicit_non_voice_clip_turn(self):
         # The adapter transcript is explicit and non-voice; the model's shorthand paraphrase must not win.
         call = self.stub()
@@ -461,7 +482,7 @@ class SurfacesTests(unittest.TestCase):
                 return store.tool(device, "set_voice_preference", {
                     "session_id": "prefs-session", "input_item_id": item, "arguments": {"request": words}})
             result = tool("switch to a deeper voice")
-            self.assertTrue(result["say"].startswith("Next call uses Cedar"), result)
+            self.assertTrue(result["say"].startswith("Next OpenAI Realtime call uses Cedar"), result)
             self.assertTrue(tool("talk faster")["ok"])
             self.assertFalse(tool("use the clip I sent")["ok"])
             self.assertEqual(prefs.primary(self.file)["clip"]["requested"], "use the clip I sent")

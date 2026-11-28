@@ -27,7 +27,7 @@ start(1);
 const late = reply(1); // function arrives first
 assert.equal(submissions, 0);
 final(1, 'Could you switch to a deeper  voice, please?');
-assert.match((await late).say, /Next call uses Cedar/);
+assert.match((await late).say, /Next OpenAI Realtime call uses Cedar/);
 start(2);
 final(2, 'Talk faster, please!'); // transcript arrives first
 assert.equal((await reply(2)).ok, true);

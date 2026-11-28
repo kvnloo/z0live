@@ -125,7 +125,7 @@ TOOLS += [
     },
     {
         "type": "function", "name": "set_voice_preference",
-        "description": "Save Kevin's spoken voice, pace, or delivery preference for next call, or note that he asked to use an audio clip. Examples: 'use Cedar', 'a deeper voice', 'talk faster', 'be concise', 'use the clip I sent'. Pass his words verbatim and say the returned receipt. Do not call for hypotheticals or examples.",
+        "description": "Save Kevin's spoken voice, pace, or delivery preference for the next OpenAI Realtime call, or note that he asked to use an audio clip. Examples: 'use Cedar', 'a deeper voice', 'talk faster', 'be concise', 'use the clip I sent'. Pass his words verbatim and say the returned receipt. Do not call for hypotheticals, examples or unrelated tasks.",
         "parameters": {"type": "object", "properties": {"request": {"type": "string", "maxLength": 300}},
                        "required": ["request"], "additionalProperties": False},
     },
@@ -278,7 +278,7 @@ def reserved_tool_names():
 
 
 def _voice_prefs():
-    """voice-adapter/voice_prefs.py by path (stdlib only): the voice store the phone path reads too."""
+    """Load the shared preference store used by direct Realtime and the separate voice adapter."""
     import importlib.util
     name = "_z0live_desktop_voice_prefs"
     if name not in sys.modules:
@@ -1069,6 +1069,8 @@ class Store:
         with self.connect() as db:
             session = self.owned(db, sid, device)
             if name == "set_voice_preference":
+                if session["transport"] != "realtime":
+                    return {"ok": False, "say": "This call doesn't support conversational voice settings. No voice setting changed."}
                 item_id = body.get("input_item_id")
                 if not session["ended"] and isinstance(item_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,120}", item_id):
                     row = db.execute("SELECT body FROM events WHERE session_id=? AND event_key=?",
@@ -1103,7 +1105,7 @@ class Store:
                 except (TypeError, ValueError, AttributeError):
                     capable = False
                 if not capable:  # only a client that plays the sample on its own output can honestly offer one
-                    return {"ok": False, "say": f"This app doesn't play samples yet. Say use {v.capitalize()} to pick it for next call."}
+                    return {"ok": False, "say": f"This app doesn't play samples yet. Say use {v.capitalize()} to pick it for the next OpenAI Realtime call."}
                 with self.preview_lock:
                     self.preview_grants[sid] = (v, time.monotonic() + PREVIEW_GRANT_S)
                 # The saved voice is untouched; the client now fetches the sample and plays it after this turn.

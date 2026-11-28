@@ -91,10 +91,14 @@ PREVIEW_PENDING = re.compile(_LEAD + r"(?:preview(?: (?:it|(?:the|that|new|the n
 NOT_VOICE = re.compile(r"\b(lanes?|tiers?|preset|council|@\w+|ask\s+(?:the\s+)?\w+\s+bot)\b", re.I)
 VOICE_WORD = re.compile(r"\b(voice|sound|accent|tone)\b", re.I)
 
-SPEED = re.compile(r"\b(?:(?:talk|talking|speak|speaking|go|say\s+it|read)\s+(?:a\s+(?:little|bit|lot)\s+|much\s+|way\s+)?(?:bit\s+)?"
-                   r"(?P<dir>faster|quicker|slower|more\s+slowly|more\s+quickly)|(?P<verb>slow|speed)\s+(?:it\s+)?"
-                   r"(?P<updown>down|up)(?:\s+(?:your|the|a\s+bit|a\s+little)?\s*(?:talking|speech|speaking|pace|voice))?"
-                   r"|(?P<normal>normal|regular|usual)\s+(?:speed|pace))\b", re.I)
+_PACE = r"(?:speaking |speech )?(?:speed|pace)"
+_PACE_AMOUNT = r"(?:a (?:little|bit|lot) |much |way |bit )?"
+SPEED = re.compile(_LEAD + r"(?:(?:talk|speak|go|say it|read) " + _PACE_AMOUNT
+                   + r"(?P<dir>faster|quicker|slower|more slowly|more quickly)"
+                   r"|(?P<up>speed up)|(?P<down>slow down)"
+                   r"|(?:speed (?P<pace_up>up)|slow (?P<pace_down>down)) your " + _PACE
+                   + r"|(?:(?:go back to|use) (?:your|the) )?(?P<normal>normal|regular|usual) " + _PACE
+                   + r")(?: a (?:bit|little|lot))?(?: (?:next call|on calls|from now on|going forward))?" + _END)
 STYLE = re.compile(_LEAD + r"(?:sound|be|talk|speak|keep it) (?:a bit |a little )?(?:more )?(?P<style>"
                    + "|".join(map(re.escape, STYLES)) + r")(?: (?:on calls|from now on|going forward))?" + _END)
 _CLIP_FILE = (r"(?:(?:the|this|that|my) )?(?:clip|sample|(?:voice )?recording|voice memo|voice note|audio file)"
@@ -172,14 +176,12 @@ def command(text: str) -> dict | None:
     if RESET.search(low):
         return {"kind": "reset"}
     cmd: dict = {"kind": "set"}
-    sp = SPEED.search(low)
-    if sp and sp.group("verb") and len(t.split()) > 6 and not re.search(r"\b(?:talk|speak|speech|pace|voice)", low):
-        sp = None  # "spin up servers to speed up": only a short "slow down" or one about talking is about pace
+    sp = SPEED.fullmatch(low)
     if sp:
         if sp.group("normal"):
             cmd["speed"] = "normal"
         else:
-            faster = bool(re.search(r"faster|quicker|quickly", sp.group("dir") or "")) or (sp.group("updown") or "") == "up"
+            faster = bool(sp["up"] or sp["pace_up"] or sp["dir"] in ("faster", "quicker", "more quickly"))
             big = bool(re.search(r"\b(?:a\s+lot|much|way)\b", low))
             cmd["speed"] = (2 if big else 1) * (1 if faster else -1)
     ln = LENGTH.search(low) or (STANDING.search(low) and LENGTH_WEAK.search(low))
@@ -344,12 +346,14 @@ def apply(text: str, engine: str = "gpt-live", *, by: str = "voice", path: Path 
     if not cmd:
         return None
     engine = engine if engine in VOICES else "gpt-live"
+    next_call = "next OpenAI Realtime call" if engine == "realtime" else "next call"
+    next_sentence = "N" + next_call[1:]
     current = voice(engine, path)
     kind = cmd["kind"]
     if kind == "query":
         note = persona_note(path)
         return {"ok": True, "kind": kind, "voice": current,
-                "say": f"Next call uses {current.capitalize()}. Available voices: {options(engine)}."
+                "say": f"{next_sentence} uses {current.capitalize()}. Available voices: {options(engine)}."
                        + (f" {note.split(': ', 1)[1].capitalize()}" if note else "")}
     if kind == "choose":
         return {"ok": True, "kind": kind, "voice": current,
@@ -380,8 +384,7 @@ def apply(text: str, engine: str = "gpt-live", *, by: str = "voice", path: Path 
             return doc
         save(set_clip, path=path, now=stamp)
         return {"ok": False, "kind": kind, "voice": current, "saved": True,
-                "say": (f"I saved that you want the voice from your clip. Cloning isn't wired into calls yet, so calls "
-                        f"stay on {current.capitalize()} until it is.")}
+                "say": "I saved that you want the voice from your clip. Cloning isn't wired into calls yet. No voice changed."}
 
     if kind == "undo":
         target = Path(path or os.environ.get("Z0LIVE_VOICES_FILE") or FILE)
@@ -402,7 +405,7 @@ def apply(text: str, engine: str = "gpt-live", *, by: str = "voice", path: Path 
         if restored is None:
             return {"ok": False, "kind": kind, "voice": current, "say": "There's no earlier voice setting to go back to."}
         back = voice(engine, path)
-        return {"ok": True, "kind": kind, "voice": back, "say": f"Undone. Next call uses {back.capitalize()}."}
+        return {"ok": True, "kind": kind, "voice": back, "say": f"Undone. {next_sentence} uses {back.capitalize()}."}
 
     if kind == "reset":
         def reset(doc):
@@ -415,7 +418,7 @@ def apply(text: str, engine: str = "gpt-live", *, by: str = "voice", path: Path 
             return doc
         save(reset, path=path, now=stamp)
         return {"ok": True, "kind": kind, "voice": DEFAULTS[engine],
-                "say": f"Back to normal. Next call uses {DEFAULTS[engine].capitalize()} at the usual pace."}
+                "say": f"Back to normal. {next_sentence} uses {DEFAULTS[engine].capitalize()} at the usual pace."}
 
     # kind == set
     changed: dict = {}
@@ -465,15 +468,14 @@ def apply(text: str, engine: str = "gpt-live", *, by: str = "voice", path: Path 
 
     parts = []
     if voices:
-        parts.append(f"Next call uses {_say_voice(engine, voices[engine])}.")
+        parts.append(f"{next_sentence} uses {_say_voice(engine, voices[engine])}.")
     if "speed" in changed:
         level = changed["speed"]
-        parts.append("Saved my usual pace for next call." if not level else f"Next call I'll talk {SPEEDS[level]}.")
+        parts.append(f"Saved my usual pace for the {next_call}." if not level else f"{next_sentence} I'll talk {SPEEDS[level]}.")
     if "style" in changed:
-        parts.append(f"Next call I'll sound {changed['style']}.")
+        parts.append(f"{next_sentence} I'll sound {changed['style']}.")
     if "length" in changed:
-        parts.append("Saved shorter answers for next call." if changed["length"] == "concise"
-                     else "Saved fuller answers for next call.")
+        parts.append(f"Saved {'shorter' if changed['length'] == 'concise' else 'fuller'} answers for the {next_call}.")
     if "rule" in changed:
         parts.append(f"Saved: {changed['rule']}.")
     guest = load(path).get("guest")

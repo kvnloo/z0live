@@ -18,8 +18,9 @@ from unittest.mock import patch
 import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from z0live_desktop import core
+from z0live_desktop import core, live
 from z0live_desktop.core import Store
+from z0live_desktop.identity_voice import voice_route
 from z0live_desktop.server import Handler, Server
 
 PCM = b"".join(int(8000 * (1 if (i // 20) % 2 else -1)).to_bytes(2, "little", signed=True) for i in range(24000))
@@ -66,7 +67,7 @@ class VoicePreviewTests(unittest.TestCase):
         exact = "Could you switch to a deeper  voice, please?"
         record("item_1", exact)
         record("item_2", "Talk faster", final=False)
-        self.assertIn("Next call uses Cedar", submit("item_1")["say"])
+        self.assertIn("Next OpenAI Realtime call uses Cedar", submit("item_1")["say"])
         self.assertEqual(json.loads(self.voices.read_bytes())["primary"]["history"][-1]["said"], exact)
         before = self.voices.read_bytes()
         self.assertFalse(submit("item_2")["ok"])
@@ -117,6 +118,37 @@ class VoicePreviewTests(unittest.TestCase):
         self.tool(sid, "let me hear Cedar")
         self.store.voice_preview(self.device, {"session_id": sid, "voice": "cedar"})
         self.assertEqual(len(self.renders), 1)
+
+    def test_realtime_receipt_and_reconnect_do_not_promise_a_bidi_change(self):
+        desktop = self.session([])
+        for words in ("Switch to a deeper voice.", "Talk faster.", "Be more casual."):
+            result = self.tool(desktop, words)
+            self.assertTrue(result["ok"], result)
+            self.assertIn("next openai realtime call", result["say"].lower())
+        saved = self.voices.read_bytes()
+        with patch.dict(os.environ, {"Z0LIVE_LIVE_TRANSPORT": "bidi", "Z0LIVE_LIVE_VOICE": "sol"}):
+            phone = self.store.new_session(self.device, {"client": "dash", "transports": ["bidi", "realtime"]})
+        self.assertEqual((phone["transport"], phone["voice"]), ("bidi", "sol"))
+        signaled = []
+        def signal(offer, instructions, voice, *_):
+            signaled.append((voice, instructions))
+            return "v=0 answer", "rtc_isolated"
+        calls = live.LiveCalls(self.store, delegator=None, signaler=signal, access=lambda: "mock")
+        with patch.dict(os.environ, {"Z0LIVE_LIVE_VOICE": "sol"}), patch.object(live.LiveCall, "start"), \
+             patch.object(live, "grounding", return_value=""), patch.object(live, "handoff_context", return_value=""):
+            opened = calls.open(self.device, {"session_id": phone["session_id"], "sdp": "v=0 offer"})
+        self.assertEqual((opened["voice"], signaled[0][0]), ("sol", "sol"))
+        self.assertNotIn("deep and grounded", signaled[0][1])
+        self.assertFalse(voice_route("POST", "/v1/tools/set_voice_preference"))
+        self.assertFalse(self.tool(phone["session_id"], "Use Marin")["ok"])
+        self.assertEqual(self.voices.read_bytes(), saved)
+        with patch.object(core, "_codex_login", return_value=("mock", "mock")), \
+             patch.object(core, "request_json", return_value={"value": "mock", "expires_at": 1}) as request:
+            again = self.store.new_session(self.device, {"client": "web"})
+        self.assertEqual((again["transport"], again["voice"]), ("realtime", "cedar"))
+        sent = request.call_args.args[1]["session"]
+        self.assertEqual(sent["audio"]["output"], {"voice": "cedar", "speed": 1.12})
+        self.assertIn("casual", sent["instructions"])
 
     def test_client_without_the_capability_is_told_the_truth(self):
         sid = self.session([])
@@ -185,7 +217,7 @@ class VoicePreviewTests(unittest.TestCase):
                 pcm = w.readframes(w.getnframes())
             self.store.preview_renderer = lambda voice, sentence: pcm
         sid = self.session(["voice_preview"])
-        self.assertIn("Next call uses Cedar", self.tool(sid, "switch to a deeper voice")["say"])
+        self.assertIn("Next OpenAI Realtime call uses Cedar", self.tool(sid, "switch to a deeper voice")["say"])
         before = self.voices.read_bytes()
         refusal = self.tool(self.session([]), "let me hear Cedar")
         tool_result = self.tool(sid, "let me hear Cedar")
