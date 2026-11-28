@@ -1065,8 +1065,18 @@ class Store:
         args = body.get("arguments", {})
         if not isinstance(args, dict):
             raise ValueError("arguments must be object")
+        transcript = None
         with self.connect() as db:
             session = self.owned(db, sid, device)
+            if name == "set_voice_preference":
+                item_id = body.get("input_item_id")
+                if not session["ended"] and isinstance(item_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,120}", item_id):
+                    row = db.execute("SELECT body FROM events WHERE session_id=? AND event_key=?",
+                                     (sid, "realtime-final:" + item_id)).fetchone()
+                    if row:
+                        event = json.loads(row["body"])
+                        if event["type"] == "user_transcript" and event["data"].get("final") is True:
+                            transcript = event["text"]
         from .ring_recording import NAMES as RING_NAMES
         if name in RING_NAMES:
             return self.ring_recordings.execute(device, sid, name, args, body.get("call_id"))
@@ -1077,8 +1087,10 @@ class Store:
         if name == "set_voice_preference":
             if set(args) != {"request"} or not isinstance(args["request"], str):
                 raise ValueError("set_voice_preference requires only request")
+            if not isinstance(transcript, str) or not transcript.strip():
+                return {"ok": False, "say": "I couldn't confirm what you said. No voice setting changed."}
             try:
-                result = _voice_prefs().apply(args["request"], "realtime", by="desktop")
+                result = _voice_prefs().apply(transcript, "realtime", by="desktop")
             except OSError:
                 return {"ok": False, "say": "I couldn't save that voice setting."}
             if result is None:

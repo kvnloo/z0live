@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import uuid
 import unittest
 from unittest.mock import patch
 import wave
@@ -18,6 +20,7 @@ import wave
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from z0live_desktop import core
 from z0live_desktop.core import Store
+from z0live_desktop.server import Handler, Server
 
 PCM = b"".join(int(8000 * (1 if (i // 20) % 2 else -1)).to_bytes(2, "little", signed=True) for i in range(24000))
 
@@ -32,7 +35,8 @@ class VoicePreviewTests(unittest.TestCase):
         self.addCleanup(env.stop)
         self.addCleanup(self.tmp.cleanup)
         self.store = Store(root / "broker")
-        self.device = self.store.authenticate(self.store.pair("unit device"))
+        self.token = self.store.pair("unit device")
+        self.device = self.store.authenticate(self.token)
         self.renders = []
         self.store.preview_renderer = lambda voice, sentence: self.renders.append((voice, sentence)) or PCM
         self.voices = root / "voices.json"
@@ -42,8 +46,53 @@ class VoicePreviewTests(unittest.TestCase):
             return self.store.new_session(self.device, {"client": "web", "tools": [],
                                                         "context": {"capabilities": capabilities}})["session_id"]
 
-    def tool(self, sid, words):
-        return self.store.tool(self.device, "set_voice_preference", {"session_id": sid, "arguments": {"request": words}})
+    def tool(self, sid, words, *, bind=True):
+        body = {"session_id": sid, "arguments": {"request": words}}
+        if bind:
+            item = uuid.uuid4().hex
+            self.store.add_events(self.device, [{"session_id": sid, "type": "user_transcript", "text": words,
+                "data": {"event_id": "realtime-final:" + item, "final": True}}])
+            body["input_item_id"] = item
+        return self.store.tool(self.device, "set_voice_preference", body)
+
+    def test_broker_uses_matching_final_transcript_not_model_arguments(self):
+        sid = self.session([])
+        def record(item, words, final=True):
+            return self.store.add_events(self.device, [{"session_id": sid, "type": "user_transcript",
+                "text": words, "data": {"event_id": "realtime-final:" + item, "final": final}}])
+        def submit(item):
+            return self.store.tool(self.device, "set_voice_preference", {"session_id": sid,
+                "input_item_id": item, "arguments": {"request": "use Cedar"}})
+        exact = "Could you switch to a deeper  voice, please?"
+        record("item_1", exact)
+        record("item_2", "Talk faster", final=False)
+        self.assertIn("Next call uses Cedar", submit("item_1")["say"])
+        self.assertEqual(json.loads(self.voices.read_bytes())["primary"]["history"][-1]["said"], exact)
+        before = self.voices.read_bytes()
+        self.assertFalse(submit("item_2")["ok"])
+        self.assertFalse(submit("missing")["ok"])
+        self.assertFalse(self.tool(sid, "use Cedar", bind=False)["ok"])
+        self.assertEqual(self.voices.read_bytes(), before)
+
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_client_and_broker_join_late_and_early_transcripts_without_reusing_turns(self):
+        sid = self.session([])
+        with Server(("127.0.0.1", 0), Handler) as server:
+            server.store = self.store
+            server.origins = set()
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                run = subprocess.run(["node", str(Path(__file__).with_name("replay_realtime_voice_turn.mjs")),
+                    f"http://127.0.0.1:{server.server_port}", sid], env={**os.environ, "REPLAY_TOKEN": self.token},
+                    capture_output=True, text=True, timeout=12)
+                self.assertEqual(run.returncode, 0, run.stderr)
+            finally:
+                server.shutdown()
+                worker.join()
+        saved = json.loads(self.voices.read_bytes())["primary"]
+        self.assertEqual([event["said"] for event in saved["history"]], [
+            "Could you switch to a deeper  voice, please?", "Talk faster, please!"])
 
     def test_deeper_saves_cedar_then_cedar_plays_without_changing_prefs(self):
         sid = self.session(["voice_preview"])

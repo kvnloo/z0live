@@ -84,7 +84,7 @@ SPEED = re.compile(r"\b(?:(?:talk|talking|speak|speaking|go|say\s+it|read)\s+(?:
                    r"(?P<updown>down|up)(?:\s+(?:your|the|a\s+bit|a\s+little)?\s*(?:talking|speech|speaking|pace|voice))?"
                    r"|(?P<normal>normal|regular|usual)\s+(?:speed|pace))\b", re.I)
 STYLE = re.compile(r"\b(?:sound|be|talk|speak|keep\s+it)\b.{0,20}?\b(?P<style>" + "|".join(map(re.escape, STYLES)) + r")\b", re.I)
-_CLIP_FILE = (r"(?:(?:the|this|that|my) )?(?:clip|sample|recording|voice memo|voice note|audio file)"
+_CLIP_FILE = (r"(?:(?:the|this|that|my) )?(?:clip|sample|(?:voice )?recording|voice memo|voice note|audio file)"
               r"(?: (?:i (?:just )?(?:sent|uploaded|shared)|i've (?:sent|uploaded|shared)))?")
 CLIP = re.compile(r"(?:hey[, ]+)?(?:(?:can|could|would) you )?(?:please )?(?:"
                   r"(?:use|try|switch to|go with) (?:" + _CLIP_FILE + r"|my voice)"
@@ -92,6 +92,8 @@ CLIP = re.compile(r"(?:hey[, ]+)?(?:(?:can|could|would) you )?(?:please )?(?:"
                   r"|(?:clone|copy) my voice(?: (?:from|using) " + _CLIP_FILE + r")?"
                   r"|sound like (?:me|my voice|" + _CLIP_FILE + r"))"
                   r"(?:,? please)?[.!?]*", re.I)
+CLIP_REF = re.compile(r"\b(?:the|this|that|my|a)\s+(?:clip|(?:voice\s+)?recording|voice\s+memo|voice\s+note|audio\s+file)\b"
+                      r"|\b(?:clip|recording|sample|memo|file)\s+i\s+(?:just\s+)?(?:sent|uploaded|shared)\b", re.I)
 RESET = re.compile(r"\b(?:reset|go\s+back\s+to|back\s+to|restore)\b.{0,30}\bvoice\b"
                    r"|\buse\b.{0,20}\b(?:default|normal|usual|original|old) voice\b", re.I)
 NEGATED_CHANGE = re.compile(r"\b(?:don'?t|do not|never)\s+(?:change|switch|swap|set|use|try|reset|preview|talk|speak)\b", re.I)
@@ -137,6 +139,13 @@ def command(text: str) -> dict | None:
         return {"kind": "preview", "name": None, "desc": None, "pending": True}
     if UNDO.search(low):
         return {"kind": "undo"}
+    # Intent first, before any generic verb (use/preview/play) or preset name (Cedar) can match. Exact shorthand is a
+    # clip request; a turn that hands over a clip/recording for some other job ("... to preview the captions",
+    # "... a video about Cedar trees") is an ordinary request, not a voice preference.
+    if CLIP.fullmatch(low):
+        return {"kind": "clip"}
+    if CLIP_REF.search(low):
+        return None
     name = re.search(_NAME, low)
     desc = re.search(_DESC, low)
     if desc and desc.group("desc") in GENDER and not re.match(r"(?:'s)?\s+(?:sounding\s+)?voice\b", low[desc.end():]):
@@ -148,9 +157,6 @@ def command(text: str) -> dict | None:
                     "desc": desc.group("desc") if desc else None}
         if re.search(r"\b(?:new|that|the)\s+voice\b|\bit\b", low):
             return {"kind": "preview", "name": None, "desc": None, "pending": True}
-    # Exact shorthand or explicit voice intent, not e.g. "use the clip I sent to write captions".
-    if CLIP.fullmatch(low):
-        return {"kind": "clip"}
     if voiceish and QUERY.search(low):
         return {"kind": "query"}
     if RESET.search(low) and not name and not desc:

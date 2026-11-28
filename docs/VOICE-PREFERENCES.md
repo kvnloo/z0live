@@ -4,6 +4,8 @@
 - On an adapter-backed GPT-Live call, say “preview” or “let me hear Cove” to hear a sentence without changing the default. In the direct OpenAI Realtime desktop voice window, say “let me hear Cedar”. Both paths render a fixed sentence in a separate provider session, without forwarding the live call or changing the default. The desktop client advertises `voice_preview` and plays the WAV on its own output; native clients that don't implement that capability, and Grok, still can't play a sample. No mid-call voice swap is included.
 - The shared `voices.json` keeps guest config intact, records bounded verbatim requests, and backs up the old file before each write. `Z0LIVE_VOICES_FILE` overrides the default `~/.config/z0live/voices.json`. Do not use the deploy script’s optional full-file override to change just a guest; that can erase preferences. The adapter’s `GROK_VOICE` deployment override still takes precedence when set.
 
+The direct Realtime desktop client links each tool call to its response’s committed audio item and waits briefly for the matching finalized transcript. The broker uses that transcript, not the model’s wording; if the transcript is missing, no setting changes. Other direct Realtime clients need this same binding (`input_item_id` on the tool request, `event_id: realtime-final:<input_item_id>` and `final: true` on the corresponding `user_transcript` event).
+
 ## Voice clips: what exists and what is missing
 
 | Source | Verified prior art | Not proven |

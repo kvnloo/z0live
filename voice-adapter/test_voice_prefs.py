@@ -72,6 +72,16 @@ NOT_COMMANDS = [
     "use this recording to figure out the voiceover timing",
     "use the sample in the video",
     "use the clip for the film",
+    "Can you use the voice recording I sent to preview the captions?",
+    "Can you use the clip I sent to make a video about Cedar trees?",
+    "Can you use the clip I sent to make a video about Cedar?",
+    "use the recording I sent to preview the captions",
+    "use the clip I sent to make captions with Cedar",
+]
+# Non-voice clip turns that must reach ordinary delegation: no preview, no write.
+CLIP_DELEGATIONS = [
+    "Can you use the voice recording I sent to preview the captions?",
+    "Can you use the clip I sent to make a video about Cedar trees?",
 ]
 
 
@@ -302,6 +312,40 @@ class CallWiringTests(unittest.IsolatedAsyncioTestCase):
         call.bot_ask.assert_not_called()
         self.assertEqual(vp.primary(self.file)["clip"]["requested"], "Use the clip I sent.")
 
+    async def test_non_voice_clip_turns_reach_ordinary_delegation(self):
+        for said in CLIP_DELEGATIONS:
+            with self.subTest(said=said):
+                call = self.stub()
+                call.approvals, call.approval_quiet_until = [], 0
+                call.lane_command = lambda did, request: False
+                call.bot_ask = mock.Mock(return_value=True)  # next routing stage; no external work
+                await call.host_delegate(*self.queue_turn(call, "d1", said, said))
+                call.bot_ask.assert_called_once()
+                self.assertEqual(call.spoken, [])
+                self.assertEqual(call.spawned, [])
+                self.assertEqual(vp.primary(self.file), {})
+                self.assertEqual(json.loads(self.file.read_text()), {"guest": "grok"})
+
+    async def test_model_wording_cannot_intercept_explicit_non_voice_clip_turn(self):
+        # The adapter transcript is explicit and non-voice; the model's shorthand paraphrase must not win.
+        call = self.stub()
+        call.approvals, call.approval_quiet_until = [], 0
+        call.lane_command = lambda did, request: False
+        call.bot_ask = mock.Mock(return_value=True)
+        said = "Can you use the clip I sent to make a video about Cedar trees?"
+        await call.host_delegate(*self.queue_turn(call, "d1", said, "use the clip I sent"))
+        call.bot_ask.assert_called_once()
+        self.assertEqual(vp.primary(self.file), {})
+
+    async def test_missing_transcript_does_not_save_model_supplied_clip_words(self):
+        call = self.stub()
+        call.approvals, call.approval_quiet_until = [], 0
+        call.lane_command = lambda did, request: False
+        call.bot_ask = mock.Mock(return_value=True)
+        await call.host_delegate(*self.queue_turn(call, "d1", "", "use the clip I sent"))
+        call.bot_ask.assert_called_once()
+        self.assertEqual(vp.primary(self.file), {})
+
     async def test_preview_spawns_playback(self):
         call = self.stub()
         call.voice_command("d1", "let me hear cove")
@@ -397,8 +441,11 @@ class SurfacesTests(unittest.TestCase):
                 db.execute("INSERT INTO sessions(id,device,client,created,updated,context,tools,ended) "
                            "VALUES(?,?,'lawnchair',?,?,'{}','[]',0)", ("prefs-session", device, now, now))
             def tool(words):
+                item = "item_" + str(len(words))
+                store.add_events(device, [{"session_id": "prefs-session", "type": "user_transcript",
+                    "text": words, "data": {"event_id": "realtime-final:" + item, "final": True}}])
                 return store.tool(device, "set_voice_preference", {
-                    "session_id": "prefs-session", "arguments": {"request": words}})
+                    "session_id": "prefs-session", "input_item_id": item, "arguments": {"request": words}})
             result = tool("switch to a deeper voice")
             self.assertTrue(result["say"].startswith("Next call uses Cedar"), result)
             self.assertTrue(tool("talk faster")["ok"])

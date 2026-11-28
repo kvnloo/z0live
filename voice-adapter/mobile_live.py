@@ -775,7 +775,7 @@ class Protocol:
         self.last_request = request
         # Bind at release, not when the async handler eventually runs. Never use the rolling last_user here.
         own_raw = self.own(raw.strip()) if raw else ""
-        self.preference_sources[did] = (raw if own_raw == raw.strip() else own_raw) if raw else segment
+        self.preference_sources[did] = raw if own_raw == raw.strip() else own_raw
         if len(self.preference_sources) > 256:
             self.preference_sources.pop(next(iter(self.preference_sources)))
         self.pending_host.append((did, request))
@@ -2078,7 +2078,7 @@ class Call:
         for chat and simple turns, the tool-using gather lane (the liaison's engine) for questions about
         Kevin's own work. The first lane answer is spoken once; the driver is spoken only if it adds to it."""
         self.counts["host_delegations"] += 1
-        preference_text = getattr(self.protocol, "preference_sources", {}).pop(did, request)
+        preference_text = getattr(self.protocol, "preference_sources", {}).pop(did, "")
         began = time.monotonic()
         if self.approvals or time.monotonic() < self.approval_quiet_until:
             # N230: while a prompt waits (or just after its answer) the voice's delegation is Kevin's approval answer
