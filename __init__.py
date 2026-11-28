@@ -110,7 +110,11 @@ def make_status(cfg):
             tiers = (_layout_module().tiers(layout) if layout else _read_json(_path(cfg("tiers_file")))) \
                 or "defaults in voice-adapter/tiers.py"
             guest = (_read_json(_path(cfg("voices_file"))) or {}).get("guest") or "off"
-            return json.dumps({"engine": _engine(_path(cfg("lanes_file"))), "guest": guest, "tiers": tiers,
+            prefs = _prefs_module()
+            voices_file = _path(cfg("voices_file"))
+            voice = {"next_call": {e: prefs.voice(e, voices_file) for e in prefs.ENGINES},
+                     "delivery": prefs.persona_note(voices_file) or "defaults"}
+            return json.dumps({"engine": _engine(_path(cfg("lanes_file"))), "guest": guest, "voice": voice, "tiers": tiers,
                                "lane_server": _lane_server(cfg("lane_url")),
                                "latest_call": latest_call(_path(cfg("traces_dir")))}, ensure_ascii=False)
         except Exception as exc:  # a tool handler never raises
@@ -156,8 +160,21 @@ def make_configure(cfg):
                     return json.dumps({"error": "z0live engine failed", "detail": out.stderr.strip()[-300:]})
                 done["engine"] = engine
             if guest:
-                _write_json(_path(cfg("voices_file")), {"guest": "" if guest == "off" else guest})
+                # Merge: voices.json also holds the primary voice the owner chose by talking (voice_prefs).
+                voices_file = _path(cfg("voices_file"))
+                _prefs_module().set_guest("" if guest == "off" else guest, voices_file)
                 done["guest"] = guest
+            if "voice" in args:
+                words = args["voice"]
+                if not isinstance(words, str) or not words.strip():
+                    return json.dumps({"error": "voice takes the owner's words, e.g. 'use a deeper voice' or 'talk faster'"})
+                engine_now = _engine(_path(cfg("lanes_file")))
+                result = _prefs_module().apply(words, "grok" if engine_now == "grok" else "gpt-live",
+                                               by="z0live_configure", path=_path(cfg("voices_file")))
+                if result is None:
+                    return json.dumps({"error": "not a voice preference; examples: 'use Cove', 'a deeper voice', "
+                                                "'talk faster', 'be concise', \"don't read ID numbers to me\""})
+                done["voice"] = {k: result[k] for k in ("ok", "kind", "voice", "say", "changed") if k in result}
             layout_file = _path(cfg("layout_file"))
             if (reset or "tiers" in args) and layout_file.is_file():
                 # The layout wins over tiers.json once it exists, so tier edits go into it (one source of truth).
@@ -175,9 +192,9 @@ def make_configure(cfg):
                 _write_json(_path(cfg("tiers_file")), args["tiers"])
                 done["tiers"] = args["tiers"]
             if not done:
-                return json.dumps({"error": "nothing to change: pass engine, guest, tiers or reset_tiers"})
+                return json.dumps({"error": "nothing to change: pass engine, guest, voice, tiers or reset_tiers"})
             return json.dumps({"ok": True, "applied": done,
-                               "note": "engine and guest apply from the next call; tiers from the next request"})
+                               "note": "engine, guest and voice apply from the next call; tiers from the next request"})
         except Exception as exc:  # a tool handler never raises
             logger.warning("z0live: configure failed (%s)", type(exc).__name__)
             return json.dumps({"error": f"z0live_configure failed: {type(exc).__name__}"})
@@ -194,6 +211,19 @@ def _desktop_module(name):
         spec.loader.exec_module(module)
         sys.modules[package] = module
     return importlib.import_module(f"{package}.{name}")
+
+
+def _prefs_module():
+    """voice-adapter/voice_prefs.py by path (stdlib only): the store the call reads at every call start."""
+    name = "_z0live_plugin_voice_prefs"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, ROOT / "voice-adapter/voice_prefs.py")
+        if spec is None or spec.loader is None:
+            raise ImportError("z0live voice_prefs is missing")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+    return sys.modules[name]
 
 
 def _layout_module():
@@ -406,11 +436,14 @@ STATUS_SCHEMA = {
 CONFIGURE_SCHEMA = {
     "name": "z0live_configure",
     "description": ("Change z0live: the voice engine for the next call (gpt-live or grok), the second voice that "
-                    "answers when called by name (grok or off), and/or the adapter's fast/medium/slow model tiers. "
+                    "answers when called by name (grok or off), the primary voice and delivery (pass the owner's words "
+                    "as voice: 'use Cove', 'a deeper voice', 'talk faster', 'be concise', \"don't read ID numbers to "
+                    "me\"; a new voice starts next call), and/or the adapter's fast/medium/slow model tiers. "
                     "Models within each tier race. Set reset_tiers=true instead of tiers to restore defaults."),
     "parameters": {"type": "object", "additionalProperties": False, "properties": {
         "engine": {"type": "string", "enum": sorted(ENGINES)},
         "guest": {"type": "string", "enum": list(GUESTS)},
+        "voice": {"type": "string", "maxLength": 300},
         "reset_tiers": {"type": "boolean"},
         "tiers": {"type": "object", "additionalProperties": False, "properties": {
             tier: {"type": "array", "minItems": 1, "items": {

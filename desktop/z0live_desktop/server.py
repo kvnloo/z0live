@@ -191,6 +191,8 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/v1/stream":
                     return self.stream(device, after)
                 result = store.inbox(device, after)
+            elif method == "POST" and path == "/v1/voice/preview":
+                result = store.voice_preview(device, body)
             elif method == "POST" and path.startswith("/v1/tools/"):
                 result = store.tool(device, path.rsplit("/", 1)[-1], body)
             elif (

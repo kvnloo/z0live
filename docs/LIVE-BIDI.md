@@ -35,6 +35,9 @@ desktop broker  ── POST /codex/realtime/calls ────────┘
   Desktop headers (`OpenAI-Alpha: quicksilver=v2`, originator, version, account id). The call id
   comes from the `Location` header. Wire details are in `bidi_protocol.py`, mirrored from OMP
   `packages/coding-agent/src/live/{protocol,transport}.ts`.
+- **Voice settings**: Bidi uses `Z0LIVE_LIVE_VOICE` (default `sol`) at mint and signaling. It has no
+  conversational voice setter or preset preview. [Direct Realtime preferences](VOICE-PREFERENCES.md)
+  do not apply to this transport.
 - **Sideband**: the broker opens `wss://api.openai.com/v1/live/{call_id}` with the same headers,
   retrying 5× with backoff like OMP. Base64 audio frames that also flow there are skipped by a
   prefix check before JSON parsing. User and assistant `turn.done` transcripts are recorded as
