@@ -21,6 +21,7 @@ class PluginTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         paths = {"lanes_file": self.tmp / "lanes.json", "tiers_file": self.tmp / "tiers.json",
+                 "layout_file": self.tmp / "layout.json",
                  "voices_file": self.tmp / "voices.json", "traces_dir": self.tmp / "traces",
                  "lane_url": "http://127.0.0.1:9", "z0live_repo": ROOT}
         self.cfg = lambda key: str(paths[key])
@@ -92,7 +93,7 @@ class PluginTests(unittest.TestCase):
             command = self.commands["z0live-lanes"]["handler"]
             path_before = sys.path[:]
             self.assertTrue(command("gimme 2 fast lanes, 2 small, 2 large, one council").startswith("Lanes set:"))
-            board = self.call("lanes")
+            board = self.call("lanes", request="board")
             self.assertEqual(sys.path, path_before)
             self.assertEqual(board["source"], self.cfg("lanes_file"))
             self.assertEqual((board["fast"], board["small"], board["large"], board["council"]), (2, 2, 2, True))
@@ -108,6 +109,14 @@ class PluginTests(unittest.TestCase):
         self.assertFalse((self.tmp / "lanes.json").exists())
         (self.tmp / "traces").mkdir()
         self.assertTrue(self.tools["z0live_lanes"]["check_fn"]())
+
+    def test_job_tool_validates_and_never_raises(self):
+        (self.tmp / "traces").mkdir()  # an installed stack
+        self.assertTrue(self.tools["z0live_job"]["check_fn"]())
+        self.assertFalse(self.call("job", action="start", brief="")["ok"])  # empty brief: refused before any board call
+        self.assertFalse(self.call("job", action="status")["ok"])
+        self.assertFalse(self.call("job", action="nope")["ok"])
+        self.assertFalse(self.call("job", action="start", brief="x", model="m", provider="codex-ultrafast")["ok"])
 
     def test_registrations_match_manifest(self):
         manifest = (ROOT / "plugin.yaml").read_text().splitlines()

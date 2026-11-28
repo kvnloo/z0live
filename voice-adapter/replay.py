@@ -110,6 +110,9 @@ class FakeChat:
     def __init__(self, replay):
         self.replay, self.turn, self.sockets, self.runner = replay, None, set(), None
         self.side: list[tuple[float, str, str]] = []  # (ends, task_id, answer) of running background agents
+        # Project group chats (topic_sessions): title -> id, and each one's turns in order [ends, answer, began].
+        self.titles: dict[str, str] = {}
+        self.topic_turns: dict[str, list[list]] = {}
 
     async def start(self):
         app = web.Application()
@@ -128,14 +131,44 @@ class FakeChat:
             async for msg in ws:
                 frame = json.loads(msg.data)
                 rid, method, params = frame["id"], frame["method"], frame.get("params") or {}
-                if method == "session.resume":
-                    await ws.send_json({"id": rid, "result": {"session_id": params["session_id"]}})
+                if method == "session.list":  # exact-title lookup (methods_session._session_list_by_title)
+                    sid = self.titles.get(params.get("title", ""))
+                    await ws.send_json({"id": rid, "result": {"sessions": [{"id": sid, "resolved_id": sid}]
+                                                              if sid else []}})
+                elif method == "session.create":
+                    sid = f"topic-{len(self.titles) + 1}"
+                    self.titles[params["title"]] = sid
+                    self.topic_turns[sid] = []
+                    await ws.send_json({"id": rid, "result": {"session_id": sid, "stored_session_id": sid}})
+                elif method == "session.resume" and params["session_id"] in self.topic_turns:
+                    await ws.send_json({"id": rid, "result": {"session_id": params["session_id"],
+                                                              "running": bool(self.topic_turns[params["session_id"]])}})
+                elif method == "prompt.submit" and params["session_id"] in self.topic_turns:
+                    # A group chat's turn: idle -> it starts now; busy -> queued (queued: true) behind the running one.
+                    sid = params["session_id"]
+                    did = next((d for d, text in reversed(self.replay.requests) if text in params["text"]), None)
+                    self.replay.submitted.append((self.replay.now, did, params["text"]))
+                    self.replay.topic_submits.append((did, sid))
+                    work, answer = self.replay.hermes.get(did, (5.0, f"answer for {did}"))
+                    turns = self.topic_turns[sid]
+                    began = turns[-1][0] if turns else self.replay.now
+                    turns.append([began + work, answer, began])
+                    await ws.send_json({"id": rid, "result": {"status": "queued" if len(turns) > 1 else "streaming"}})
+                    if len(turns) == 1:
+                        await self.topic_event(sid, "message.start", "")
+                elif method == "session.resume":
+                    # A live chat reports whether a turn runs in it, ours or one the owner typed (session_registry.py).
+                    await ws.send_json({"id": rid, "result": {"session_id": params["session_id"],
+                                                              "running": self.busy()}})
                 elif method == "prompt.submit":
                     # The handler runs in the server's task: find the delegation by the text it sent.
                     did = next((d for d, text in reversed(self.replay.requests) if text == params["text"]), None)
                     self.replay.submitted.append((self.replay.now, did, params["text"]))
+                    self.replay.chat_submits.append(did)
                     work, answer = self.replay.hermes.get(did, (5.0, f"answer for {did}"))
-                    if self.turn is None:
+                    if self.replay.fold_submits or self.replay.now < self.replay.chat_busy_until:
+                        status = "steered"  # joined a turn begun since
+                    elif self.turn is None:
                         self.turn = Turn(self.replay.now + work, answer)
                         status = "streaming"
                     else:  # busy: redirect the running turn (the dashboard's default busy_input_mode)
@@ -157,11 +190,26 @@ class FakeChat:
             self.sockets.discard(ws)
         return ws
 
+    def busy(self):
+        return self.turn is not None or self.replay.now < self.replay.chat_busy_until
+
     def next_due(self, t):
         ends = [e for e, _, _ in self.side] + ([self.turn.ends] if self.turn else [])
+        ends += [turns[0][0] for turns in self.topic_turns.values() if turns]
         return min((e for e in ends if e <= t), default=None)
 
+    async def topic_event(self, sid, kind, text):
+        frame = {"method": "event", "params": {"type": kind, "session_id": sid, "payload": {"text": text}}}
+        for ws in list(self.sockets):
+            await ws.send_json(frame)
+
     async def tick(self, now):
+        for sid, turns in self.topic_turns.items():
+            while turns and turns[0][0] <= now:
+                _, answer, _ = turns.pop(0)
+                await self.topic_event(sid, "message.complete", answer)
+                if turns:
+                    await self.topic_event(sid, "message.start", "")
         for side in [s for s in self.side if s[0] <= now]:
             self.side.remove(side)
             frame = {"method": "event", "params": {"type": "background.complete", "session_id": "chat-1",
@@ -180,8 +228,16 @@ class FakeChat:
 
 
 class Replay:
-    def __init__(self, rows: list[dict], history: list | None = None):
+    def __init__(self, rows: list[dict], history: list | None = None, conductor: Path | None = None,
+                 topics: bool | None = None):
         self.rows = sorted(rows, key=lambda r: r["t"])
+        self.topics = topics  # one chat per project group (topic_sessions); None: the adapter's own default
+        self.topic_submits: list[tuple[str, str]] = []  # (did, group chat id) of requests run in a group chat
+        # The TV conductor's state.json the call watches for lane cards: never the owner's own (a missing file is
+        # no conductor). `conductor` rows ({"t", "conductor": state}) write it at their time, with the call's id.
+        self.conductor = conductor
+        self.ledger_items: list[dict] = []  # the call's request ledger, folded, at the end of the run
+        self.cards: list[tuple[float, str, dict]] = []  # the adapter's lanes.card_* trace events
         people = max((r["people"] for r in self.rows if "people" in r), default=1)
         if history is None and people > 1:  # a fixture cut from a trace: the chat said how many share the phone
             history = [{"role": "assistant", "content": [{"type": "output_text",
@@ -218,6 +274,11 @@ class Replay:
         self.requests: list[tuple[str, str]] = []  # (did, request) as host_delegate received them
         self.waiting: list[tuple[float, asyncio.Future, object]] = []
         self.backgrounded: list[str] = []  # delegations Hermes ran as background agents beside the chat's turn
+        self.chat_submits: list[str] = []  # delegations submitted into the chat itself (prompt.submit)
+        # A turn the owner started in the chat outside the call runs until this time (114034); fold_submits: every
+        # submit joins a turn that began after the resume said idle (the race).
+        self.chat_busy_until = max((r["chat_busy_until"] for r in self.rows if "chat_busy_until" in r), default=0.0)
+        self.fold_submits = any(r.get("chat_fold_submits") for r in self.rows)
         self.guest_asked: list[tuple[float, str]] = []  # (t, request) the guest voice's own Hermes received
 
     def later(self, seconds, value):
@@ -276,6 +337,7 @@ class Replay:
     async def run(self):
         import mobile_live as live
         import tiers
+        import topic_sessions
 
         chat = FakeChat(self)
         url = await chat.start()
@@ -321,6 +383,8 @@ class Replay:
         def floor_trace(tr, ev, **data):
             if ev.startswith("floor."):
                 replay.floor.append((replay.now, ev, data))
+            if ev.startswith("lanes.card"):
+                replay.cards.append((replay.now, ev, data))
             return trace(tr, ev, **data)
 
         class Clock:  # mobile_live's view of time is the recorded clock; the asyncio loop keeps real time
@@ -334,6 +398,9 @@ class Replay:
                "slow": [{"provider": "p", "model": "s"}]}
         guest = live.guest_voice.GuestConfig("gpt-live", "tek", "ember", "tek") if self.guest else None
         with tempfile.TemporaryDirectory() as traces, \
+                patch.dict(os.environ, {"Z0LIVE_LEDGER": str(Path(traces) / "ledger")}), \
+                patch.object(topic_sessions, "ENABLED", False), \
+                patch.object(tiers, "CONDUCTOR_STATE", self.conductor or Path(traces) / "no-conductor" / "state.json"), \
                 patch.object(live, "TRACE_DIR", Path(traces)), patch.object(live, "TIERS_ON", True), \
                 patch.object(live.chat_continuity, "WS", url), patch.object(tiers, "race", race), \
                 patch.object(tiers, "load", return_value=cfg), patch.object(live.Call, "host_delegate", host_delegate), \
@@ -341,10 +408,16 @@ class Replay:
                 patch.object(live, "ask_guest_host", ask_guest_host), patch.object(live.Trace, "__call__", floor_trace), \
                 patch.object(live.GPTGuest, "message", from_guest), \
                 patch.object(live.GPTGuest, "later", lambda _, seconds, callback: self.call_later(seconds, callback)), \
-                patch.object(live.Call, "sleep", lambda call, seconds: replay.later(seconds, None), create=True):
+                patch.object(live.Call, "sleep", lambda call, seconds: replay.later(seconds, None), create=True), \
+                patch.object(live.topic_sessions, "ENABLED",
+                             live.topic_sessions.ENABLED if self.topics is None else self.topics), \
+                patch.object(live.topic_sessions, "load_groups", return_value=live.topic_sessions.DEFAULT_GROUPS):
             http = ClientSession()
             call = self.call = live.Call(live.Manager(http), profile="")
+            if hasattr(call.protocol, "fragments"):
+                call.protocol.fragments.clock = lambda: replay.now
             call.relay, call.chat, call.heard_user = None, "chat-1", True
+            call.live_records = False  # N216: no records of the recorded call's minute (status answers, proof gate)
             call.subscription.ready.set()
             if self.history is not None:
                 call.read_history(self.history)
@@ -374,9 +447,13 @@ class Replay:
                 elif "rx" in row:
                     call.message(json.dumps(row["rx"]), row["src"] == "provider")
                     await self.pump()
+                elif "conductor" in row and self.conductor:
+                    state = json.loads(json.dumps(row["conductor"]).replace("{call}", live.lane_cards.call_key(call.id)))
+                    self.conductor.write_text(json.dumps(state))
                 self.after(row)
             await self.advance(self.rows[-1]["t"] + 900, chat)
             self.counts = dict(call.counts)
+            self.ledger_items = live.request_ledger.items(call.ledger_call)  # the temp ledger goes with the run
             call.closed = True
             for task in list(call.tasks):
                 task.cancel()
@@ -410,12 +487,12 @@ def report(replay: Replay) -> dict:
         if len(words(whole)) > len(words(text)) + 2 and set(words(text)) <= set(words(whole)):
             fragments.append({"did": did, "sent": text[:120], "said": whole[:200]})
     import mobile_live
-    receipt = getattr(mobile_live, "RECEIPT", None)
+    status = getattr(mobile_live, "status_line", lambda text: False)
     finals, receipts, own, queued, answers = {}, {}, {}, {}, {}
     for t, e in replay.sent:
         text = "".join(c.get("text", "") for c in e.get("content", []))
         did = e.get("delegation_item_id")
-        if text.startswith(FINAL) and receipt and receipt in text:
+        if text.startswith(FINAL) and status(text):
             receipts.setdefault(did, t)  # a receipt says the work runs; it is not an answer
             continue
         if text.startswith(FINAL) and QUEUED.search(text):
@@ -503,6 +580,10 @@ def report(replay: Replay) -> dict:
                     and not any(abs(began - u["t"]) < 5 for u in unasked)):  # both legs hear the same words
                 unasked.append({"t": began, "said": text[:120]})
     return {"delegations": len(replay.started), "answer_s": answer_s, "own_answer_s": own_s,
+            # Hermes sessions the call's requests made: a bg_* per background agent, one per group chat (topic_sessions)
+            "sessions": {"background": len(replay.backgrounded), "chat_turns": len(replay.chat_submits),
+                         "group_chats": len({sid for _, sid in replay.topic_submits}),
+                         "group_turns": len(replay.topic_submits)},
             "held": [did for did in replay.started if did not in own],
             "receipt_s": {did: round(t - replay.started[did], 3) for did, t in receipts.items() if did in replay.started},
             "queued_s": {did: round(t - replay.started[did], 3) for did, t in queued.items() if did in replay.started},
@@ -687,7 +768,7 @@ def said_once(replay: Replay) -> tuple[list[dict], list[dict]]:
         ends = sorted([(opened, t, True) for opened, t in stops]
                       + [(opened, done, False) for opened, done in replies if done < float("inf") and opened not in early],
                       key=lambda x: x[1])
-        receipt = getattr(mobile_live, "RECEIPT", None)
+        status = getattr(mobile_live, "status_line", lambda text: False)
         owed: dict[str | None, list[tuple[float, str]]] = {}
         retold: dict[str | None, int] = {}  # times each answer's sentences naming something were owed (Ledger.retold)
         for opened, t, cut in ends:
@@ -718,10 +799,10 @@ def said_once(replay: Replay) -> tuple[list[dict], list[dict]]:
                 elif not cut:
                     continue  # never begun by a reply that ran its course: still pending, judged below
                 else:  # handed into this reply and never begun: all of it (its latest words: a receipt is overtaken)
-                    into = [x for at, x, late in items if late and opened <= at and not (receipt and receipt in x)
+                    into = [x for at, x, late in items if late and opened <= at and not status(x)
                             and content(x) - heard_before(at)]  # with no new words it has nothing left to hear
                     rest = into[-1] if into else ""
-                if rest and not (receipt and rest in receipt):  # a status line's rest: the answer overtakes it
+                if rest and not status(rest, part=True):  # a status line's rest: the answer overtakes it
                     owed.setdefault(did, []).append((t, rest))
         for t, ev, data in sorted(replay.floor, key=lambda x: x[0]):
             if (data.get("speaker") == leg and ev == "floor.answer_dropped" and data.get("reason") == "new_request"

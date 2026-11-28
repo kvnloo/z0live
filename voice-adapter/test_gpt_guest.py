@@ -114,7 +114,7 @@ class FloorTest(unittest.TestCase):
         floor.user_turn(Address.OTHER, "Hermes, what's on my phone versus staging?", 1, 2, final=True)
         floor.reply_started("primary", 3)
         floor.reply_finished("primary", 17, 3)
-        floor.reply_started("primary", 23)  # "Actually," while the user (since 20) is already talking
+        floor.reply_started("primary", 23)  # "Actually," while the owner (since 20) is already talking
         floor.reply_finished("primary", 24, 23)  # the barge-in
         floor.user_turn(None, "Yeah. Merged isn't done. Get all of it onto my S25", 20, 28, final=True)
         self.assertEqual(floor.owner, "primary")
@@ -158,7 +158,7 @@ class PrimaryCall(FakeCall):
         self.protocol = live.Protocol(host_delegation=True)
         self.tasks = []
         self.manager = type("Manager", (), {"http": None})()
-        self.delegated = []  # (did, request) the floor handed to the user's Hermes
+        self.delegated = []  # (did, request) the floor handed to the owner's Hermes
 
     async def host_delegate(self, did, request):
         self.delegated.append((did, request))
@@ -190,7 +190,7 @@ class GPTGuestTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_suppressed_reply_never_leaks_audio_text_or_context(self):
         self.guest.observe("primary", turn("done", "Tek, what shipped?"))
-        self.assertFalse(self.guest.observe("primary", output("Not for the user.")))
+        self.assertFalse(self.guest.observe("primary", output("Not for the owner.")))
         self.guest.message(json.dumps(output("A release.")))
         self.guest.audio.extend(b"\xe8\x03" * 960)
         self.assertTrue((self.guest.output(frame()).to_ndarray() == 1000).all())
@@ -198,10 +198,10 @@ class GPTGuestTest(unittest.IsolatedAsyncioTestCase):
         self.guest.observe("primary", turn("done", "Hermes, take over", 2000, 2600, tid="redirect"))
         self.assertFalse(self.guest.observe("primary", output("Still the same hidden reply.")))
         self.assertFalse(self.guest.output(frame()).to_ndarray().any())
-        self.guest.observe("primary", turn("done", "Not for the user.", role="assistant", tid="hidden"))
+        self.guest.observe("primary", turn("done", "Not for the owner.", role="assistant", tid="hidden"))
         self.assertTrue(self.guest.observe("primary", output("New reply.")))
         self.assertTrue((self.guest.output(frame()).to_ndarray() == 7).all())
-        self.assertFalse(any("Not for the user" in str(msg) for msg in self.call.sent))
+        self.assertFalse(any("Not for the owner" in str(msg) for msg in self.call.sent))
 
     async def test_a_reply_the_floor_muted_is_heard_once_the_floor_passes_back_for_its_answer(self):
         # Take 12, line 3: Hermes's answer waited while the people talked. The primary's reply opened (as the floor
@@ -302,7 +302,8 @@ class GPTGuestTest(unittest.IsolatedAsyncioTestCase):
             g.observe("primary", turn("done", "Hermes, your turn", 3000, 4000, tid="redirect"))
             result.set_result("A release.")
             await asyncio.gather(*self.call.tasks)
-            self.assertEqual(host.await_args.args[1:], ("tek", "z0live-guest-test-call", "What shipped?", ""))
+            # The day session of the request's project group (topic_sessions), not one per call.
+            self.assertEqual(host.await_args.args[1:], ("tek", live.topic_sessions.day_session("z0live-guest", live.topic_sessions.GENERAL_GROUP), "What shipped?", ""))
         self.assertTrue(any("Primary answer" in str(msg) for msg in self.call.sent))
         self.assertFalse(any("A release" in str(msg) for msg in self.call.sent))
         g.observe("primary", output("Primary answer."))
@@ -436,7 +437,7 @@ class GPTGuestTest(unittest.IsolatedAsyncioTestCase):
                         self.guest.message(json.dumps({"type": "delegation.created", "item": {
                             "id": did, "target": "client", "content": [{"text": text}]}}))
                         await asyncio.gather(*self.call.tasks)
-        self.assertEqual(received, [("Bearer tek-key", "z0live-guest-test-call", "Tek, what shipped?")])
+        self.assertEqual(received, [("Bearer tek-key", live.topic_sessions.day_session("z0live-guest", live.topic_sessions.GENERAL_GROUP), "Tek, what shipped?")])
         [answer] = [msg for msg in self.call.sent if isinstance(msg, dict) and msg.get("delegation_item_id")]
         self.assertEqual(answer["delegation_item_id"], "addressed")
         self.assertIn("A release.", answer["content"][0]["text"])
@@ -952,7 +953,7 @@ class OneDecisionTest(TimedGuestTest):
         self.assertEqual(self.tek.call_count, 1)
 
     async def test_an_unnamed_follow_up_goes_to_the_bot_that_just_replied_and_waits_for_the_utterance_to_end(self):
-        # Take 10: Hermes's "Right" 1.4 s into the user's long-run ask made "Yeah, merged isn't" his final; takes 10
+        # Take 10: Hermes's "Right" 1.4 s into the owner's long-run ask made "Yeah, merged isn't" his final; takes 10
         # and 11 never handed the ask to Hermes.
         g = self.guest
         g.set_people(2)
@@ -968,7 +969,7 @@ class OneDecisionTest(TimedGuestTest):
         g.observe("primary", turn("created", "", role="assistant", tid="a3"))
         self.assertFalse(g.observe("primary", output("Right.")), "the floor has not decided: the bot stays muted")
         g.observe("primary", turn("done", "Yeah, merged isn't", 11000, 12000, tid="p3"))
-        self.call.input_loud_at = 113.9  # The user is still talking; his words trail the mic
+        self.call.input_loud_at = 113.9  # the owner is still talking; his words trail the mic
         self.at(114)
         g.end_of_utterance()
         self.assertEqual(len(self.call.delegated), 1, "no decision while the mic is loud")
@@ -1085,7 +1086,7 @@ class GuestContextTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(m["role"] == "system" and "The work is hermes-android." in m["content"] for m in messages))
 
     @patch.object(live, "HOST_DELEGATION", True)
-    async def test_kevins_hermes_on_the_oneshot_path_gets_the_same_context(self):
+    async def test_owners_hermes_on_the_oneshot_path_gets_the_same_context(self):
         call = await self.call()
         call.protocol.seen.append("d1")
         call.send = lambda *a, **k: None
@@ -1101,7 +1102,7 @@ class GuestContextTest(unittest.IsolatedAsyncioTestCase):
 PR_28 = "kvnloo/hermes-android#28"
 PR_28_TITLE = "fix(glass): stop the crash on every launch after picking Glass"
 # The brief the chat agent wrote for the call (hermes-voice-brief): the primary voice opens with it.
-FILM_BRIEF = (f"Glass on the user's S25: {PR_28} '{PR_28_TITLE}' is merged into hermes-android staging; the phone still "
+FILM_BRIEF = (f"Glass on the owner's S25: {PR_28} '{PR_28_TITLE}' is merged into hermes-android staging; the phone still "
               "runs last night's 4.0.9.")
 # A chat whose words never name the repo: only the written brief places "PR 28".
 VAGUE_CHAT = [{"role": "user", "content": [{"type": "input_text", "text": "is the glass fix on my phone yet?"}]}]
@@ -1152,7 +1153,8 @@ class GuestCallBriefTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(PR_28, asked.context)
         self.assertIn(PR_28_TITLE, asked.context)
         self.assertIn("is the glass fix on my phone yet?", asked.context)  # the chat's lines still go with it
-        self.assertEqual((asked.profile, asked.session), ("tek", "z0live-guest-" + call.id))  # still Tek's own Hermes
+        self.assertEqual(asked.profile, "tek")  # still Tek's own Hermes
+        self.assertRegex(asked.session, r"^z0live-guest-[a-z0-9_-]+-\d{8}$")  # its project's day session
 
     async def test_a_call_opened_with_only_a_written_brief_still_gives_tek_hermes_context(self):
         call = await self.call([], FILM_BRIEF)
@@ -1164,7 +1166,7 @@ class GuestCallBriefTest(unittest.IsolatedAsyncioTestCase):
         asked = await self.ask_tek(call)
         self.assertIn(PR_28, asked.context)
         self.assertNotIn("<call_brief>", asked.context)  # framing for the voice model, not for a Hermes run
-        self.assertNotIn("wait for the user to speak", asked.context)
+        self.assertNotIn("wait for the owner to speak", asked.context)
 
     async def test_each_call_gives_tek_hermes_only_its_own_context(self):
         film = await self.call(REPO_CHAT, FILM_BRIEF)
@@ -1217,7 +1219,7 @@ class GuestCallBriefTest(unittest.IsolatedAsyncioTestCase):
                     await asyncio.gather(*call.tasks)
         [(headers, messages)] = received
         self.assertEqual(headers["Authorization"], "Bearer tek-key")
-        self.assertEqual(headers["X-Hermes-Session-Id"], "z0live-guest-" + call.id)
+        self.assertRegex(headers["X-Hermes-Session-Id"], r"^z0live-guest-[a-z0-9_-]+-\d{8}$")  # its project's day session
         self.assertEqual(messages[0]["role"], "system")
         self.assertIn("answering as a guest", messages[0]["content"])
         self.assertEqual(messages[-1]["role"], "user")
@@ -1249,7 +1251,7 @@ class PrimaryDelegationTest(unittest.IsolatedAsyncioTestCase):
         return ran
 
     @patch.object(live, "HOST_DELEGATION", True)
-    async def test_kevins_hermes_never_runs_a_request_addressed_to_tek(self):
+    async def test_owners_hermes_never_runs_a_request_addressed_to_tek(self):
         self.assertEqual(await self.delegate("Tek, delete the old release branch"), [])
 
     @patch.object(live, "HOST_DELEGATION", True)
@@ -1302,5 +1304,5 @@ class PrimaryDelegationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("work on today", guest_ran[0])
 
     @patch.object(live, "HOST_DELEGATION", True)
-    async def test_kevins_hermes_runs_a_request_addressed_to_it(self):
+    async def test_owners_hermes_runs_a_request_addressed_to_it(self):
         self.assertEqual(await self.delegate("Delete the old release branch"), ["Delete the old release branch"])

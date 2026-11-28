@@ -47,7 +47,7 @@ class FableLanes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(said, [("d1", "Broker is up.")])
 
     async def test_an_older_question_goes_quiet_once_a_newer_one_starts(self):
-        """18:41 call: Q1's 45 s lane spoke over the user's follow-up "did you listen to anything I asked"."""
+        """18:41 call: Q1's 45 s lane spoke over the owner's follow-up question."""
         with tempfile.TemporaryDirectory() as home:
             root = Path(home) / ".hermes/profiles/main/cache/fast-lane/fable/voice-d1"
             root.mkdir(parents=True)
@@ -57,23 +57,23 @@ class FableLanes(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(Path, "home", return_value=Path(home)):
                 task = asyncio.ensure_future(mobile_live.Call.fable_lanes(call, "d1", time.time() - 1))
                 await asyncio.sleep(0.1)
-                call.latest_did = "d2"  # the user asked something new
+                call.latest_did = "d2"  # the owner asked something new
                 (root / "history.json").write_text(json.dumps({"lane": "history", "answer": "late and off-topic"}))
                 await asyncio.wait_for(task, 5)  # the speaker exits instead of waiting for the call to close
         self.assertEqual(said, [])
 
 
 class OneVoice(unittest.IsolatedAsyncioTestCase):
-    async def test_only_one_instant_answer_is_spoken_per_question(self):
+    async def test_legacy_fast_lanes_do_not_speak(self):
         said = []
         call = SimpleNamespace(closed=False, latest_did="d1", speak_for=lambda did, text, lane=False: said.append(text))
         say = lambda did, text: mobile_live.Call.say_first(call, did, text)
         self.assertFalse(say("d1", "SKIP"))
         self.assertFalse(say("d1", "**Model guard:** The hook flagged the active model"))
-        self.assertTrue(say("d1", "Three sessions are running."))
+        self.assertFalse(say("d1", "Three sessions are running."))
         self.assertFalse(say("d1", "A second fast answer"))
         self.assertFalse(say("d0", "an older question's answer"))
-        self.assertEqual(said, ["Three sessions are running."])
+        self.assertEqual(said, [])
 
     def test_a_previous_turn_is_not_this_request(self):
         self.assertFalse(mobile_live.same_words(" Hey, what's up", "Awesome. Um, can you act as my chief of staff"))
