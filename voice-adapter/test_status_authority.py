@@ -1,6 +1,7 @@
 """F2: status.answer answers exactly the asked status question or yields; background owns asks it has delegated; only
 verified cards speak facts."""
 import asyncio
+import json
 import unittest
 
 import live_status as ls
@@ -18,6 +19,11 @@ class ExactTopics(unittest.TestCase):
         for q in ("Give me a rundown of the OSS repos, what lanes are on them?",
                   "What's the status of the open source repo lanes?",
                   "Can you summarize what the lanes did?"):
+            self.assertEqual(ls.exact_topics(q), [], q)
+
+    def test_project_progress_is_not_cron_status(self):
+        for q in ("How far did we get on the rendering hill climb?",
+                  "On the scheduler hill climb, how many models did we try?"):
             self.assertEqual(ls.exact_topics(q), [], q)
 
     def test_real_status_questions_still_answer(self):
@@ -54,6 +60,15 @@ class Authority(unittest.IsolatedAsyncioTestCase):
         q = "How many lanes are running?"
         self.call.ask_dids[live.lane_cards.request_key(q)] = "d0"
         self.assertFalse(await self.call.status_answer("d1", q))
+
+    async def test_followup_status_in_same_call_reads_again(self):
+        q = "How are the hill climbs going?"
+        for turn_id in ("first", "followup"):
+            self.call.message(json.dumps({"type": "turn.created", "turn": {"role": "user", "id": turn_id}}), True)
+            self.call.message(json.dumps({"type": "turn.done", "turn": {
+                "role": "user", "id": turn_id, "transcript": q}}), True)
+            await asyncio.sleep(0)
+        self.assertEqual(self.reads, [["climbs"], ["climbs"]])
 
     async def test_unowned_status_question_answers(self):
         self.call.ask_dids.clear()
