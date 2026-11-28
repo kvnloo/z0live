@@ -1866,8 +1866,11 @@ class Call:
         if self.engine not in ("gpt-live", "grok"):  # on_device (STT -> model -> TTS) is not built yet
             self.trace("engine.unavailable", wanted=self.engine, using="gpt-live")
             self.engine = "gpt-live"
-        # The voice is fixed per call (a session cannot change it; renewals keep it): the owner's saved choice or sol.
+        # Voice is fixed per provider session. Renewals use the currently selected voice.
         self.primary_voice = voice_prefs.voice("gpt-live")
+        self.voice_swap_on = os.environ.get("Z0LIVE_MIDCALL_VOICE_SWAP") == "1"
+        self.voice_swap_lock = asyncio.Lock()
+        self.voice_swap_task = None
         self.preview = None  # voice_preview.PreviewOverlay on the phone's output, once the primary audio is attached
         self.leg = grok_leg.GrokLeg(self, PERSONA) if self.engine == "grok" else None
         self.passthru = passthru.Passthru(self) if passthru.enabled() else None
@@ -2097,6 +2100,12 @@ class Call:
                     self.controlled_final = True
                     self.protocol.asked.clear()
                     self.protocol.last_request = final_action
+            if not handled and self.maybe_voice_swap(final_action):
+                handled = self.controlled_final = True
+                self.protocol.asked.clear()
+                self.protocol.preference_turn = ""
+                for pending_did, _ in pending:
+                    self.protocol.preference_sources.pop(pending_did, None)
             if not handled and live_status.topics(final_action):
                 self.spawn(self.status_answer(did, final_action, turn=self.card_turn))
         if self.relay and from_provider and heard is None and not self.approvals and not handled:
@@ -2831,6 +2840,46 @@ class Call:
 
     def owner_features_allowed(self) -> bool:
         return self.profile != "guest"
+
+    def maybe_voice_swap(self, text):
+        # Initial rollout is owner, single-voice, GPT-Live only. Other modes keep the existing next-call behavior.
+        if not (getattr(self, "voice_swap_on", False) and self.voice_swap_allowed()):
+            return False
+        cmd = voice_prefs.command(text)
+        if not cmd or cmd["kind"] != "set" or re.search(r"\bnext call\b", text, re.I):
+            return False
+        target = voice_prefs.pick(cmd, "gpt-live")
+        if not target or not self.primary_audio or not self.microphone:
+            return False
+        if self.voice_swap_task and not self.voice_swap_task.done():
+            self.speak_for(None, "A voice switch is already in progress.")
+        else:
+            self.voice_swap_task = self.spawn(self.swap_voice(text, cmd, target))
+        return True
+
+    def voice_swap_allowed(self):
+        return (self.owner_features_allowed() and not self.closed and not self.leg and not self.guest
+                and not self.duplex and not self.passthru and not self.muted and not self.approvals
+                and time.monotonic() >= self.approval_quiet_until)
+
+    async def swap_voice(self, text, cmd, target):
+        try:
+            async with asyncio.timeout(15):
+                if target != self.primary_voice:
+                    await self.replace_subscription(time.monotonic() + 15, voice=target)
+                else:
+                    self.speak_for(None, f"You're already hearing {target.capitalize()}.")
+        except Exception as exc:
+            if self.primary_voice != target:
+                self.trace("voice.swap_failed", voice=target, error=type(exc).__name__)
+                self.speak_for(None, "I couldn't switch voices. Your voice setting is unchanged.")
+                return
+            self.trace("voice.swap_retirement_failed", voice=target, error=type(exc).__name__)
+        try:
+            await asyncio.to_thread(voice_prefs.apply, text, "gpt-live", by="voice:" + self.id[-8:], cmd=cmd)
+        except (OSError, ValueError) as exc:
+            self.trace("voice.swap_save_failed", voice=target, error=type(exc).__name__)
+            self.speak_for(None, "I couldn't save that voice for the next call.")
 
     def voice_command(self, did, text):
         """A spoken voice preference ("use a deeper voice", "talk faster", "be concise", "don't read ID numbers to
@@ -4141,26 +4190,38 @@ class Call:
         trace = guest.trace if guest else self.trace
         prefix = "" if guest else "call."
         while not self.closed and not owner.closed:
-            deadline = owner.subscription.deadline(PROVIDER_CAP_SECONDS)
+            retiring = owner.subscription
+            deadline = retiring.deadline(PROVIDER_CAP_SECONDS)
             renew_at = deadline - lead
             if self.created + MAX_CALL_SECONDS <= renew_at:
                 return
             await asyncio.sleep(max(0, renew_at - time.monotonic()))
             if owner.closed:
                 return
+            if owner.subscription is not retiring:
+                continue  # a manual hot-swap renewed the provider while this timer slept
             try:
                 async with asyncio.timeout_at(deadline):
-                    await self.replace_subscription(deadline, guest)
+                    await self.replace_subscription(deadline, guest, expected=retiring)
             except Exception as exc:
                 trace(prefix + "renewal_failed", error=type(exc).__name__)
                 if time.monotonic() >= deadline:
                     return  # The old transport owns closure if it actually expires.
                 await asyncio.sleep(min(2, deadline - time.monotonic()))
 
-    async def replace_subscription(self, deadline, guest=None):
+    async def replace_subscription(self, deadline, guest=None, *, voice=None, expected=None):
+        if guest:
+            return await self._replace_subscription(deadline, guest, voice=None)
+        async with self.voice_swap_lock:
+            if expected is not None and self.subscription is not expected:
+                return
+            return await self._replace_subscription(deadline, None, voice=voice)
+
+    async def _replace_subscription(self, deadline, guest, *, voice):
         owner = guest or self
         old = owner.subscription
-        if not self.microphone or not self.primary_audio:
+        mic = self.microphone
+        if not mic or not self.primary_audio:
             raise RuntimeError("Call audio is not connected")
         candidate = owner.new_subscription()
         protocol = owner.protocol
@@ -4170,15 +4231,29 @@ class Call:
         try:
             candidate.attach(self.subscribe_mic())
             await start_subscription(self.manager.http, candidate.peer, guest.persona if guest else self.voice_persona(),
-                                     guest.config.voice if guest else self.primary_voice, trace, leg=source)
+                                     guest.config.voice if guest else voice or self.primary_voice, trace, leg=source)
             await candidate.ready.wait()
+            if voice:
+                await candidate.media_ready.wait()
             # Prefer a quiet boundary. A job that outlasts the deadline can still enqueue its answer.
-            while time.monotonic() < deadline - 2 and not owner.closed and (
-                self.microphone[1].level.on is not None or time.monotonic() - self.output_loud_at < 0.75
-                or (guest.floor.guest_jobs if guest else self.pending_delegations)
-                or (duplex and duplex.ledger.pending(source))
-            ):
-                await asyncio.sleep(0.15)
+            def busy():
+                now = time.monotonic()
+                if voice:
+                    return (protocol.user_open or protocol.assistant_open or self.approvals
+                            or now - max(self.handed_at, self.input_loud_at, self.output_loud_at) < .35
+                            or mic[1].level.on is not None)
+                return (mic[1].level.on is not None or now - self.output_loud_at < .75
+                        or (guest.floor.guest_jobs if guest else self.pending_delegations)
+                        or (duplex and duplex.ledger.pending(source)))
+
+            while voice and not owner.closed and candidate.peer.connectionState in ("new", "connecting"):
+                await asyncio.sleep(.02)
+            while not owner.closed and time.monotonic() < deadline - (0 if voice else 2) and busy():
+                await asyncio.sleep(.02 if voice else .15)
+            if voice and busy():
+                raise TimeoutError("No quiet voice boundary")
+            if voice and not self.voice_swap_allowed():
+                raise RuntimeError("Call no longer allows a voice switch")
             if (self.closed or owner.closed or not candidate.output or candidate.output.readyState != "live"
                     or candidate.peer.connectionState != "connected" or candidate.channel.readyState != "open"):
                 raise RuntimeError("Replacement voice transport disconnected")
@@ -4188,6 +4263,12 @@ class Call:
                        "speaks again; do not repeat prior actions or answers.\n") + recent)
             if grok:
                 summary = self.guest_context()
+            if voice:
+                items = list(self.item_of.items())[-12:]
+                summary += "\nRequest ledger pointers (reference only; never read aloud or restart):\n" + "\n".join(
+                    f"{item}: {self.hermes_path.get(did, 'call request')}; "
+                    f"{'already delivered a line' if self.spoken_for.get(did) else 'no line delivered yet'}"
+                    for did, item in items if item)
             opening = self.brief_events(guest.persona) if guest else self.opening_context
             if not guest and duplex and duplex.floor.available:
                 opening = opening + self.brief_events(duplex.config.primary_note)
@@ -4206,6 +4287,8 @@ class Call:
             protocol.turn_text.update(user="", assistant="")
             protocol.last_user = protocol.last_delegation = ""
             protocol.user_open = False  # the retired session never sends turn.done for a turn it had open
+            protocol.assistant_open = False
+            protocol.preference_turn = ""
             while protocol.deferred:
                 protocol.release(*protocol.deferred.pop(0))
             candidate.activate()
@@ -4215,6 +4298,10 @@ class Call:
             else:
                 self.primary_audio.source = candidate.output
                 self.flush(self.provider_dc, self.to_provider)
+                if voice:
+                    self.primary_voice = voice
+                    self.trace("voice.swapped", voice=voice, recap_turns=len(protocol.exchanges))
+                    self.speak_for(None, "This is the new voice.")
             if duplex:
                 duplex.transport_replaced(source)
             if grok:

@@ -65,6 +65,7 @@ class SubscriptionLeg:
         self.peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         self.channel = self.peer.createDataChannel("oai-events")
         self.ready = asyncio.Event()
+        self.media_ready = asyncio.Event()
         self.input = self.output = self.drain = None
 
         @self.peer.on("track")
@@ -110,11 +111,11 @@ class SubscriptionLeg:
         self.input = Microphone(source, self)
         self.peer.addTrack(self.input)
 
-    @staticmethod
-    async def drain_candidate(track):
+    async def drain_candidate(self, track):
         try:
             while True:
                 await track.recv()
+                self.media_ready.set()
         except MediaStreamError:
             pass
 
