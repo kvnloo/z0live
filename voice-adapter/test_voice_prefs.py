@@ -355,6 +355,59 @@ class CallWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(vp.primary(self.file)["speed"], 1)
         self.assertEqual(vp.primary(self.file)["history"][-1]["said"], "Talk faster.")
 
+    async def test_only_standalone_call_preferences_can_mutate_the_store(self):
+        vp.apply("Use Cove", path=self.file)
+        vp.apply("Talk faster", path=self.file)
+        before = self.file.read_bytes()
+        backups = set(self.file.parent.glob("voices.json.bak-*-prefs"))
+        media = (
+            ("Can you restore the original voice in the video edit?", "Restore your default voice."),
+            ("Can you undo the voice change in the video edit?", "Undo that voice change."),
+            ("Make the narration less wordy in the video edit.", "Be concise."),
+            ("Be concise in the release notes.", "Be concise."),
+            ("Keep it short from now on in every trailer.", "Keep it short from now on."),
+            ("Update the script so we never read ticket numbers out loud.", "Never read ticket numbers out loud."),
+            ("Never say the title in the trailer.", "Never say the title out loud."),
+            ("Change your voice to Cove in the trailer.", "Switch your voice to Cove."),
+            ("Tell me what voice the narrator is using.", "What voice are you using?"),
+        )
+        for i, (said, paraphrase) in enumerate(media):
+            with self.subTest(said=said):
+                call = self.stub()
+                call.approvals, call.approval_quiet_until = [], 0
+                call.lane_command = mock.Mock(return_value=False)
+                call.bot_ask = mock.Mock(return_value=True)
+                did = f"edit{i}"
+                await call.host_delegate(*self.queue_turn(call, did, said, paraphrase))
+                self.assertEqual(self.file.read_bytes(), before)
+                self.assertEqual(set(self.file.parent.glob("voices.json.bak-*-prefs")), backups)
+                call.bot_ask.assert_called_once()
+                routed_id, routed_text = call.bot_ask.call_args.args
+                self.assertEqual(routed_id, did)
+                self.assertIn(said, routed_text)
+                self.assertEqual((getattr(call, "spoken"), getattr(call, "spawned")), ([], []))
+
+    async def test_standalone_reset_undo_length_and_rule_keep_the_final_words(self):
+        vp.apply("Use Cove", path=self.file)
+        call = self.stub()
+        call.approvals, call.approval_quiet_until = [], 0
+        call.lane_command = mock.Mock(return_value=False)
+        call.bot_ask = mock.Mock(return_value=True)
+        for i, (said, key, expected) in enumerate((
+            ("Restore your default voice.", "voice", "sol"),
+            ("Undo that voice change.", "voice", "cove"),
+            ("Could you be concise, please?", "length", "concise"),
+            ("Never read ticket numbers out loud.", "rules", ["never read ticket numbers out loud"]),
+        )):
+            with self.subTest(said=said):
+                await call.host_delegate(*self.queue_turn(call, f"pref{i}", said, "adjust preferences"))
+                pref = vp.primary(self.file)
+                actual = vp.voice("gpt-live", self.file) if key == "voice" else pref[key]
+                self.assertEqual(actual, expected)
+                self.assertEqual(pref["history"][-1]["said"], said)
+        call.bot_ask.assert_not_called()
+        self.assertEqual(len(getattr(call, "spoken")), 4)
+
     async def test_model_wording_cannot_intercept_explicit_non_voice_clip_turn(self):
         # The adapter transcript is explicit and non-voice; the model's shorthand paraphrase must not win.
         call = self.stub()

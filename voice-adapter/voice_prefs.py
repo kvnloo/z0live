@@ -89,7 +89,6 @@ PREVIEW_PENDING = re.compile(_LEAD + r"(?:preview(?: (?:it|(?:the|that|new|the n
 
 # Anything about lanes, tiers or other bots is not a voice preference ("drop the sol lanes", "ask pc ...").
 NOT_VOICE = re.compile(r"\b(lanes?|tiers?|preset|council|@\w+|ask\s+(?:the\s+)?\w+\s+bot)\b", re.I)
-VOICE_WORD = re.compile(r"\b(voice|sound|accent|tone)\b", re.I)
 
 _PACE = r"(?:speaking |speech )?(?:speed|pace)"
 _PACE_AMOUNT = r"(?:a (?:little|bit|lot) |much |way |bit )?"
@@ -109,35 +108,38 @@ CLIP = re.compile(r"(?:hey[, ]+)?(?:(?:can|could|would) you )?(?:please )?(?:"
                   r"|(?:clone|copy) my voice(?: (?:from|using) " + _CLIP_FILE + r")?"
                   r"|sound like (?:me|my voice|" + _CLIP_FILE + r"))"
                   r"(?:,? please)?[.!?]*", re.I)
-CLIP_REF = re.compile(r"\b(?:the|this|that|my|a)\s+(?:clip|(?:voice\s+)?recording|voice\s+memo|voice\s+note|audio\s+file)\b"
-                      r"|\b(?:clip|recording|sample|memo|file)\s+i\s+(?:just\s+)?(?:sent|uploaded|shared)\b", re.I)
-RESET = re.compile(r"\b(?:reset|go\s+back\s+to|back\s+to|restore)\b.{0,30}\bvoice\b"
-                   r"|\buse\b.{0,20}\b(?:default|normal|usual|original|old) voice\b", re.I)
+# Reset/undo operate on the current assistant's setting or immediately preceding preference change.
+RESET = re.compile(_LEAD + r"(?:reset your voice(?: to (?:the )?default)?"
+                   r"|(?:reset|restore|go back to|back to|use) your (?:default|normal|usual|original|old) voice)" + _END)
+UNDO = re.compile(_LEAD + r"(?:(?:undo|revert|take back) (?:(?:the|that|your|last) )?(?:voice change|voice preference)"
+                  r"|forget (?:your|my|the saved) (?:voice rules|voice preferences))" + _END)
 NEGATED_CHANGE = re.compile(r"\b(?:don'?t|do not|never)\s+(?:change|switch|swap|set|use|try|reset|preview|talk|speak)\b", re.I)
-QUERY = re.compile(r"\bwhat\s+voice\b|\bwhich\s+voice\b.{0,30}\b(?:using|on|is\s+this)\b|\bwhat\s+voices\b"
-                   r"|\b(?:list|which|what)\b.{0,20}\bvoices?\b.{0,20}\b(?:available|options|can\s+you|do\s+you\s+have)\b", re.I)
+QUERY = re.compile(_LEAD + r"(?:(?:what|which) voice(?: are you (?:using|on)| is this)?"
+                   r"|(?:what|which) voices(?: are available| can you use| do you have)?"
+                   r"|list (?:your |the )?(?:available )?voices)" + _END)
 # Kevin describing the feature, not using it: "let's say I want you to talk faster", "like if I say ...".
 HYPOTHETICAL = re.compile(r"\b(?:let'?s\s+say|for\s+example|like\s+if|if\s+i\s+(?:say|want|ask|mention)|should\s+be\s+able"
                           r"|so\s+that|imagine|what\s+if|would\s+it|could\s+we\s+get|can\s+we\s+get|is\s+it\s+possible)\b", re.I)
-# A standing length preference. "be concise", "talk less", "shorter answers" are one on their own; "say more about
-# that" or "explain more" asks about this answer, so those count only with a standing marker (PERSIST).
-LENGTH = re.compile(r"\b(?:(?P<less>talk\s+less|say\s+less|be\s+(?:more\s+)?(?:concise|brief|short(?:er)?)"
-                    r"|shorter\s+answers|less\s+wordy|stop\s+rambling)"
-                    r"|(?P<more>be\s+(?:more\s+)?(?:thorough|detailed)|longer\s+answers|fuller\s+answers))\b", re.I)
-LENGTH_WEAK = re.compile(r"\b(?:(?P<less>keep\s+it\s+(?:short|brief)|less\s+detail|get\s+to\s+the\s+point|too\s+long)"
-                         r"|(?P<more>talk\s+(?:a\s+lot\s+)?more|say\s+more|more\s+detail(?:s|ed)?|explain\s+more|talk\s+a\s+lot))\b"
-                         r"(?!\s+(?:slower|faster|quicker|more\s+slowly|slowly|quickly))", re.I)
-RULE = re.compile(r"\b(?P<neg>never|stop|quit|no\s+more|don'?t|do\s+not)\s+(?P<rule>(?:ever\s+)?"
-                  r"(?:read(?:ing)?|say(?:ing)?|spell(?:ing)?|mention(?:ing)?|list(?:ing)?|repeat(?:ing)?|narrat\w*|"
-                  r"tell(?:ing)?\s+me|call(?:ing)?\s+me|ask(?:ing)?\s+me|apologiz\w*|thank(?:ing)?\s+me)\b.{2,160})", re.I)
-PERSIST = re.compile(r"\b(?:to\s+me|out\s+loud|aloud|anymore|any\s+more|ever|going\s+forward|from\s+now\s+on|in\s+the\s+future"
-                     r"|useless|annoying|on\s+calls?|every\s+time|always|in\s+general|generally|by\s+default)\b", re.I)
-STANDING = re.compile(r"\b(?:going\s+forward|from\s+now\s+on|in\s+the\s+future|always|in\s+general|generally|by\s+default"
-                      r"|every\s+time|on\s+calls?|anymore)\b", re.I)
-UNDO = re.compile(r"\b(?:undo|revert|take\s+back)\b.{0,25}\b(?:voice|voice\s+change|preference)\b"
-                  r"|\bforget\b.{0,20}\b(?:voice\s+)?(?:rules?|preferences?)\b", re.I)
-GENERIC = re.compile(r"\b(?:change|switch|swap|new|different|another)\b.{0,20}\bvoice\b"
-                     r"|\bvoice\b.{0,12}\b(?:change|switch)\b", re.I)
+# Weak length wording needs a standing marker; on its own "explain more" refers to this answer.
+_STANDING = (r"(?:going forward|from now on|in the future|always|in general|generally|by default"
+             r"|every time|on calls?|anymore)")
+LENGTH = re.compile(_LEAD + r"(?:(?P<less>talk less|say less|be (?:more )?(?:concise|brief|short(?:er)?)"
+                    r"|shorter answers|(?:be )?less wordy|stop rambling)"
+                    r"|(?P<more>be (?:more )?(?:thorough|detailed)|longer answers|fuller answers))"
+                    rf"(?: {_STANDING})?" + _END)
+LENGTH_WEAK = re.compile(_LEAD + r"(?:(?P<less>keep it (?:short|brief)|less detail|get to the point|too long)"
+                         r"|(?P<more>talk (?:a lot )?more|say more|more details?|explain more|talk a lot)) "
+                         + _STANDING + _END)
+# Open-text rules require a standalone speech directive, a simple object, and a cue that it is about
+# speaking to the caller or a standing rule. Do not absorb a task's clauses as a saved persona rule.
+_RULE_OBJECT = (r"(?:(?!(?:in|for|from|to|with|at|by|on|into|during|over|under|and|or|then|when|while|because|since)\b)"
+                r"[\w'-]+ )+?")
+RULE = re.compile(_LEAD + r"(?P<neg>never|stop|quit|no more|don't|do not) (?P<rule>"
+                  r"(?:read(?:ing)?|say(?:ing)?|spell(?:ing)?|mention(?:ing)?|list(?:ing)?|repeat(?:ing)?|narrat(?:e|ing)) "
+                  + _RULE_OBJECT + rf"(?:to me|out loud|aloud|{_STANDING})|say(?:ing)? on it)"
+                  r"(?:,? (?:because|since|cause) [^.!?;]+)?" + _END, re.I)
+GENERIC = re.compile(_LEAD + r"(?:(?:change|switch|swap) your voice"
+                     r"|(?:use|try) (?:a (?:new|different)|another) voice)" + _END)
 
 
 def command(text: str) -> dict | None:
@@ -154,7 +156,7 @@ def command(text: str) -> dict | None:
     low = t.lower()
     if PREVIEW_PENDING.fullmatch(low):
         return {"kind": "preview", "name": None, "desc": None, "pending": True}
-    if UNDO.search(low):
+    if UNDO.fullmatch(low):
         return {"kind": "undo"}
     # Exact shorthand is a clip request; this does not inspect or ingest the clip.
     if CLIP.fullmatch(low):
@@ -167,13 +169,9 @@ def command(text: str) -> dict | None:
         return {"kind": "set", "name": selection["name"]} if selection["name"] else {"kind": "set", "desc": selection["desc"]}
     if description := DESCRIBE_VOICE.fullmatch(low):
         return {"kind": "set", "desc": description["desc"]}
-    # Keep clip work away from the remaining delivery/metadata heuristics, too.
-    if CLIP_REF.search(low):
-        return None
-    voiceish = bool(VOICE_WORD.search(low))
-    if voiceish and QUERY.search(low):
+    if QUERY.fullmatch(low):
         return {"kind": "query"}
-    if RESET.search(low):
+    if RESET.fullmatch(low):
         return {"kind": "reset"}
     cmd: dict = {"kind": "set"}
     sp = SPEED.fullmatch(low)
@@ -184,16 +182,16 @@ def command(text: str) -> dict | None:
             faster = bool(sp["up"] or sp["pace_up"] or sp["dir"] in ("faster", "quicker", "more quickly"))
             big = bool(re.search(r"\b(?:a\s+lot|much|way)\b", low))
             cmd["speed"] = (2 if big else 1) * (1 if faster else -1)
-    ln = LENGTH.search(low) or (STANDING.search(low) and LENGTH_WEAK.search(low))
+    ln = LENGTH.fullmatch(low) or LENGTH_WEAK.fullmatch(low)
     if ln:
         cmd["length"] = "concise" if ln.group("less") else "thorough"
-    ru = RULE.search(t)
-    if ru and (ru.group("neg").lower() in ("never", "stop", "quit", "no more") or PERSIST.search(ru.group("rule"))):
-        rule = re.split(r"\b(?:because|since|cause|it's|that's)\b|[.;!?]", ru.group("rule"))[0].strip(" ,")
+    ru = RULE.fullmatch(t)
+    if ru:
+        rule = ru.group("rule")
         neg = "never" if ru.group("neg").lower() == "never" else "don't"
         head, _, rest = rule.partition(" ")
         if head.lower().endswith("ing"):  # "stop saying on it" -> "don't say on it"
-            base = {"apologizing": "apologize", "narrating": "narrate"}.get(head.lower(), head[:-3])
+            base = {"narrating": "narrate", "spelling": "spell"}.get(head.lower(), head[:-3])
             rule = (base + " " + rest).strip()
         if len(rule.split()) >= 2:
             cmd["rule"] = f"{neg} {rule}"[:RULE_CHARS]
@@ -202,7 +200,7 @@ def command(text: str) -> dict | None:
         cmd["style"] = st.group("style")
     if len(cmd) > 1:
         return cmd
-    if voiceish and GENERIC.search(low):
+    if GENERIC.fullmatch(low):
         return {"kind": "choose"}
     return None
 
