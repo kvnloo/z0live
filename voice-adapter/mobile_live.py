@@ -1816,7 +1816,7 @@ class Call:
                     elif said:
                         if turn_preflight.enabled() and not self.approvals and time.monotonic() >= self.approval_quiet_until:
                             self.spawn(self.refresh_turn_preflight(said, self.trace.turn_id))
-                        if live_status.topics(said):
+                        if not (turn_preflight.enabled() and turn_preflight.resource_question(said)) and live_status.topics(said):
                             self.spawn(self.status_answer(f"turn-{turn.get('id') or uuid.uuid4().hex[:8]}", said))
                 elif turn.get("role") == "assistant" and self.ack_due:  # the voice acked a request: the gap starts
                     self.ack_due = False
@@ -2077,7 +2077,7 @@ class Call:
             return
         if self.bot_ask(did, request):  # "ask @pc to list the drive": pc answers, tek's agent never runs
             return
-        if await self.status_answer(did, request):  # "how many lanes are running": the records answer, no model
+        if not (turn_preflight.enabled() and turn_preflight.resource_question(request)) and await self.status_answer(did, request):
             return
         # passthru=True marks a delegation made while z0 sat in a meeting (this leg still hears the phone alone).
         self.trace("delegation.start", did=did, request=(request or "")[:4000],

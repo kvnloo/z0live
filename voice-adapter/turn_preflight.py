@@ -3,12 +3,19 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import subprocess
 import sys
 
 
 def enabled() -> bool:
     return bool(os.environ.get("Z0LIVE_PREFLIGHT_SCRIPT")) and os.environ.get("PREFLIGHT", "").lower() != "off"
+
+
+def resource_question(request: str) -> bool:
+    """Do not let a generic job-count shortcut answer a quota/admission question."""
+    return bool(re.search(r"\b(?:credits?|quotas?|boat(?:\.dev)?|bot\.dev|worker capacity|which skills?|"
+                          r"what skills?|free[- ](?:model|tier))\b", request, re.I))
 
 
 async def read(request: str, profile: str) -> str:
