@@ -39,6 +39,7 @@ import numpy as np
 
 LOG = logging.getLogger("hermes.mobile.subscription_voice")
 import chat_continuity  # noqa: E402 - sibling module (voice turns land in the owner's open chat)
+import global_owner_prefs  # noqa: E402 - shared preference CLI client
 import call_brief  # noqa: E402 - sibling module (context packet in the session instructions)
 import grok_leg  # noqa: E402 - sibling module (Grok Voice as the voice model)
 import tiers  # noqa: E402 - sibling module (fast/medium/slow model lanes)
@@ -1589,9 +1590,16 @@ async def ask_guest_host(http, profile, session, request, context=""):
 
 
 class Call:
-    def __init__(self, manager, profile: str = ""):
+    def __init__(self, manager, profile: str = "", *, authenticated_owner=False):
         self.manager = manager
         self.profile = profile
+        self.authenticated_owner = authenticated_owner
+        self.prefs_lock = asyncio.Lock()
+        self.prefs_snapshot = ""
+        self.prefs_turn_open = False
+        self.prefs_capture_blocked = False
+        self.prefs_seen = deque(maxlen=128)
+        self.shared_microphone = True  # do not capture before call setup classifies the microphone
         self.id = "hermes-subscription-" + uuid.uuid4().hex
         self.trace = Trace(self.id, _call_trace_dir())
         self.mobile = RTCPeerConnection(RTCConfiguration(iceServers=[]))
@@ -1746,6 +1754,30 @@ class Call:
         self.provider_dc.send(json.dumps(event))
         context_sent(self.trace, event, turn_id)
 
+    def prefs_events(self):
+        text = self.prefs_snapshot or "No active owner preferences."
+        return self.brief_events(
+            "Current owner preferences for voice (replaces every earlier owner preferences snapshot; "
+            "apply silently, do not read this block aloud):\n" + text)
+
+    def may_capture_prefs(self):
+        # A floor owner is a bot, not an authenticated human speaker. Never infer
+        # mic ownership from an address, profile, relay request, or tool output.
+        return (not self.shared_microphone and not self.guest and not self.muted and not self.approvals
+                and not (self.passthru and self.passthru.active))
+
+    async def refresh_prefs(self, turn_id, utterance=""):
+        async with self.prefs_lock:
+            if self.closed:
+                return
+            if utterance and self.may_capture_prefs() and await global_owner_prefs.capture(utterance):
+                self.counts["owner_prefs_saved"] += 1
+            text = await global_owner_prefs.render()
+            if not self.closed and text != self.prefs_snapshot:
+                self.prefs_snapshot = text
+                for event in self.prefs_events():
+                    self.send(event, True, turn_id=turn_id)
+
     def send(self, event, to_provider=False, *, turn_id=None):
         self.trace("tx", to="provider" if to_provider else "mobile", type=event.get("type"), event=slim(event))
         if to_provider:
@@ -1804,12 +1836,28 @@ class Call:
                 text = (event.get("item") or {}).get("text")
                 if isinstance(text, str) and text.strip():
                     self.trace.begin_turn()
-            elif kind == "turn.done":
-                turn = event.get("turn") or {}
+            turn = event.get("turn") or {}
+            if self.authenticated_owner and (kind == "input_transcript.added" or (
+                    kind == "turn.created" and turn.get("role") == "user")):
+                self.prefs_capture_blocked |= heard is not None or not self.may_capture_prefs()
+                if not self.prefs_turn_open:
+                    self.prefs_turn_open = True
+                    self.spawn(self.refresh_prefs(self.trace.turn_id))
+            if kind == "turn.done":
                 text = turn.get("transcript", "")
                 if turn.get("role") == "user" and isinstance(text, str):
                     self.trace.finish_turn(text or self.protocol.turn_text["user"])
                     said = text or self.protocol.turn_text["user"]
+                    if self.authenticated_owner:
+                        turn_id = turn.get("id")
+                        duplicate = isinstance(turn_id, str) and turn_id in self.prefs_seen
+                        if isinstance(turn_id, str) and turn_id and not duplicate:
+                            self.prefs_seen.append(turn_id)
+                        can_capture = (heard is None and not self.prefs_capture_blocked
+                                       and self.may_capture_prefs())
+                        self.prefs_turn_open = self.prefs_capture_blocked = False
+                        if not duplicate:
+                            self.spawn(self.refresh_prefs(self.trace.turn_id, said if can_capture else ""))
                     if heard is not None:
                         pass  # N230: an approval answer (approval_mask decided it); never a status question
                     elif said and live_status.topics(said):  # N216: his own words; the voice may never delegate it
@@ -1894,6 +1942,8 @@ class Call:
             self.opening_context = self.brief_events(persona + "\n" + brief, channel)
             for event in self.opening_context:
                 self.send(event, True, turn_id=0)
+            if self.authenticated_owner:
+                self.spawn(self.refresh_prefs(0))
             if not self.leg:
                 self.spawn(self.renew_subscription())
             self.spawn(self.watchdog())
@@ -1932,6 +1982,7 @@ class Call:
             self.context_text = "Recent chat context (do not read aloud):\n" + "\n".join(context)
         self.call_note = call_brief.written(self.chat)
         people = call_brief.people(history)
+        self.shared_microphone = people > 1
         if people > 1 and not self.guest and not self.leg:
             # Several people and Hermes the only bot (take 7 without Tek): the same floor, with no second voice.
             self.duplex = GPTGuest(self, None)
@@ -3205,6 +3256,11 @@ class Call:
             else:
                 self.primary_audio.source = candidate.output
                 self.flush(self.provider_dc, self.to_provider)
+                self.prefs_turn_open = self.prefs_capture_blocked = False
+                self.prefs_seen.clear()
+                if self.prefs_snapshot:
+                    for event in self.prefs_events():
+                        self.send(event, True, turn_id=0)
             if duplex:
                 duplex.transport_replaced(source)
             trace("renewed" if guest else "call.renewed", seconds=round(time.monotonic() - self.created, 3),
@@ -3302,6 +3358,7 @@ async def authenticate(request):
         # The real endpoint returns a provider/user identity, not just HTTP 200.
         if not isinstance(identity, dict) or not identity.get("authenticated", identity.get("user_id") or identity.get("user")):
             raise web.HTTPUnauthorized(text="Hermes identity missing")
+        return identity
 
 
 async def status(request):
@@ -3317,7 +3374,7 @@ async def status(request):
 
 
 async def session(request):
-    await authenticate(request)
+    identity = await authenticate(request)
     manager = request.app["manager"]
     if manager.draining:
         raise web.HTTPServiceUnavailable(text="Voice is restarting; call back in a moment")
@@ -3330,7 +3387,8 @@ async def session(request):
             raise ValueError("A valid SDP offer is required")
     except (ValueError, AttributeError):
         raise web.HTTPBadRequest(text="A valid SDP offer is required") from None
-    call = Call(manager, profile_name(request.headers.get("X-Hermes-Profile") or request.query.get("profile")))
+    call = Call(manager, profile_name(request.headers.get("X-Hermes-Profile") or request.query.get("profile")),
+                authenticated_owner=global_owner_prefs.is_owner(identity))
     auth = request.headers.get("Authorization", "")
     call.token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
     manager.calls[call.id] = call

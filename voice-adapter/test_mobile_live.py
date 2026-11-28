@@ -6,10 +6,11 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 # Unit tests never spawn a real lane or driver: tests patch live.run_hermes and use fake relays.
 os.environ.setdefault('HERMES_MOBILE_VOICE_LIAISON', '0')
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import web, ClientSession
 from aiohttp.test_utils import TestServer
@@ -594,6 +595,8 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.provider_channels = []
 
         async def auth(request):
+            if request.headers.get('Authorization') == 'Bearer fixture-guest':
+                return web.json_response({'user_id': 'fixture-guest', 'provider': 'fixture'})
             if request.headers.get('Authorization') != 'Bearer fixture-valid':
                 raise web.HTTPUnauthorized()
             return web.json_response({'user_id': 'fixture-user', 'provider': 'fixture'})
@@ -671,6 +674,158 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(data['available'])
         self.assertEqual(data['model'], 'gpt-live-1-codex')
         self.assertNotIn('fixture-subscription', json.dumps(data))
+
+    def prefs_fixture(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        store = root / 'prefs.txt'
+        helper = root / 'helper.py'
+        helper.write_text('''import argparse, json, os
+from pathlib import Path
+p = argparse.ArgumentParser()
+p.add_argument('command', choices=('render', 'capture'))
+p.add_argument('--surface', choices=('voice',))
+p.add_argument('--source', choices=('voice',))
+p.add_argument('--text')
+a = p.parse_args()
+store = Path(os.environ['OWNER_PREFS_FILE'])
+if a.command == 'render' and a.surface == 'voice':
+    print(store.read_text())
+elif a.command == 'capture' and a.source == 'voice':
+    with store.with_suffix('.calls').open('a') as f:
+        f.write(json.dumps(a.text) + '\\n')
+    if a.text == '  Always keep call replies under three sentences.  ':
+        store.write_text('- Keep replies under three sentences.')
+        print(json.dumps({'saved': True, 'quote': a.text}))
+    else:
+        print('{}')
+else:
+    p.error('invalid contract')
+''')
+        store.write_text('- Use plain language.')
+        self.enterContext(patch.dict(os.environ, {
+            'OWNER_PREFS_FILE': str(store), 'OWNER_PREFS_HELPER': str(helper),
+            'Z0LIVE_OWNER_USER_ID': 'fixture-user', 'Z0LIVE_OWNER_AUTH_PROVIDER': 'fixture',
+            'HERMES_MOBILE_VOICE_TRACE': '0'}))
+        self.enterContext(patch.object(live, 'voice_engine', return_value='gpt-live'))
+        self.enterContext(patch.object(live, 'live_picture'))
+        self.enterContext(patch.object(live, 'CHAT_CONTINUITY', False))
+        self.enterContext(patch.object(live.needs_voice, 'run', new_callable=AsyncMock))
+        self.enterContext(patch.object(live.guest_voice, 'configured', return_value=None))
+        self.enterContext(patch.object(live.passthru, 'enabled', return_value=False))
+        return store
+
+    async def prefs_phone(self, history=None, bearer='fixture-valid'):
+        phone = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        self.peers.append(phone)
+        phone.addTrack(AudioStreamTrack())
+        dc = phone.createDataChannel('oai-events')
+        phone_output = asyncio.Queue()
+        dc.on('message', lambda raw: phone_output.put_nowait(json.loads(raw)))
+        await phone.setLocalDescription(await phone.createOffer())
+        async with self.http.post(self.server.make_url('/api/audio/voice-live/session'),
+                json={'sdp': phone.localDescription.sdp, 'history': history},
+                headers={'Authorization': 'Bearer ' + bearer, 'X-Hermes-Profile': 'kev'}) as r:
+            self.assertEqual(r.status, 200, await r.text())
+            result = await r.json()
+        await phone.setRemoteDescription(RTCSessionDescription(sdp=result['transport']['sdp'], type='answer'))
+        async with asyncio.timeout(5):
+            while dc.readyState != 'open' or not self.provider_channels or self.provider_channels[-1].readyState != 'open':
+                await asyncio.sleep(.01)
+        return dc, self.provider_channels[-1], self.app['manager'].calls[result['session']['id']], phone_output
+
+    async def prefs_context(self, expected, forbidden=''):
+        async with asyncio.timeout(2):
+            while True:
+                event = await self.received.get()
+                text = str(event.get('content', []))
+                if forbidden:
+                    self.assertNotIn(forbidden, text)
+                if expected in text:
+                    self.assertEqual(event['type'], 'session.context.append')
+                    self.assertEqual(event['channel'], 'developer')
+                    return
+
+    async def test_owner_prefs_web_rtc_replay_updates_an_open_call(self):
+        store = self.prefs_fixture()
+        _, provider, call, _ = await self.prefs_phone()
+        await self.prefs_context('Use plain language.')
+        utterance = '  Always keep call replies under three sentences.  '
+        provider.send(json.dumps({'type': 'input_transcript.added', 'item': {'text': utterance}}))
+        provider.send(json.dumps({'type': 'turn.done', 'turn': {'role': 'user', 'transcript': ''}}))
+        await self.prefs_context('Keep replies under three sentences.', forbidden=utterance)
+        self.assertEqual([json.loads(line) for line in store.with_suffix('.calls').read_text().splitlines()], [utterance])
+        store.write_text('- State the result first.')
+        provider.send(json.dumps({'type': 'turn.created', 'turn': {'role': 'user', 'id': 'turn-2'}}))
+        await self.prefs_context('State the result first.')
+        provider.send(json.dumps({'type': 'turn.done', 'turn': {'role': 'user', 'id': 'turn-2', 'transcript': 'What changed?'}}))
+        await asyncio.wait_for(call.replace_subscription(live.time.monotonic() + 2), 5)
+        await self.prefs_context('State the result first.')
+        store.write_text('')
+        self.provider_channels[-1].send(json.dumps({'type': 'turn.done', 'turn': {'role': 'user', 'transcript': 'And now?'}}))
+        await self.prefs_context('No active owner preferences.')
+
+    async def test_owner_prefs_rejects_nonowner_even_with_owner_profile(self):
+        store = self.prefs_fixture()
+        _, provider, call, _ = await self.prefs_phone(bearer='fixture-guest')
+        provider.send(json.dumps({'type': 'turn.done', 'turn': {
+            'role': 'user', 'transcript': 'Always use short replies.'}}))
+        async with asyncio.timeout(2):
+            while not call.counts['provider:turn.done']:
+                await asyncio.sleep(.01)
+        with self.assertRaises(TimeoutError):
+            async with asyncio.timeout(.2):
+                while True:
+                    self.assertNotIn('Use plain language.', str(await self.received.get()))
+        self.assertFalse(store.with_suffix('.calls').exists())
+
+    async def test_owner_prefs_shared_mic_and_client_relay_never_reach_capture(self):
+        store = self.prefs_fixture()
+        history = [{'role': 'user', 'content': [{'type': 'input_text', 'text': 'Two people are on the call.'}]}]
+        phone, provider, _, _ = await self.prefs_phone(history)
+        await self.prefs_context('Use plain language.')
+        store.write_text('- Use the short format.')
+        final = json.dumps({'type': 'turn.done', 'turn': {
+            'id': 'shared-1', 'role': 'user', 'transcript': 'Always keep it brief.'}})
+        phone.send(final)  # app events are not ASR, even on an authenticated connection
+        provider.send(final)  # shared-phone ASR cannot identify the person who spoke
+        await self.prefs_context('Use the short format.')
+        self.assertFalse(store.with_suffix('.calls').exists())
+
+    async def test_owner_prefs_legacy_quotes_never_reach_provider(self):
+        store = self.prefs_fixture()
+        _, provider, _, _ = await self.prefs_phone()
+        await self.prefs_context('Use plain language.')
+        store.write_text('- Use plain language. Saved 11-28 09:00; Kevin: "Private old wording"')
+        provider.send(json.dumps({'type': 'turn.done', 'turn': {'role': 'user', 'transcript': 'Next question.'}}))
+        await self.prefs_context('No active owner preferences.', forbidden='Private old wording')
+
+    async def test_owner_prefs_grok_events_emit_normalized_system_item(self):
+        store = self.prefs_fixture()
+        self.enterContext(patch.object(live, 'voice_engine', return_value='grok'))
+        manager = live.Manager(self.http)
+        call = live.Call(manager, authenticated_owner=True)
+        manager.calls[call.id] = call
+        call.read_history(None)  # test starts at the negotiated Grok socket, after call context setup
+        sent = asyncio.Queue()
+        leg = call.leg
+        assert leg is not None
+        leg.ws = SimpleNamespace(closed=False, send_str=AsyncMock(side_effect=sent.put), close=AsyncMock())
+        utterance = '  Always keep call replies under three sentences.  '
+        try:
+            leg.on_event({'type': 'session.updated'})
+            leg.on_event({'type': 'conversation.item.input_audio_transcription.completed', 'transcript': utterance})
+            async with asyncio.timeout(2):
+                while True:
+                    raw = await sent.get()
+                    self.assertNotIn(utterance, raw)
+                    if 'Keep replies under three sentences.' in raw:
+                        event = json.loads(raw)
+                        self.assertEqual(event['type'], 'conversation.item.create')
+                        self.assertEqual(event['item']['role'], 'system')
+                        break
+            self.assertEqual(json.loads(store.with_suffix('.calls').read_text()), utterance)
+        finally:
+            await manager.close()
 
     async def test_commands_wait_for_provider_session_started_not_merely_open_channel(self):
         class Channel:
