@@ -43,6 +43,12 @@ TIMED = {"input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped
          "response.created", "response.done"}
 
 
+def model_id(url: str | None = None) -> str | None:
+    """The model id a Grok socket connects with (the `model` query of its realtime URL), None when it names none."""
+    from urllib.parse import parse_qs, urlparse
+    return (parse_qs(urlparse(url or URL).query).get("model") or [None])[0]
+
+
 def mint_secret() -> str:
     """A short-lived client secret from Hermes's xAI login (xai_secret.py under the Hermes runtime)."""
     # The xAI login can live in a profile other than the service's default Hermes home (Z0LIVE_XAI_HERMES_HOME).
@@ -118,6 +124,27 @@ class GrokLeg:
             "audio": {"input": {"format": {"type": "audio/pcm", "rate": RATE_IN}},
                       "output": {"format": {"type": "audio/pcm", "rate": RATE_IN}}}}})
         self.tasks.append(asyncio.create_task(self.reader()))
+
+    @property
+    def model(self) -> str | None:
+        return model_id()
+
+    @property
+    def voice(self) -> str:
+        return VOICE
+
+    def refresh(self, persona: str) -> bool:
+        """New instructions for the live session (the call's environment changed): one session.update carrying only
+        `instructions`, so the voice, VAD, tool and audio settings from start() stay as they are. False when the
+        socket is not up yet (start() then sends the new persona) or nothing changed."""
+        if persona == self.persona:
+            return False
+        self.persona = persona
+        if self.ws is None or self.ws.closed:
+            return False
+        self.tasks.append(asyncio.create_task(self.raw({"type": "session.update",
+                                                        "session": {"instructions": persona}})))
+        return True
 
     def attach(self, track):
         """The phone's microphone track: resample and stream to Grok."""

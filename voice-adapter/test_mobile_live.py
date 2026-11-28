@@ -843,7 +843,8 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 pass
             dc.send(json.dumps({'type': 'session.commentary.append', 'delegation_id': 'd1', 'content': 'Fixture passed'}))
             event = await self.received.get()
-            while event['type'] == 'session.context.append':  # the call brief arrives first (11-16)
+            # the call brief arrives first (11-16), and a live-environment refresh may (session.update + its note)
+            while event['type'] in ('session.context.append', 'session.update'):
                 event = await self.received.get()
             self.assertEqual(event['type'], 'delegation.context.append')
             self.assertEqual(event['channel'], 'speakable')
@@ -862,7 +863,9 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         context = [row for row in map(json.loads, trace.read_text().splitlines()) if row['ev'] == 'context.sent']
         setup, = [row for row in context if row['type'] == 'signaling.session']
         self.assertEqual(setup['turn_id'], 0)
-        self.assertEqual(setup['instructions_sha256'], hashlib.sha256(live.PERSONA.encode()).hexdigest())
+        # The persona plus the call's live environment block (live_env), read at setup: more than the persona alone.
+        self.assertNotEqual(setup['instructions_sha256'], hashlib.sha256(live.PERSONA.encode()).hexdigest())
+        self.assertGreater(setup['instructions_bytes'], len(live.PERSONA.encode()))
         self.assertTrue(any(row['type'] == 'session.context.append' and row['turn_id'] == 0 for row in context))
         reply, = [row for row in context if row.get('did') == 'd1']
         self.assertEqual(reply['turn_id'], 1)

@@ -308,6 +308,45 @@ def _profile_name() -> str:
     return Path(home).name if "/profiles/" in home else "default"
 
 
+def _active_profile() -> str:
+    """The profile of the turn being built: Hermes' context-local home (one dashboard process serves every
+    profile), else HERMES_HOME."""
+    try:
+        from hermes_constants import get_hermes_home  # Hermes' own; absent when the plugin runs outside Hermes
+        home = Path(get_hermes_home())
+        return home.name if home.parent.name == "profiles" else "default"
+    except Exception:  # noqa: BLE001
+        return _profile_name()
+
+
+def _chat_notes_module(root):
+    """voice-adapter/chat_notes.py loaded by path (stdlib only): the adapter writes the call record, this reads it."""
+    key = "_z0live_plugin_chat_notes"
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, Path(root) / "voice-adapter/chat_notes.py")
+        if spec is None or spec.loader is None:
+            raise ImportError("z0live chat_notes is missing")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
+def make_chat_note_hook(cfg):
+    """pre_llm_call: the chat a voice call is bound to hears, once, that the call started, and once that it ended
+    (with its summary path), as labelled turn context. Any other chat or profile gets nothing; never raises."""
+    def hook(session_id: str = "", parent_session_id: str = "", **_kw: Any):
+        try:
+            notes = _chat_notes_module(_path(cfg("z0live_repo") or ROOT))
+            base = _path(os.environ.get("Z0LIVE_CHAT_NOTES_DIR") or notes.DEFAULT_ROOT)
+            text = notes.take(_active_profile(), str(session_id or ""), str(parent_session_id or ""), base=base)
+        except Exception as exc:  # noqa: BLE001 - a hook never breaks a turn
+            logger.debug("z0live chat note skipped: %s", type(exc).__name__)
+            return None
+        return {"context": text} if text else None
+    return hook
+
+
 def make_ask(cfg):
     def handle(args: Dict[str, Any], **_kw: Any) -> str:
         try:
@@ -491,3 +530,5 @@ def register(ctx) -> None:
                          description="Show or change the conversation's lanes ('add 2 sol lanes'); 'board ...' for the "
                                      "desktop helper board",
                          args_hint="[add 2 sol lanes | drop the opus lanes | board gimme 2 fast lanes]")
+    if hasattr(ctx, "register_hook"):
+        ctx.register_hook("pre_llm_call", make_chat_note_hook(cfg))
