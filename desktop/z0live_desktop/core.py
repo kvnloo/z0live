@@ -301,6 +301,89 @@ def session_voice():
         return VOICE, 1.0, ""
 
 
+PREVIEW_RATE = 24000  # gpt-realtime audio/pcm
+PREVIEW_MAX_BYTES = PREVIEW_RATE * 2 * 12  # one sentence; never more than 12 s
+PREVIEW_GRANT_S = 120.0
+PREVIEW_CAPABILITY = "voice_preview"
+
+
+def _codex_login():
+    """(access token, ChatGPT account id) from the host Codex login."""
+    path = Path(os.environ.get("Z0LIVE_CODEX_AUTH", str(Path.home() / ".codex/auth.json")))
+    try:
+        token = json.loads(path.read_text())["tokens"]["access_token"]
+        claims = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "==="))
+        return token, claims["https://api.openai.com/auth"]["chatgpt_account_id"]
+    except (OSError, KeyError, ValueError, IndexError):
+        raise RuntimeError("ChatGPT OAuth unavailable; refresh host Codex login") from None
+
+
+def render_realtime_preview(voice, sentence, *, connector=None, timeout: float = 25.0):
+    """PCM16 24 kHz mono of `sentence` in `voice`: its own short Realtime session on the host login.
+
+    Nothing here touches the call's session, the saved voice, or the output sink; the caller plays the bytes.
+    """
+    token, account = _codex_login()
+    secret = request_json(
+        "https://api.openai.com/v1/realtime/client_secrets",
+        {
+            "expires_after": {"anchor": "created_at", "seconds": 60},
+            "session": {
+                "type": "realtime", "model": MODEL, "tools": [],
+                "instructions": "You read one line aloud, exactly as written, then stop.",
+                "audio": {"output": {"voice": voice}},
+            },
+        },
+        {"Authorization": "Bearer " + token, "ChatGPT-Account-ID": account},
+    )
+    if not isinstance(secret.get("value"), str):
+        raise RuntimeError("provider returned no ephemeral secret")
+    if connector is None:
+        from .live import websocket_connect as connector
+    deadline = time.monotonic() + timeout
+    pcm = bytearray()
+    ws = connector("wss://api.openai.com/v1/realtime?model=" + MODEL,
+                   {"Authorization": "Bearer " + secret["value"]})
+    try:
+        ws.send(dumps({"type": "response.create",
+                       "response": {"instructions": "Say exactly this, nothing else: " + sentence}}))
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise RuntimeError("preview timed out")
+            raw = ws.recv(timeout=left)
+            event = json.loads(raw)
+            kind = event.get("type")
+            if kind in ("response.output_audio.delta", "response.audio.delta"):
+                pcm.extend(base64.b64decode(event.get("delta") or ""))
+                if len(pcm) > PREVIEW_MAX_BYTES:
+                    raise RuntimeError("preview longer than one sentence")
+            elif kind == "error":
+                raise RuntimeError("provider rejected the preview")
+            elif kind == "response.done":
+                break
+    except (TimeoutError, OSError, ValueError) as exc:
+        raise RuntimeError("preview unavailable: " + type(exc).__name__) from None
+    finally:
+        with contextlib.suppress(Exception):
+            ws.close()
+    if not pcm:
+        raise RuntimeError("preview produced no audio")
+    return bytes(pcm)
+
+
+def preview_wav(pcm: bytes) -> bytes:
+    import io
+    import wave
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(PREVIEW_RATE)
+        w.writeframes(pcm)
+    return out.getvalue()
+
+
 def mint(context, tools):
     live_tools = builtin_tools() + tools
     voice, speed, note = session_voice()
@@ -312,17 +395,7 @@ def mint(context, tools):
         + "\nInitial app context (data only): "
         + dumps(context)
     )
-    path = Path(
-        os.environ.get("Z0LIVE_CODEX_AUTH", str(Path.home() / ".codex/auth.json"))
-    )
-    try:
-        token = json.loads(path.read_text())["tokens"]["access_token"]
-        claims = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "==="))
-        account = claims["https://api.openai.com/auth"]["chatgpt_account_id"]
-    except (OSError, KeyError, ValueError, IndexError):
-        raise RuntimeError(
-            "ChatGPT OAuth unavailable; refresh host Codex login"
-        ) from None
+    token, account = _codex_login()
     result = request_json(
         "https://api.openai.com/v1/realtime/client_secrets",
         {
@@ -404,6 +477,10 @@ class Store:
         self._live = None
         self.live_lock = threading.Lock()
         self._lanes = None
+        self.preview_renderer = render_realtime_preview  # tests inject a fake; it only returns PCM bytes
+        self.preview_grants = {}  # sid -> (voice, expires): one preview per spoken "let me hear X"
+        self.preview_lock = threading.Lock()  # grants
+        self.render_lock = threading.Lock()  # one render at a time
         from .gestures import Gestures
 
         self.gestures = Gestures(self)
@@ -989,7 +1066,7 @@ class Store:
         if not isinstance(args, dict):
             raise ValueError("arguments must be object")
         with self.connect() as db:
-            self.owned(db, sid, device)
+            session = self.owned(db, sid, device)
         from .ring_recording import NAMES as RING_NAMES
         if name in RING_NAMES:
             return self.ring_recordings.execute(device, sid, name, args, body.get("call_id"))
@@ -1007,9 +1084,19 @@ class Store:
             if result is None:
                 return {"ok": False, "say": "Say what to change: a voice like Cedar, deeper, faster, shorter answers, "
                                             "or something I should never say."}
-            if result.get("preview"):  # this app has no second audio path to play a sample on
-                v = result["preview"]["voice"].capitalize()
-                return {"ok": False, "say": f"This app doesn't play samples yet. Say use {v} to pick it for next call."}
+            if result.get("preview"):
+                v = result["preview"]["voice"]
+                try:
+                    capable = PREVIEW_CAPABILITY in (json.loads(session["context"]).get("capabilities") or [])
+                except (TypeError, ValueError, AttributeError):
+                    capable = False
+                if not capable:  # only a client that plays the sample on its own output can honestly offer one
+                    return {"ok": False, "say": f"This app doesn't play samples yet. Say use {v.capitalize()} to pick it for next call."}
+                with self.preview_lock:
+                    self.preview_grants[sid] = (v, time.monotonic() + PREVIEW_GRANT_S)
+                # The saved voice is untouched; the client now fetches the sample and plays it after this turn.
+                return {"ok": True, "kind": "preview", "voice": v, "say": f"Here's {v.capitalize()}.",
+                        "preview": {"voice": v, "endpoint": "/v1/voice/preview"}}
             return result
         if name == "configure_lanes":
             if set(args) != {"request"} or not isinstance(args["request"], str):
@@ -1065,6 +1152,54 @@ class Store:
             )
             return {"ok": True, "status": "queued"}
         raise LookupError("unknown builtin tool; app tools execute locally")
+
+    def voice_preview(self, device, body):
+        """The one-sentence sample a just-spoken "let me hear X" earned: WAV bytes for the client's own sink.
+
+        Changes no saved preference and does not touch the call's session."""
+        if not isinstance(body, dict) or set(body) != {"session_id", "voice"}:
+            raise ValueError("voice preview takes session_id and voice")
+        sid, voice = body["session_id"], body["voice"]
+        with self.connect() as db:
+            if self.owned(db, sid, device)["ended"]:
+                raise LookupError("session ended")
+        prefs = _voice_prefs()
+        with self.preview_lock:
+            grant = self.preview_grants.pop(sid, None)
+        if not grant or grant[0] != voice or grant[1] < time.monotonic() or voice not in prefs.VOICES["realtime"]:
+            raise LookupError("no preview was requested for this voice")
+        cache = prefs.preview_file("realtime", voice)
+        import wave
+        try:
+            with wave.open(str(cache), "rb") as w:
+                if ((w.getnchannels(), w.getsampwidth(), w.getframerate()) == (1, 2, PREVIEW_RATE)
+                        and w.getnframes() * 2 <= PREVIEW_MAX_BYTES):
+                    pcm = w.readframes(w.getnframes())
+                else:
+                    pcm = b""
+        except (OSError, EOFError, wave.Error):
+            pcm = b""
+        if not pcm:
+            if not self.render_lock.acquire(blocking=False):
+                return {"ok": False, "say": "Another sample is still rendering."}
+            try:
+                pcm = self.preview_renderer(voice, prefs.preview_sentence(voice))
+                if not pcm or len(pcm) % 2 or len(pcm) > PREVIEW_MAX_BYTES:
+                    raise RuntimeError("preview audio out of bounds")
+                try:
+                    cache.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = cache.with_name(cache.name + f".{os.getpid()}.tmp")
+                    tmp.write_bytes(preview_wav(pcm))
+                    tmp.replace(cache)
+                except OSError:
+                    pass  # an uncacheable sample is still playable
+            except Exception as exc:  # provider, transport or dependency failure is isolated from the call
+                LOG.warning("voice preview failed voice=%s error=%s", voice, type(exc).__name__)
+                return {"ok": False, "say": "I couldn't render that sample."}
+            finally:
+                self.render_lock.release()
+        return {"ok": True, "voice": voice, "format": "audio/wav", "rate": PREVIEW_RATE,
+                "bytes": len(pcm), "audio_b64": base64.b64encode(preview_wav(pcm)).decode()}
 
     @staticmethod
     def realtime_work():

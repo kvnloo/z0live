@@ -68,6 +68,10 @@ NOT_COMMANDS = [
     "keep it short, what's on my calendar",
     "don't switch to a deeper voice",
     "the old voice sounded better last week",
+    "Can you use the clip I sent to write captions?",
+    "use this recording to figure out the voiceover timing",
+    "use the sample in the video",
+    "use the clip for the film",
 ]
 
 
@@ -261,6 +265,42 @@ class CallWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("don't read ID numbers to me", call.notes[-1])
         call.voice_command("d2", "talk faster")
         self.assertIn("a little faster", call.notes[-1])
+
+    def queue_turn(self, call, did, spoken, delegated):
+        p = call.protocol
+        p.from_provider({"type": "turn.created", "turn": {"role": "user"}})
+        p.from_provider({"type": "delegation.created", "item": {"target": "client", "id": did,
+                         "content": [{"text": delegated}]}})
+        p.from_provider({"type": "turn.done", "turn": {"role": "user", "transcript": spoken}})
+        return p.pending_host.pop(0)
+
+    async def test_matching_turn_is_verbatim_even_with_paraphrase_and_later_turn(self):
+        call = self.stub()
+        call.approvals, call.approval_quiet_until = [], 0
+        call.lane_command = lambda did, request: False
+        call.bot_ask = mock.Mock(return_value=True)
+        words = "Can we switch your voice to a guy’s  voice?"
+        first = self.queue_turn(call, "d1", words, "switch your voice to Cove")
+        second = self.queue_turn(call, "d2", "Talk faster, please!", "increase the speaking pace")
+        # The voice preference handler may execute after another turn was already received.
+        await call.host_delegate(*first)
+        await call.host_delegate(*second)
+        self.assertEqual([h["said"] for h in vp.primary(self.file)["history"]], [words, "Talk faster, please!"])
+
+    async def test_only_voice_clip_shorthand_is_intercepted(self):
+        call = self.stub()
+        call.approvals, call.approval_quiet_until = [], 0
+        call.lane_command = lambda did, request: False
+        call.bot_ask = mock.Mock(return_value=True)  # next routing stage; no external work
+        captions = "Can you use the clip I sent to write captions?"
+        await call.host_delegate(*self.queue_turn(call, "d1", captions, "use the clip I sent"))
+        call.bot_ask.assert_called_once()
+        self.assertIn("write captions", call.bot_ask.call_args.args[1])
+        self.assertEqual(vp.primary(self.file), {})
+        call.bot_ask.reset_mock()
+        await call.host_delegate(*self.queue_turn(call, "d2", "Use the clip I sent.", "use my voice memo"))
+        call.bot_ask.assert_not_called()
+        self.assertEqual(vp.primary(self.file)["clip"]["requested"], "Use the clip I sent.")
 
     async def test_preview_spawns_playback(self):
         call = self.stub()

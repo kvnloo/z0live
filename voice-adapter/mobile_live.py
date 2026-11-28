@@ -645,6 +645,8 @@ class Protocol:
         # The caller's words since the voice last answered or delegated: a request is all of them. The provider's
         # delegation carries only its last speech segment ("Lane", "requirements, and how far we got").
         self.asked: list[str] = []
+        self.preference_turn = ""  # unclaimed transcript; unlike last_user, never filled from a delegation
+        self.preference_sources: dict[str, str] = {}  # the words associated with each queued delegation
         # With two voices, only the caller's words to this voice: words to Tek never join a request to Hermes.
         self.own: Callable[[str], str] = lambda said: said
         self.user_open = False  # a user turn has started and its turn.done has not arrived
@@ -677,6 +679,7 @@ class Protocol:
         if kind in ("session.started", "session.closed", "error"):
             if kind == "session.started":  # a renewed session has no reply open (a lost turn.done never sticks)
                 self.assistant_open = False
+                self.preference_turn = ""
             if kind == "error" and not isinstance(event.get("error"), dict):
                 return [{"type": "error", "error": {"message": str(event.get("message") or "Voice provider error")[:500]}}]
             return [event]
@@ -692,6 +695,7 @@ class Protocol:
         if kind == "turn.created":
             if (event.get("turn") or {}).get("role") == "user":
                 self.user_open = True
+                self.preference_turn = ""
                 self.assistant_open = False  # the caller talks: that turn gates now, and a cut reply never sticks
             else:  # the voice is replying, so the caller's turn is over even without its turn.done
                 self.user_open = False
@@ -711,6 +715,7 @@ class Protocol:
                 self.assistant_open = False
             if role == "user":
                 self.last_user = text
+                self.preference_turn = text or prior
                 self.user_open = False
                 if said and (mine := self.own(said)):
                     self.asked.append(mine)
@@ -718,6 +723,7 @@ class Protocol:
                     self.release(*self.deferred.pop(0))
             elif substantive(said) and not self.deferred:
                 self.asked.clear()  # the voice answered these words itself; a backchannel ("Mm-hm.") keeps them
+                self.preference_turn = ""
             if said:
                 self.exchanges.append((role, said))
             remainder = text[len(prior):] if text.startswith(prior) else (text if not prior else "")
@@ -755,6 +761,7 @@ class Protocol:
             return set(re.findall(r"\w+", text.casefold()))
 
         words, segment = " ".join(self.asked), self.own(segment) if segment else segment
+        raw, self.preference_turn = self.preference_turn, ""
         if not words and segment and vocab(segment) <= vocab(self.last_request):
             self.pending_host.append((did, None))
             return
@@ -766,6 +773,11 @@ class Protocol:
             self.pending_host.append((did, None))
             return
         self.last_request = request
+        # Bind at release, not when the async handler eventually runs. Never use the rolling last_user here.
+        own_raw = self.own(raw.strip()) if raw else ""
+        self.preference_sources[did] = (raw if own_raw == raw.strip() else own_raw) if raw else segment
+        if len(self.preference_sources) > 256:
+            self.preference_sources.pop(next(iter(self.preference_sources)))
         self.pending_host.append((did, request))
 
     def from_mobile(self, event: dict) -> list[dict]:
@@ -2066,6 +2078,7 @@ class Call:
         for chat and simple turns, the tool-using gather lane (the liaison's engine) for questions about
         Kevin's own work. The first lane answer is spoken once; the driver is spoken only if it adds to it."""
         self.counts["host_delegations"] += 1
+        preference_text = getattr(self.protocol, "preference_sources", {}).pop(did, request)
         began = time.monotonic()
         if self.approvals or time.monotonic() < self.approval_quiet_until:
             # N230: while a prompt waits (or just after its answer) the voice's delegation is Kevin's approval answer
@@ -2076,7 +2089,7 @@ class Call:
         # Before delegation.start: the TV conductor turns every delegation.start into worker lanes.
         if self.lane_command(did, request):  # "add two opus lanes": the layout changes here, Hermes never runs
             return
-        if self.voice_command(did, request):  # "switch to a deeper voice", "talk faster": saved here, no Hermes run
+        if self.voice_command(did, preference_text):  # "switch to a deeper voice", "talk faster": saved here, no Hermes run
             return
         if self.bot_ask(did, request):  # "ask @pc to list the drive": pc answers, tek's agent never runs
             return
@@ -2303,19 +2316,15 @@ class Call:
             self.speak_for(did, result.get("say") or "")
         return True
 
-    def voice_command(self, did, request):
+    def voice_command(self, did, text):
         """A spoken voice preference ("use a deeper voice", "talk faster", "be concise", "don't read ID numbers to
         me", "let me hear Cove") is saved to voices.json and its receipt spoken. A new voice starts on the next call
         (a session cannot change voice); pace, length and rules also start now as a note to this session. A preview
         plays one sentence in the candidate voice once the receipt line is done. One utterance applies once: the
         same words within 20 s are swallowed. True when the request was a voice preference."""
-        user = str(self.protocol.turn_text.get("user") or "") if hasattr(self.protocol, "turn_text") else ""
-        # Kevin's own words back up a paraphrased request only when the request itself is about the voice.
-        about = re.search(r"\b(voice|faster|slower|pace|concise|thorough|preview)\b", request or "", re.I)
-        text = next((t for t in (request, user if about else "") if voice_prefs.command(t)), None)
-        if not text:
+        if not (cmd := voice_prefs.command(text)):
             return False
-        cmd, now = voice_prefs.command(text), time.monotonic()
+        now = time.monotonic()
         key = json.dumps(cmd, sort_keys=True)
         recent = self.__dict__.setdefault("voice_done", {})
         if cmd["kind"] not in ("query", "preview") and now - recent.get(key, -99) < 20:
@@ -2328,7 +2337,7 @@ class Call:
         except (OSError, ValueError) as exc:
             result = {"ok": False, "say": "I couldn't save that voice setting.", "error": type(exc).__name__}
         self.counts["voice_prefs_" + cmd["kind"]] += 1
-        self.trace("voice.prefs_command", did=did, request=(request or "")[:300], cmd=cmd, ok=result.get("ok"),
+        self.trace("voice.prefs_command", did=did, request=text[:300], cmd=cmd, ok=result.get("ok"),
                    say=result.get("say", "")[:300], error=result.get("error"))
         if self.closed:
             return True

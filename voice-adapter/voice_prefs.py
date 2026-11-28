@@ -84,9 +84,14 @@ SPEED = re.compile(r"\b(?:(?:talk|talking|speak|speaking|go|say\s+it|read)\s+(?:
                    r"(?P<updown>down|up)(?:\s+(?:your|the|a\s+bit|a\s+little)?\s*(?:talking|speech|speaking|pace|voice))?"
                    r"|(?P<normal>normal|regular|usual)\s+(?:speed|pace))\b", re.I)
 STYLE = re.compile(r"\b(?:sound|be|talk|speak|keep\s+it)\b.{0,20}?\b(?P<style>" + "|".join(map(re.escape, STYLES)) + r")\b", re.I)
-CLIP = re.compile(r"\b(?:use|try|switch\s+to|go\s+with|play\s+with|load)\b.{0,25}\b(?:clip|sample|recording|voice\s*memo"
-                  r"|voice\s*note|audio\s+file|my\s+voice)\b|\b(?:clone|copy)\s+my\s+voice\b|\bsound\s+like\s+(?:me|the\s+clip|my)\b",
-                  re.I)
+_CLIP_FILE = (r"(?:(?:the|this|that|my) )?(?:clip|sample|recording|voice memo|voice note|audio file)"
+              r"(?: (?:i (?:just )?(?:sent|uploaded|shared)|i've (?:sent|uploaded|shared)))?")
+CLIP = re.compile(r"(?:hey[, ]+)?(?:(?:can|could|would) you )?(?:please )?(?:"
+                  r"(?:use|try|switch to|go with) (?:" + _CLIP_FILE + r"|my voice)"
+                  r"(?: (?:as|for) your voice| to sound like me)?"
+                  r"|(?:clone|copy) my voice(?: (?:from|using) " + _CLIP_FILE + r")?"
+                  r"|sound like (?:me|my voice|" + _CLIP_FILE + r"))"
+                  r"(?:,? please)?[.!?]*", re.I)
 RESET = re.compile(r"\b(?:reset|go\s+back\s+to|back\s+to|restore)\b.{0,30}\bvoice\b"
                    r"|\buse\b.{0,20}\b(?:default|normal|usual|original|old) voice\b", re.I)
 NEGATED_CHANGE = re.compile(r"\b(?:don'?t|do not|never)\s+(?:change|switch|swap|set|use|try|reset|preview|talk|speak)\b", re.I)
@@ -143,7 +148,8 @@ def command(text: str) -> dict | None:
                     "desc": desc.group("desc") if desc else None}
         if re.search(r"\b(?:new|that|the)\s+voice\b|\bit\b", low):
             return {"kind": "preview", "name": None, "desc": None, "pending": True}
-    if CLIP.search(low) and not re.search(r"\b(?:record(?:ing)?\s+(?:the|this)\s+call|call\s+recording)\b", low):
+    # Exact shorthand or explicit voice intent, not e.g. "use the clip I sent to write captions".
+    if CLIP.fullmatch(low):
         return {"kind": "clip"}
     if voiceish and QUERY.search(low):
         return {"kind": "query"}
