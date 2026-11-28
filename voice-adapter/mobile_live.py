@@ -1989,7 +1989,10 @@ class Call:
                     self.protocol.last_request = final_action
             if turn_preflight.enabled() and self.profile != "guest":
                 self.spawn(self.refresh_turn_preflight(final_action, self.trace.turn_id))
-            if not handled and live_status.topics(final_action):
+            if not handled and live_status.topics(final_action) and not (
+                    turn_preflight.enabled() and self.profile != "guest"
+                    and turn_preflight.resource_question(final_action)):
+
                 self.spawn(self.status_answer(did, final_action))
         if self.relay and from_provider and heard is None and not self.approvals and not handled:
             if kind == "input_transcript.added" and self.protocol.turn_text["user"]:
@@ -2281,7 +2284,7 @@ class Call:
             return
         if self.bot_ask(did, request):  # "ask @pc to list the drive": pc answers, tek's agent never runs
             return
-        if await self.status_answer(did, request):  # "how many lanes are running": the records answer, no model
+        if not (turn_preflight.enabled() and turn_preflight.resource_question(request)) and await self.status_answer(did, request):
             return
         # passthru=True marks a delegation made while z0 sat in a meeting (this leg still hears the phone alone).
         self.trace("delegation.start", did=did, request=(request or "")[:4000],
