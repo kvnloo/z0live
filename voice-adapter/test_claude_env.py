@@ -16,6 +16,8 @@ class ClaudeEnvTests(unittest.IsolatedAsyncioTestCase):
             env = {
                 "PATH": "/bin",
                 "HOME": directory,
+                "USER": "owner",
+                "LOGNAME": "owner",
                 "Z0LIVE_CLAUDE_CONFIG_DIR": "~/configured-claude",
                 "CLAUDE_CONFIG_DIR": "/ignored",
                 "FAST_LANE_CHILD": "ignored",
@@ -23,6 +25,7 @@ class ClaudeEnvTests(unittest.IsolatedAsyncioTestCase):
                 "UNRELATED_SECRET": "do not forward",
             }
             expected = {"PATH": "/bin", "HOME": directory, "FAST_LANE_CHILD": "1",
+                        "USER": "owner", "LOGNAME": "owner",
                         "CLAUDE_CONFIG_DIR": str(home / "configured-claude")}
             with patch.dict(os.environ, env, clear=True), \
                  patch.object(fable_lanes.subprocess, "run", return_value=subprocess.CompletedProcess(
