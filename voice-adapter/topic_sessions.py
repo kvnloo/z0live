@@ -67,7 +67,7 @@ class Group:
 REPOS = "~/workspace/repos"
 REPO_ROOT = Path(os.path.expanduser(os.environ.get("Z0LIVE_TOPIC_REPOS", REPOS)))
 CARD = re.compile(r"(?<![A-Za-z0-9_])t_[0-9a-f]{8}(?![A-Za-z0-9_])", re.I)
-# Devices with a chat each. groot is its own group; "pc" is a bot profile, not a device here.
+# Devices with a chat each. the GPU workstation is its own group; "pc" is a bot profile, not a device here.
 DEVICES = {"s22": "S22", "s25": "S25", "lenovo": "Lenovo tablet", "mbp": "MacBook Pro", "macbook": "MacBook Pro",
            "mac studio": "Mac Studio", "quest": "Quest"}
 DEFAULT_GROUPS = (
@@ -79,7 +79,7 @@ DEFAULT_GROUPS = (
                                  "finding page", "needs page", "threads need you", "screen"), f"{REPOS}/atlas-engine-tv"),
     Group("phones", "Phones and cameras", ("s22", "s25", "lenovo", "phone", "camera", "droidcam", "ultra wide",
                                            "ultrawide", "lens", "adb"), ""),
-    Group("groot", "groot", ("groot", "cachyos", "3080", "gpu"), ""),
+    Group("gpu-workstation", "GPU workstation", ("gpu workstation", "cachyos", "3080", "gpu"), ""),
     Group("tokens", "Tokens and routing", ("token", "tokens", "tokenomics", "routing", "router", "semantic router",
                                            "eval", "evals", "hill climb", "hillclimb", "local model", "local models",
                                            "boat"), f"{REPOS}/home"),

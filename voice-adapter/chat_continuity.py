@@ -226,7 +226,7 @@ def chat_memory(profile: str, sid: str, db_path: Path | None = None, summary_cap
         if not text or (text.startswith("[") and not text.startswith("[OUT-OF-BAND USER MESSAGE")):
             continue
         # Each turn carries its clock time, so a reader can tell a 3-hour-old setup note from now (11-28 13:55: the
-        # call repeated a morning note that groot did the TV installs after the TV had been moved to the Studio).
+        # call repeated a morning note that a different host did the TV installs after the TV had been moved to the Studio).
         at = _clock(stamp[0]) if stamp else ""
         line = f"{at}{owner.LABEL if role == 'user' else 'Assistant'}: {text[:3000]}"
         if used + len(line) > tail_cap:

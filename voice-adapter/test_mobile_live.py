@@ -139,7 +139,7 @@ class HostDelegationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('It is 72 degrees.', sent[0][0]['content'][0]['text'])
         await call.close('test')
 
-    async def test_lane_answer_is_spoken_first_and_hermes_only_if_it_changes_it(self):
+    async def test_relay_answer_cannot_override_the_hermes_answer(self):
         if live.LaneRelay is None:
             self.skipTest("z0live checkout without mobile_relay (set Z0LIVE_DESKTOP)")
 
@@ -152,18 +152,17 @@ class HostDelegationTests(unittest.IsolatedAsyncioTestCase):
             async def close(self):
                 pass
 
-        for hermes, sends in (("The capital of Australia is Canberra.", 1), ("It is Sydney, actually.", 2)):
+        for hermes in ("Canberra is the capital of Australia.", "The capital city is Canberra."):
             call = live.Call(live.Manager(None), profile='')
             call.relay = Relay()
             call.protocol.seen.append('d1')
             sent = []
             call.send = lambda event, to_provider=False: sent.append((event, to_provider))
-            with patch.object(live, 'run_hermes', return_value=hermes):
+            with patch.object(live, 'TIERS_ON', False), patch.object(live, 'run_hermes', return_value=hermes):
                 await call.host_delegate('d1', 'what is the capital of australia')
-            self.assertEqual(len(sent), sends, hermes)
-            self.assertIn('Canberra.', sent[0][0]['content'][0]['text'])
+            self.assertEqual(len(sent), 1, hermes)
+            self.assertIn(hermes, sent[0][0]['content'][0]['text'])
             self.assertEqual(sent[0][0]['delegation_item_id'], 'd1')
-            self.assertEqual(call.counts['lane_answer_spoken'], 1)
             call.relay = None
             await call.close('test')
 
@@ -236,25 +235,25 @@ class VoiceSessionContinuityTests(unittest.TestCase):
     def test_second_turn_resumes_first_session(self):
         calls, run = self.fake([(0, 'ok\nsession_id: s1'), (0, 'yes\nsession_id: s1')])
         with patch.object(live.subprocess, 'run', side_effect=run):
-            self.assertEqual(live.run_hermes('remember X', 'clean'), 'ok')
-            self.assertEqual(live.run_hermes('yes', 'clean'), 'yes')
+            self.assertEqual(live.run_hermes('remember X', 'main'), 'ok')
+            self.assertEqual(live.run_hermes('yes', 'main'), 'yes')
         self.assertNotIn('--resume', calls[0])
         self.assertEqual(calls[1][-2:], ['--resume', 's1'])
         self.assertEqual(calls[0][calls[0].index('--source') + 1], 'oneshot')  # no --source -> invalid_params
 
     def test_idle_session_starts_fresh(self):
-        live.VOICE_SESSIONS['clean'] = ('old', live.time.monotonic() - live.VOICE_SESSION_IDLE_SECONDS - 1)
+        live.VOICE_SESSIONS['main'] = ('old', live.time.monotonic() - live.VOICE_SESSION_IDLE_SECONDS - 1)
         calls, run = self.fake([(0, 'hi\nsession_id: s2')])
         with patch.object(live.subprocess, 'run', side_effect=run):
-            live.run_hermes('hello', 'clean')
+            live.run_hermes('hello', 'main')
         self.assertNotIn('--resume', calls[0])
-        self.assertEqual(live.VOICE_SESSIONS['clean'][0], 's2')
+        self.assertEqual(live.VOICE_SESSIONS['main'][0], 's2')
 
     def test_failed_resume_does_not_repeat_a_possibly_executed_request(self):
-        live.VOICE_SESSIONS['clean'] = ('old', live.time.monotonic())
+        live.VOICE_SESSIONS['main'] = ('old', live.time.monotonic())
         calls, run = self.fake([(1, '')])
         with patch.object(live.subprocess, 'run', side_effect=run), self.assertRaises(RuntimeError):
-            live.run_hermes('run this once', 'clean')
+            live.run_hermes('run this once', 'main')
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][-2:], ['--resume', 'old'])
 
@@ -276,7 +275,7 @@ class ConcurrentHostTurnTests(unittest.IsolatedAsyncioTestCase):
         return type('P', (), {'returncode': 0, 'stdout': f'answer {n}', 'stderr': f'session_id: s{n}'})()
 
     async def call(self):
-        call = live.Call(live.Manager(None), profile='clean')
+        call = live.Call(live.Manager(None), profile='main')
         sent = []
         call.send = lambda event, to_provider=False, **kw: sent.append(event)
         self.addAsyncCleanup(call.close, 'test')
@@ -301,7 +300,7 @@ class ConcurrentHostTurnTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any('answer 2' in str(e) for e in sent))
             self.release.set()
             await asyncio.wait_for(first, 5)
-        self.assertEqual(live.VOICE_SESSIONS['clean'][0], 's1', "the voice session stays the first request's")
+        self.assertEqual(live.VOICE_SESSIONS['main'][0], 's1', "the voice session stays the first request's")
 
     async def test_past_the_bound_a_request_is_queued_and_the_voice_says_so(self):
         call, sent = await self.call()
@@ -896,7 +895,7 @@ class OneFastLaneTests(unittest.IsolatedAsyncioTestCase):
             flags.append(own_lane)
             live.time.sleep(driver_s)
             return answer
-        call = live.Call(live.Manager(None), profile='clean')
+        call = live.Call(live.Manager(None), profile='main')
         call.relay = relay
         call.protocol.seen.append('d1')
         call.send = lambda event, to_provider=False: event.get('content') and sent.append(
@@ -963,8 +962,8 @@ class OneFastLaneTests(unittest.IsolatedAsyncioTestCase):
             seen.append(kw.get('env'))
             return type('P', (), {'returncode': 0, 'stdout': 'ok', 'stderr': 'session_id: s'})()
         with patch.object(live.subprocess, 'run', side_effect=run):
-            live._hermes_once('q', 'clean', '', True)
-            live._hermes_once('q', 'clean', '', False)
+            live._hermes_once('q', 'main', '', True)
+            live._hermes_once('q', 'main', '', False)
         self.assertEqual(seen[0]['FAST_LANE_OFF'], '1')
         self.assertIsNone(seen[1])
 

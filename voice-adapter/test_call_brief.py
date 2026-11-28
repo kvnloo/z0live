@@ -26,7 +26,7 @@ class Brief(unittest.TestCase):
     def test_people_on_the_call_come_from_the_chat(self):
         self.assertEqual(call_brief.people([msg("user", "status on the build?")]), 1)
         self.assertEqual(call_brief.people([msg("assistant", "This call has two people at the desk, the owner and his "
-                                                             "friend Jules, and two bots.")]), 2)
+                                                             "friend Sam, and two bots.")]), 2)
         self.assertEqual(call_brief.people([msg("user", "3 people are here")]), 3)
         self.assertEqual(call_brief.people("not a list"), 1)
 

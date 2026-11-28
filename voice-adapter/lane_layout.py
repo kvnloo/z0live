@@ -32,7 +32,7 @@ TIERS_FILE = Path(os.environ.get("Z0LIVE_TIERS_FILE", str(Path.home() / ".config
 POOL_FILE = Path.home() / ".config/z0live/lane-pool.json"
 CLAUDE = "claude-subscription-directsdk-experimental"
 CODEX = "openai-codex"
-SR_URL = os.environ.get("Z0LIVE_SR_URL", "http://100.78.215.21:30899/v1")
+SR_URL = os.environ.get("Z0LIVE_SR_URL", "").strip().rstrip("/")
 VOICE_TIERS = ("fast", "medium", "slow")
 CODEX_MODELS = Path(os.environ.get("Z0LIVE_CODEX_MODELS", str(Path.home() / ".codex/models_cache.json")))
 # Newest per family on 11-27 (used when the catalog cannot be read): 6.2 has only sol/astra, terra is newest at 6.1,

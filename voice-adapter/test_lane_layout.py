@@ -252,9 +252,11 @@ class RouterLaneTests(unittest.IsolatedAsyncioTestCase):
                 seen["url"], seen["body"] = url, json
                 return Resp()
 
-        out = await tiers.ask(Http(), L.MODELS["sr"]["binding"], "sys", "capital of canada?", 4)
+        url = "http://router.example.invalid/v1"
+        with unittest.mock.patch.object(L, "SR_URL", url):
+            out = await tiers.ask(Http(), dict(L.MODELS["sr"]["binding"], base_url=url), "sys", "capital of canada?", 4)
         self.assertEqual(out["text"], "Ottawa is the capital.")
-        self.assertEqual(seen["url"], L.SR_URL + "/chat/completions")
+        self.assertEqual(seen["url"], url + "/chat/completions")
         self.assertEqual(seen["body"]["model"], "vllm-sr/turbo")
         with self.assertRaises(RuntimeError):
             await tiers.ask(Http(), {"provider": "custom", "model": "x", "base_url": "http://evil/v1"}, "", "", 4)

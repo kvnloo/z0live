@@ -1,18 +1,18 @@
 #!/bin/bash
-# Run on groot: lane-latency probe for one phone (Track B harness, docs/HILLCLIMB-OVERNIGHT.md).
+# Run on the desktop host: lane-latency probe for one phone (Track B harness).
 # llama-server on the phone, one cold request carrying a ~1k-token call brief, then 5 turns that each append ~50
 # new tokens (previous reply + a new user line). Metric: median time to first token of the 5 warm turns, which is
 # the real lane cost when the brief stays in the KV cache. A final turn with cache_prompt=false is the no-cache
 # control in the same harness.
 # Usage: phone_lane_probe.sh SERIAL MODEL [set=generic|android|vulkan] [extra llama-server args...]
 #   set=vulkan pushes the static Vulkan llama-server built with bench/ggml-vulkan-mali-vk11.patch (B14).
-#   BRIEF_FILE=path (on groot): lane mode. The file is the exact lane system text (tiers.SYSTEM + tiers.snapshot(brief, []),
+#   BRIEF_FILE=path (on the desktop host): lane mode. The file is the exact lane system text (tiers.SYSTEM + tiers.snapshot(brief, []),
 #   written by the caller); each turn is a stateless lane request [system + "This call so far", ask] rendered by
 #   the model's own chat template (/apply-template), as tiers.race sends it. Unset: the frozen ChatML brief.
 set -u
 S=$1 G=$2 SET=${3:-generic}; shift 3 2>/dev/null || shift $#
-M=/mnt/zer0models/models/phone-slm-20261118
-OUT=${OUT:-/mnt/zer0models/workspace/zer0/data/z0live/phone-lane-$(date +%Y%m%d-%H%M)}
+M=${PHONE_SLM_MODELS:?set PHONE_SLM_MODELS to the dir holding android/ builds and GGUFs}
+OUT=${OUT:-$HOME/.local/share/z0live/phone-lane-$(date +%Y%m%d-%H%M)}
 D=/data/local/tmp/z0lane PORT=18080
 mkdir -p "$OUT"
 a() { adb -s "$S" "$@"; }
