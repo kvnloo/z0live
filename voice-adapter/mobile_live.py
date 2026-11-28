@@ -44,6 +44,7 @@ import call_recall  # noqa: E402 - sibling module (the records' cited block for 
 import chat_continuity  # noqa: E402 - sibling module (voice turns land in the owner's open chat)
 import chat_notes  # noqa: E402 - sibling module (the bound chat is told when a call starts and ends)
 import call_brief  # noqa: E402 - sibling module (context packet in the session instructions)
+import turn_preflight  # noqa: E402
 import grok_leg  # noqa: E402 - sibling module (Grok Voice as the voice model)
 import tiers  # noqa: E402 - sibling module (fast/medium/slow model lanes)
 import lane_cards  # noqa: E402 - sibling module (the TV conductor's lane cards, spoken on their call)
@@ -2194,6 +2195,8 @@ class Call:
                     self.controlled_final = True
                     self.protocol.asked.clear()
                     self.protocol.last_request = final_action
+            if turn_preflight.enabled() and self.profile != "guest":
+                self.spawn(self.refresh_turn_preflight(final_action, self.trace.turn_id))
             if not handled and live_status.topics(final_action):
                 self.spawn(self.status_answer(did, final_action, turn=self.card_turn))
         if self.relay and from_provider and not handled:
@@ -2298,7 +2301,10 @@ class Call:
                 self.spawn(self.renew_subscription())
             else:
                 channel = os.environ.get("HERMES_VOICE_BRIEF_CHANNEL", "developer")
-                for event in self.brief_events(self.voice_persona() + "\n" + self.brief, channel):
+                opening = self.voice_persona() + "\n" + self.brief
+                if turn_preflight.enabled() and self.profile != "guest":
+                    opening += "\n" + turn_preflight.OPENING
+                for event in self.brief_events(opening, channel):
                     self.send(event, True, turn_id=0)
             self.spawn(self.watchdog())
             self.spawn(self.audio_health())
@@ -2415,6 +2421,8 @@ class Call:
         # Subscription signaling instructions alone are not reliable; append a small persona once per transport.
         config = self.guest.config if self.guest and not getattr(self.guest, "closed", False) else None
         texts = [self.gpt_opening_persona()]
+        if turn_preflight.enabled() and self.profile != "guest":
+            texts.append(turn_preflight.OPENING)
         if config:
             texts.append(f"{config.name} is a second voice. Stay silent when addressed by name to {config.name}. "
                          "Playback notes say what the caller already heard; don't repeat them. "
@@ -2654,6 +2662,12 @@ class Call:
         for part in chunks(text[:4000]):
             self.send({"type": "session.context.append", "channel": "commentary",
                        "content": [{"type": "input_text", "text": part}]}, True, turn_id=turn_id)
+
+    async def refresh_turn_preflight(self, request, turn_id):
+        # The native voice may already be generating; never interrupt it or leak a late note into a new turn.
+        text = await turn_preflight.read(request, self.profile)
+        if text and not self.closed and not self.approvals and self.trace.turn_id == turn_id:
+            self.note(text, turn_id)
 
     async def lane_final(self, text, turn_id):
         """One user final through the lanes; later verified/corrected entries become silent notes."""
@@ -3811,6 +3825,9 @@ class Call:
             self.waiting_requests.pop(did, None)
             self.dequeued(did)
             context = self.host_context(did)
+            preflight = await turn_preflight.read(request, self.profile)
+            if preflight:
+                context = "\n\n".join(part for part in (context, preflight) if part)
             return await self.run_host(did, context + "\n\nRequest: " + request if context else request)
 
     def hand_off_queued(self):
@@ -3932,6 +3949,7 @@ class Call:
             self.chat_turn = did  # set before the first await: a request a moment later sees the turn running
             try:
                 # No fallback once submitted: a lost acknowledgement or final reply does not mean the turn didn't run.
+                # The typed hook injects context without changing the caller's visible request.
                 answer = await asyncio.wait_for(chat_continuity.ask_chat(
                     self.manager.http, self.token, self.profile, sid, request, DELEGATION_TIMEOUT_SECONDS,
                     only_if_idle=True), DELEGATION_TIMEOUT_SECONDS)
@@ -4032,10 +4050,13 @@ class Call:
         memory = chat_continuity.chat_memory(self.profile, sid)
         self.trace("delegation.memory", did=did, chat=sid, chars=len(memory))
         async def submit():
-            recall = await self.recall_text(did, request, call_recall.HERMES_WAIT)
+            # Both reads are bounded (recall by HERMES_WAIT, preflight by its 1.2 s cap): run them side by side.
+            recall, preflight = await asyncio.gather(self.recall_text(did, request, call_recall.HERMES_WAIT),
+                                                     turn_preflight.read(request, self.profile))
+            prompt = self.side_request(request, memory, sid, did, recall=recall)
             return await chat_continuity.ask_background(
                 self.manager.http, self.token, self.profile, sid,
-                self.side_request(request, memory, sid, did, recall=recall),
+                f"{preflight}\n\n{prompt}" if preflight else prompt,
                 lambda task: self.trace("delegation.background", did=did, task=task))
 
         answer = await asyncio.wait_for(submit(), DELEGATION_TIMEOUT_SECONDS)
