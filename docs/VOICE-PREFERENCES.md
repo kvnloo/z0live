@@ -1,6 +1,7 @@
 # Conversational voice preferences
 
 - Say “switch to a deeper voice”, “talk faster”, or “be more casual”. The receipt names the next call’s setting. Descriptions resolve to an engine-specific preset (e.g. Cedar on OpenAI Realtime, Arbor on GPT-Live). A new preset never changes the current voice. Realtime uses the saved output speed at session creation; the other engines use delivery instructions rather than a precise rate multiplier.
+- Ask for a preset selection or preview as its own request. Mentioning a preset name as part of another task (e.g. “preview Cedar captions”) does not select or play that voice.
 - On an adapter-backed GPT-Live call, say “preview” or “let me hear Cove” to hear a sentence without changing the default. In the direct OpenAI Realtime desktop voice window, say “let me hear Cedar”. Both paths render a fixed sentence in a separate provider session, without forwarding the live call or changing the default. The desktop client advertises `voice_preview` and plays the WAV on its own output; native clients that don't implement that capability, and Grok, still can't play a sample. No mid-call voice swap is included.
 - The shared `voices.json` keeps guest config intact, records bounded verbatim requests, and backs up the old file before each write. `Z0LIVE_VOICES_FILE` overrides the default `~/.config/z0live/voices.json`. Do not use the deploy script’s optional full-file override to change just a guest; that can erase preferences. The adapter’s `GROK_VOICE` deployment override still takes precedence when set.
 

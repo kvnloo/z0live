@@ -19,6 +19,7 @@ REPLAY = [
     ("[chuckle Can we switch your voice to a guy's voice", {"kind": "set", "desc": "guy"}),
     ("switch to a deeper voice", {"kind": "set", "desc": "deeper"}),
     ("talk faster", {"kind": "set", "speed": 1}),
+    ("be more casual", {"kind": "set", "style": "casual"}),
     ("use the clip I sent", {"kind": "clip"}),
     ("Hey, don't read ID numbers to me because that is useless.", {"kind": "set", "rule": "don't read ID numbers to me"}),
     ("talk less", {"kind": "set", "length": "concise"}),
@@ -29,6 +30,7 @@ REPLAY = [
     ("Use Cedar", {"kind": "set", "name": "cedar"}),
     ("switch your voice to cove", {"kind": "set", "name": "cove"}),
     ("let me hear cove", {"kind": "preview", "name": "cove", "desc": None}),
+    ("I'd like to hear Cove, please", {"kind": "preview", "name": "cove", "desc": None}),
     ("what does spruce sound like", {"kind": "preview", "name": "spruce", "desc": None}),
     ("preview a deeper voice", {"kind": "preview", "name": None, "desc": "deeper"}),
     ("preview", {"kind": "preview", "name": None, "desc": None, "pending": True}),
@@ -77,11 +79,18 @@ NOT_COMMANDS = [
     "Can you use the clip I sent to make a video about Cedar?",
     "use the recording I sent to preview the captions",
     "use the clip I sent to make captions with Cedar",
+    "play it",
 ]
 # Non-voice clip turns that must reach ordinary delegation: no preview, no write.
 CLIP_DELEGATIONS = [
     "Can you use the voice recording I sent to preview the captions?",
     "Can you use the clip I sent to make a video about Cedar trees?",
+    "Use my audio sample to make a video about the cove.",
+    "Use my sample to preview the cove captions.",
+    "Use Cove as the title of the film.",
+    "Preview Cedar captions.",
+    "Can you preview the voiceover for the Cove trailer?",
+    "Make the video sound warmer with this audio sample.",
 ]
 
 
@@ -319,12 +328,11 @@ class CallWiringTests(unittest.IsolatedAsyncioTestCase):
                 call.approvals, call.approval_quiet_until = [], 0
                 call.lane_command = lambda did, request: False
                 call.bot_ask = mock.Mock(return_value=True)  # next routing stage; no external work
+                before = self.file.read_bytes()
                 await call.host_delegate(*self.queue_turn(call, "d1", said, said))
-                call.bot_ask.assert_called_once()
+                self.assertEqual((call.bot_ask.call_count, self.file.read_bytes(), getattr(call, "spawned")), (1, before, []))
+                call.bot_ask.assert_called_once_with("d1", said)
                 self.assertEqual(call.spoken, [])
-                self.assertEqual(call.spawned, [])
-                self.assertEqual(vp.primary(self.file), {})
-                self.assertEqual(json.loads(self.file.read_text()), {"guest": "grok"})
 
     async def test_model_wording_cannot_intercept_explicit_non_voice_clip_turn(self):
         # The adapter transcript is explicit and non-voice; the model's shorthand paraphrase must not win.
@@ -348,9 +356,15 @@ class CallWiringTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_preview_spawns_playback(self):
         call = self.stub()
-        call.voice_command("d1", "let me hear cove")
+        call.approvals, call.approval_quiet_until = [], 0
+        call.lane_command = mock.Mock(return_value=False)
+        call.bot_ask = mock.Mock(return_value=True)
+        before = self.file.read_bytes()
+        await call.host_delegate(*self.queue_turn(call, "d1", "Let me hear Cove.", "preview Cove"))
         self.assertEqual(call.spoken, ["Here's Cove."])
         self.assertEqual(len(call.spawned), 1)
+        call.bot_ask.assert_not_called()
+        self.assertEqual(self.file.read_bytes(), before)
 
     async def test_call_uses_saved_voice_and_persona_note(self):
         vp.apply("use spruce voice", path=self.file)

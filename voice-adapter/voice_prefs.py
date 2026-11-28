@@ -54,8 +54,7 @@ DESCRIBED = {
     "guy": ("cove", "cedar", "rex"), "dude": ("cove", "cedar", "rex"), "masculine": ("cove", "cedar", "rex"),
     "girl": ("sol", "marin", "eve"), "lady": ("sol", "marin", "eve"), "feminine": ("sol", "marin", "eve"),
 }
-# "Yeah, man, ..." is not a voice request: these count only right before "voice" ("a guy's voice", "a male voice").
-GENDER = {"male", "female", "man", "woman", "guy", "dude", "masculine", "girl", "lady", "feminine"}
+
 MAX_WORDS = 25  # spoken preference commands are short; a long turn that mentions voice is conversation
 ENGINES = ("gpt-live", "realtime", "grok")
 SPEEDS = {-2: "much slower", -1: "a little slower", 0: "", 1: "a little faster", 2: "much faster"}
@@ -69,21 +68,35 @@ STYLES = ("casual", "formal", "warmer", "calmer", "more energetic", "more natura
           "less robotic", "friendlier", "more serious", "playful", "quieter", "louder")
 
 _NAMES = sorted({n for v in VOICES.values() for n in v}, key=len, reverse=True)
-_NAME = r"\b(?P<name>" + "|".join(_NAMES) + r")\b"
-_DESC = r"\b(?P<desc>" + "|".join(sorted(map(re.escape, DESCRIBED), key=len, reverse=True)) + r")\b"
+_NAME = "|".join(_NAMES)
+_DESC = "|".join(sorted(map(re.escape, DESCRIBED), key=len, reverse=True))
+# Match the whole spoken request, not two keywords anywhere in a task. A preset must be the object of the
+# selection/preview, not the title, subject or narration style of some other work. Keep the raw words for storage.
+_LEAD = r"(?:\[chuckle\]? )?(?:hey,? )?(?:then,? )?(?:(?:can|could|would|will) (?:you|we) )?(?:please,? )?"
+_END = r"(?:,? please)?[.!?]*"
+_NAMED_VOICE = rf"(?:the )?(?P<name>{_NAME})(?: voice)?"
+_DESCRIBED_VOICE = rf"(?:(?:a|the) )?(?P<desc>{_DESC})(?:'s)?(?: sounding)? voice"
+_VOICE_TARGET = r"(?:" + _NAMED_VOICE + r"|" + _DESCRIBED_VOICE + r")"
+_SELECT = (r"(?:use|try|pick|go with|(?:switch|swap|change)(?: your voice)? to|set your voice to"
+           r"|i want|i'd like|i prefer|let's (?:try|use|go with)) ")
+SELECT_VOICE = re.compile(_LEAD + _SELECT + _VOICE_TARGET + r"(?: next call)?" + _END)
+DESCRIBE_VOICE = re.compile(_LEAD + _DESCRIBED_VOICE + _END)
+PREVIEW_VOICE = re.compile(_LEAD + r"(?:preview|let me hear|(?:i want|i'd like) to hear|play|demo|audition"
+                           r"|play (?:me )?a sample of|sample of) " + _VOICE_TARGET + _END)
+PREVIEW_QUESTION = re.compile(_LEAD + r"(?:what|how) (?:does|would) " + _NAMED_VOICE + r" sound(?: like)?" + _END)
+PREVIEW_PENDING = re.compile(_LEAD + r"(?:preview(?: (?:it|(?:the|that|new|the new) voice))?"
+                             r"|(?:let me hear|play) (?:the|that|new|the new) voice)" + _END)
 
 # Anything about lanes, tiers or other bots is not a voice preference ("drop the sol lanes", "ask pc ...").
 NOT_VOICE = re.compile(r"\b(lanes?|tiers?|preset|council|@\w+|ask\s+(?:the\s+)?\w+\s+bot)\b", re.I)
 VOICE_WORD = re.compile(r"\b(voice|sound|accent|tone)\b", re.I)
-CHANGE = re.compile(r"\b(change|switch|swap|set|use|try|pick|make|give\s+me|go\s+with|want|prefer|can\s+you\s+(?:get|have)"
-                    r"|i'?d\s+like|let'?s\s+(?:do|try|use|go\s+with))\b", re.I)
-PREVIEW = re.compile(r"\b(preview|let\s+me\s+hear|play|demo|audition|sample\s+of)\b|\bwhat\s+(?:does|do|would)\b.{0,40}"
-                     r"\bsound(?:s)?\s+like\b|\bhow\s+(?:does|do|would)\b.{0,40}\bsound\b", re.I)
+
 SPEED = re.compile(r"\b(?:(?:talk|talking|speak|speaking|go|say\s+it|read)\s+(?:a\s+(?:little|bit|lot)\s+|much\s+|way\s+)?(?:bit\s+)?"
                    r"(?P<dir>faster|quicker|slower|more\s+slowly|more\s+quickly)|(?P<verb>slow|speed)\s+(?:it\s+)?"
                    r"(?P<updown>down|up)(?:\s+(?:your|the|a\s+bit|a\s+little)?\s*(?:talking|speech|speaking|pace|voice))?"
                    r"|(?P<normal>normal|regular|usual)\s+(?:speed|pace))\b", re.I)
-STYLE = re.compile(r"\b(?:sound|be|talk|speak|keep\s+it)\b.{0,20}?\b(?P<style>" + "|".join(map(re.escape, STYLES)) + r")\b", re.I)
+STYLE = re.compile(_LEAD + r"(?:sound|be|talk|speak|keep it) (?:a bit |a little )?(?:more )?(?P<style>"
+                   + "|".join(map(re.escape, STYLES)) + r")(?: (?:on calls|from now on|going forward))?" + _END)
 _CLIP_FILE = (r"(?:(?:the|this|that|my) )?(?:clip|sample|(?:voice )?recording|voice memo|voice note|audio file)"
               r"(?: (?:i (?:just )?(?:sent|uploaded|shared)|i've (?:sent|uploaded|shared)))?")
 CLIP = re.compile(r"(?:hey[, ]+)?(?:(?:can|could|would) you )?(?:please )?(?:"
@@ -135,44 +148,30 @@ def command(text: str) -> dict | None:
     if not t or NOT_VOICE.search(t) or HYPOTHETICAL.search(t) or NEGATED_CHANGE.search(t) or len(t.split()) > MAX_WORDS:
         return None
     low = t.lower()
-    if re.fullmatch(r"preview(?: it)?(?: please)?[.!?]?", low):
+    if PREVIEW_PENDING.fullmatch(low):
         return {"kind": "preview", "name": None, "desc": None, "pending": True}
     if UNDO.search(low):
         return {"kind": "undo"}
-    # Intent first, before any generic verb (use/preview/play) or preset name (Cedar) can match. Exact shorthand is a
-    # clip request; a turn that hands over a clip/recording for some other job ("... to preview the captions",
-    # "... a video about Cedar trees") is an ordinary request, not a voice preference.
+    # Exact shorthand is a clip request; this does not inspect or ingest the clip.
     if CLIP.fullmatch(low):
         return {"kind": "clip"}
+    if preview := PREVIEW_VOICE.fullmatch(low):
+        return {"kind": "preview", "name": preview["name"], "desc": preview["desc"]}
+    if question := PREVIEW_QUESTION.fullmatch(low):
+        return {"kind": "preview", "name": question["name"], "desc": None}
+    if selection := SELECT_VOICE.fullmatch(low):
+        return {"kind": "set", "name": selection["name"]} if selection["name"] else {"kind": "set", "desc": selection["desc"]}
+    if description := DESCRIBE_VOICE.fullmatch(low):
+        return {"kind": "set", "desc": description["desc"]}
+    # Keep clip work away from the remaining delivery/metadata heuristics, too.
     if CLIP_REF.search(low):
         return None
-    name = re.search(_NAME, low)
-    desc = re.search(_DESC, low)
-    if desc and desc.group("desc") in GENDER and not re.match(r"(?:'s)?\s+(?:sounding\s+)?voice\b", low[desc.end():]):
-        desc = None
     voiceish = bool(VOICE_WORD.search(low))
-    if PREVIEW.search(low) and (name or desc or voiceish):
-        if name or desc:
-            return {"kind": "preview", "name": name.group("name") if name else None,
-                    "desc": desc.group("desc") if desc else None}
-        if re.search(r"\b(?:new|that|the)\s+voice\b|\bit\b", low):
-            return {"kind": "preview", "name": None, "desc": None, "pending": True}
     if voiceish and QUERY.search(low):
         return {"kind": "query"}
-    if RESET.search(low) and not name and not desc:
+    if RESET.search(low):
         return {"kind": "reset"}
     cmd: dict = {"kind": "set"}
-    if name and (voiceish or CHANGE.search(low)) and not re.search(r"\b(?:sol|grok)\s+(?:lane|model|6)", low):
-        # A bare voice name needs a change verb or the word voice: "use cove", "switch your voice to cedar".
-        # "sol"/"ash"/"echo"/"sage" are also ordinary words; require "voice" for them unless a change verb is next to it.
-        word = name.group("name")
-        common = word in {"sol", "ash", "echo", "sage", "verse", "alloy", "coral", "rex", "leo", "eve", "sal", "ara"}
-        if voiceish or not common or re.search(rf"\b(?:use|switch\s+to|try|go\s+with|pick)\s+{word}\b", low):
-            cmd["name"] = word
-    if desc and "name" not in cmd and (voiceish or re.search(r"\b(?:sound|be)\b", low)) and CHANGE.search(low) is not None:
-        cmd["desc"] = desc.group("desc")
-    elif desc and "name" not in cmd and voiceish:
-        cmd["desc"] = desc.group("desc")
     sp = SPEED.search(low)
     if sp and sp.group("verb") and len(t.split()) > 6 and not re.search(r"\b(?:talk|speak|speech|pace|voice)", low):
         sp = None  # "spin up servers to speed up": only a short "slow down" or one about talking is about pace
@@ -196,8 +195,8 @@ def command(text: str) -> dict | None:
             rule = (base + " " + rest).strip()
         if len(rule.split()) >= 2:
             cmd["rule"] = f"{neg} {rule}"[:RULE_CHARS]
-    st = STYLE.search(low)
-    if st and not (desc and st.group("style") == desc.group("desc") and "desc" in cmd):
+    st = STYLE.fullmatch(low)
+    if st:
         cmd["style"] = st.group("style")
     if len(cmd) > 1:
         return cmd
