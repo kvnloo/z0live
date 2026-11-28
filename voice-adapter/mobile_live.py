@@ -44,6 +44,7 @@ import grok_leg  # noqa: E402 - sibling module (Grok Voice as the voice model)
 import tiers  # noqa: E402 - sibling module (fast/medium/slow model lanes)
 import guest_voice  # noqa: E402
 import answer_delivery  # noqa: E402 - sibling module (what each voice has actually said)
+import multi_caller  # noqa: E402 - sibling module (a second caller joins the call; Z0LIVE_MULTI_CALLER)
 from subscription_leg import Speaker, SubscriptionLeg  # noqa: E402
 import av  # noqa: E402
 from aiortc.contrib.media import MediaRelay  # noqa: E402
@@ -53,7 +54,6 @@ from aiortc.contrib.media import MediaRelay  # noqa: E402
 TIERS_ON = os.environ.get("Z0LIVE_TIERS", "off") == "on"
 import handoff  # noqa: E402 - sibling module (call continues on z0live when the user leaves the screen)
 import passthru  # noqa: E402 - sibling module (z0 joins the user's other video call)
-import multi_caller  # noqa: E402 - sibling module (a second caller joins the call; Z0LIVE_MULTI_CALLER)
 import turn_slots  # noqa: E402 - sibling module (a call's bounded line of Hermes runs)
 CHAT_CONTINUITY = os.environ.get("HERMES_MOBILE_VOICE_CHAT", "1") != "0"
 TTFT_MODEL = os.environ.get("VOICE_TTFT_MODEL", "qwen/qwen3.8-27b")  # Groq: ~0.2 s whole answer (11-15 probe)
@@ -1598,6 +1598,8 @@ class Call:
         kind = str(event.get("type", ""))[:80]
         self.trace("rx", src="provider" if from_provider else "mobile", type=kind, event=slim(event))
         self.counts[("provider:" if from_provider else "mobile:") + kind] += 1
+        if self.multi and from_provider and kind == "turn.done" and (event.get("turn") or {}).get("role") == "user":
+            self.multi.end_turn(str((event.get("turn") or {}).get("transcript") or self.protocol.turn_text["user"]))
         if from_provider and kind == "session.started":
             self.subscription.ready.set()
             self.flush(self.provider_dc, self.to_provider)
@@ -1618,8 +1620,6 @@ class Call:
                 text = turn.get("transcript", "")
                 if turn.get("role") == "user" and isinstance(text, str):
                     self.trace.finish_turn(text or self.protocol.turn_text["user"])
-                    if self.multi:
-                        self.multi.end_turn(text or self.protocol.turn_text["user"])
             if self.passthru:
                 self.passthru_event(kind, event)
         duplex = self.duplex
