@@ -28,6 +28,8 @@ DEFAULTS = {
     "meetings_voice_bearer_file": "",   # a Hermes dashboard bearer the adapter accepts; empty = owner not bridged
     "meetings_profile": "",             # Hermes profile for the owner's delegations (X-Hermes-Profile)
     "meetings_guest_asr_url": "",
+    "meetings_guest_config": "",
+    "meetings_web_origin": "",
     "meetings_meet_url": "http://127.0.0.1:3000/custom",
 }
 
@@ -48,7 +50,9 @@ def make(cfg):
         if cfg("meetings_profile"):
             args += ["--profile", cfg("meetings_profile")]
         if cfg("meetings_guest_asr_url"):
-            args += ["--guest-asr-url", cfg("meetings_guest_asr_url")]
+            args += ["--asr-url", cfg("meetings_guest_asr_url"), "--notes-dir", str(meetings().dir / "notes")]
+        if cfg("meetings_guest_config"):
+            args += ["--guest-config", os.path.expanduser(cfg("meetings_guest_config"))]
         return args
 
     def guard(fn):
@@ -73,7 +77,14 @@ def make(cfg):
         role = args.get("role") or "view"
         if role not in ("full", "view"):
             return {"ok": False, "error": "Only guest roles can be invited by a tool."}
-        return meetings().invite(args.get("name", ""), role, int(args.get("ttl_minutes") or 120))
+        meeting = meetings()
+        origin = cfg("meetings_web_origin")
+        if origin and meeting.state().get("mode") == "tailnet":
+            from .web import issue_invite
+            return issue_invite(meeting, origin, args.get("name", ""), role, int(args.get("ttl_minutes") or 120))
+        if meeting.state().get("mode") == "tailnet":
+            return {"ok": False, "error": "Configure the private meetings HTTPS origin before issuing browser invites."}
+        return meeting.invite(args.get("name", ""), role, int(args.get("ttl_minutes") or 120))
 
     def status(_args):
         result = meetings().status()

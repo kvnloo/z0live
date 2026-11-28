@@ -1,0 +1,9 @@
+name: meetings-notes
+version: "0.1.0"
+manifest_version: 1
+kind: standalone
+description: Local meeting notes and recall links; opt-in for an owner-only profile.
+config_schema:
+  owner_only: {type: bool, default: false, description: "Enable tools only on an authenticated owner-only profile with no guest or shared room dispatch"}
+  state_dir: {type: str, default: "", description: "Absolute local notes directory shared with the trusted bot; defaults to meetings/notes under the active profile"}
+provides_tools: [meetings_notes, meetings_recall]

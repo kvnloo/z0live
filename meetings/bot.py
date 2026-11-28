@@ -33,6 +33,9 @@ from aiohttp import ClientSession, ClientTimeout
 from aiortc import MediaStreamTrack, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 from aiortc.mediastreams import MediaStreamError
 from livekit import rtc
+from meetings.guest_client import GuestHermes
+from meetings.notes.store import NotesStore
+from meetings.turns import Turns
 
 LOG = logging.getLogger("hermes.meetings.bot")
 SR = 48000
@@ -214,10 +217,21 @@ class Bot:
         self.lines = []
         self.stop = asyncio.Event()
         self.started = time.time()
-        self.guest_asr = local_url(a.guest_asr_url) if a.guest_asr_url else ""
+        self.asr_url = local_url(a.asr_url) if a.asr_url else ""
         self.voice_url = local_url(a.voice_url) if a.voice_url else ""
-        self.asr_task = None
         self.track_tasks = {}
+        self.notes = NotesStore(a.notes_dir) if a.notes_dir else None
+        if self.notes and not self.asr_url:
+            raise ValueError("notes require local ASR")
+        self.meeting_id = a.meeting_id or (self.notes.create() if self.notes else None)
+        self.clock = time.monotonic()
+        self.turns = Turns(self.recognize, self.note, self.owner_audio, self.say_in_chat, self.counts)
+        self.jobs = set()
+
+    def spawn(self, coro):
+        job = asyncio.create_task(coro)
+        self.jobs.add(job)
+        job.add_done_callback(self.jobs.discard)
 
     # -- output --------------------------------------------------------------------------------------------------
     async def speak(self, pcm: np.ndarray):
@@ -233,7 +247,7 @@ class Bot:
 
     def say_in_chat(self, text):
         self.transcript("z0", text, heard_by="room")
-        asyncio.ensure_future(self._chat(text))
+        self.spawn(self._chat(text))
 
     async def _chat(self, text):
         try:
@@ -249,13 +263,23 @@ class Bot:
             del self.lines[:-200]
 
     # -- input ---------------------------------------------------------------------------------------------------
-    async def guest_text(self, ident, pcm):
-        try:
-            text = await transcribe(self.http, self.guest_asr, pcm)
-            self.transcript(ident, text, heard_by="local-context")
-        except Exception as exc:
-            self.counts["guest_asr_errors"] += 1
-            log("guest_asr.failed", error=type(exc).__name__)
+    async def recognize(self, pcm):
+        return await transcribe(self.http, self.asr_url, pcm)
+
+    async def note(self, ident, text, start, end):
+        self.transcript(ident, text, heard_by="local-context")
+        if self.notes:
+            await asyncio.to_thread(self.notes.append, self.meeting_id, speaker=ident, text=text,
+                                    start_ms=start, end_ms=end)
+
+    async def owner_audio(self, ident, sid, pcm):
+        leg = self.voice
+        for i in range(0, len(pcm), FRAME * 2):
+            if not leg or leg.closed or leg is not self.voice or sid not in self.turns.owner_tracks:
+                return
+            leg.mic.push(pcm[i:i + FRAME * 2])
+            self.forwarded[ident] += 1
+            await asyncio.sleep(FRAME / SR)
 
     async def pump(self, track, participant):
         ident = participant.identity
@@ -263,15 +287,18 @@ class Bot:
         owner = ident == self.owner and role == "owner"
         log("track.audio", identity=ident, role=role, owner=owner, sid=track.sid)
         if owner and self.voice is None and self.a.voice_url:
-            await self.open_voice()
+            self.spawn(self.open_voice())
         stream = rtc.AudioStream(track, sample_rate=SR, num_channels=1)
         try:
-            await self.pump_frames(stream, ident, owner, self.talk[ident])
+            await self.pump_frames(stream, ident, owner, track.sid)
         finally:
             await stream.aclose()
 
-    async def pump_frames(self, stream, ident, owner, spurt):
+    async def pump_frames(self, stream, ident, owner, sid):
         clip = bytearray()
+        spurt = self.talk[ident]
+        opened = 0.0
+        epoch = -1
         async for ev in stream:
             f = ev.frame
             pcm = np.frombuffer(f.data, dtype=np.int16)
@@ -281,6 +308,8 @@ class Bot:
             if loud and spurt["on"] is None:
                 spurt["on"] = now
                 spurt["last"] = now
+                opened = now
+                epoch = self.turns.epoch if self.turns.allowed(self.turns.epoch) else -1
             elif loud:
                 spurt["last"] = now
             elif spurt["on"] is not None and now - spurt.get("last", now) > 0.6:
@@ -289,18 +318,19 @@ class Bot:
                 log("talkspurt", identity=ident, owner=owner, seconds=round(spurt["last"] - spurt["on"], 2),
                     routed="z0live" if owner else "context-only")
                 spurt["on"] = None
-            if owner:
+            if owner and not self.asr_url:
                 if self.voice and not self.voice.closed:
                     self.voice.mic.push(bytes(pcm))
                     self.forwarded[ident] += 1
-            elif self.guest_asr:
+            elif self.asr_url:
                 if spurt["on"] is not None:
                     clip.extend(bytes(pcm))
                 if clip and (spurt["on"] is None or len(clip) >= 12 * SR * 2):
-                    if len(clip) >= SR // 2 and (self.asr_task is None or self.asr_task.done()):
-                        self.asr_task = asyncio.create_task(self.guest_text(ident, bytes(clip)))
-                    elif len(clip) >= SR // 2:
-                        self.counts["guest_asr_dropped"] += 1
+                    if len(clip) >= SR // 2:
+                        start = int((opened - self.clock) * 1000)
+                        end = max(start, int((spurt["last"] - self.clock) * 1000))
+                        self.turns.submit(ident, owner, sid, bytes(clip), start, end, epoch)
+                    opened = now
                     clip.clear()
 
     async def open_voice(self):
@@ -326,12 +356,35 @@ class Bot:
 
     # -- room ----------------------------------------------------------------------------------------------------
     async def run(self):
+        async with ClientSession() as self.http:
+            try:
+                if self.a.guest_config:
+                    if not self.asr_url:
+                        raise ValueError("guest hosting requires local ASR")
+                    self.turns.guest = await GuestHermes.start(**json.loads(Path(self.a.guest_config).read_text()))
+                    identity = self.turns.guest.identity
+                    log("guest.ready", **{k: identity[k] for k in ("pid", "profile", "provider", "model", "tools")})
+                await self.run_room()
+            finally:
+                self.stop.set()
+                jobs = [*self.track_tasks.values(), *self.jobs]
+                for job in jobs:
+                    job.cancel()
+                await asyncio.gather(*jobs, return_exceptions=True)
+                await self.turns.close()
+                if self.voice:
+                    await self.voice.close()
+                self.write_status()
+                await self.room.disconnect()
+
+    async def run_room(self):
         token = Path(self.a.token_file).read_text().strip()
-        self.http = ClientSession()
 
         @self.room.on("track_subscribed")
         def subscribed(track, pub, participant):
             if track.kind == rtc.TrackKind.KIND_AUDIO and pub.source == rtc.TrackSource.SOURCE_MICROPHONE:
+                if participant.identity == self.owner and (participant.attributes or {}).get("hermes.role") == "owner":
+                    self.turns.owner_tracks.add(track.sid)
                 self.track_tasks[track.sid] = asyncio.create_task(self.pump(track, participant))
 
         @self.room.on("track_unsubscribed")
@@ -339,8 +392,10 @@ class Bot:
             task = self.track_tasks.pop(track.sid, None)
             if task:
                 task.cancel()
+            if track.sid in self.turns.owner_tracks:
+                self.turns.owner_left(track.sid)
             if participant.identity == self.owner and pub.source == rtc.TrackSource.SOURCE_MICROPHONE and self.voice:
-                asyncio.create_task(self.voice.close())
+                self.spawn(self.voice.close())
                 self.voice = None
 
         @self.room.on("participant_connected")
@@ -350,8 +405,10 @@ class Bot:
         @self.room.on("participant_disconnected")
         def left(p):
             log("participant.left", identity=p.identity)
+            if p.identity == self.owner:
+                self.turns.owner_left()
             if p.identity == self.owner and self.voice:
-                asyncio.ensure_future(self.voice.close())
+                self.spawn(self.voice.close())
                 self.voice = None
 
         t0 = time.monotonic()
@@ -362,25 +419,17 @@ class Bot:
         await self.room.local_participant.publish_track(
             track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE, dtx=False, red=True))
         log("room.published", track="z0-voice")
-        asyncio.ensure_future(self._chat("z0 (Hermes) joined. I answer the owner by voice; other people here are "
-                                         "context only."))
+        self.spawn(self._chat("z0 (Hermes) joined. Guests are context-only until the owner enables paired mode. "
+                              + ("Live notes transcribe microphones locally; no audio is saved." if self.notes else "")))
         # already-present participants are delivered via track_subscribed by the SDK
-        asyncio.ensure_future(self.keep_alive())
+        self.spawn(self.keep_alive())
         while not self.stop.is_set():
             self.write_status()
             try:
                 await asyncio.wait_for(self.stop.wait(), 1.0)
             except asyncio.TimeoutError:
                 pass
-        for task in self.track_tasks.values():
-            task.cancel()
-        if self.asr_task:
-            self.asr_task.cancel()
-        if self.voice:
-            await self.voice.close()
-        self.write_status()
-        await self.room.disconnect()
-        await self.http.close()
+
 
     async def keep_alive(self):
         """Silence on the room track while z0 is quiet, so the output track keeps a steady clock."""
@@ -398,7 +447,7 @@ class Bot:
                         "url": self.a.voice_url},
               "frames_in": dict(self.frames_in), "forwarded_to_voice": dict(self.forwarded),
               "talkspurts": {k: {"spurts": v["spurts"], "seconds": round(v["seconds"], 2)} for k, v in self.talk.items()},
-              "counts": dict(self.counts), "transcript": self.lines[-50:]}
+              "counts": dict(self.counts), "meeting_id": self.meeting_id, "mode": self.turns.mode}
         tmp = Path(self.a.status_file + ".tmp")
         tmp.write_text(json.dumps(st, ensure_ascii=False))
         tmp.replace(self.a.status_file)
@@ -412,7 +461,10 @@ def main():
     p.add_argument("--voice-url", default=os.environ.get("MEETINGS_VOICE_URL", ""))
     p.add_argument("--voice-bearer-file", default=os.environ.get("MEETINGS_VOICE_BEARER_FILE", ""))
     p.add_argument("--profile", default=os.environ.get("MEETINGS_PROFILE", ""))
-    p.add_argument("--guest-asr-url", default="")
+    p.add_argument("--asr-url", "--guest-asr-url", default="")
+    p.add_argument("--notes-dir", default="")
+    p.add_argument("--meeting-id", default="")
+    p.add_argument("--guest-config", default="")
     p.add_argument("--status-file", default="")
     a = p.parse_args()
     logging.basicConfig(level=logging.WARNING)

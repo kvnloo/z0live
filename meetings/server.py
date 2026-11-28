@@ -63,7 +63,7 @@ def mint(key: str, secret: str, identity: str, room: str, role: str, *, name: st
     never from voice (PRD R2.1)."""
     if role not in ROLES:
         raise ValueError(f"role must be one of {ROLES}")
-    video: Dict[str, Any] = {"roomJoin": True, "room": room, "canSubscribe": True}
+    video: Dict[str, Any] = {"roomJoin": True, "room": room, "canSubscribe": True, "canUpdateOwnMetadata": False}
     if role == "owner":
         video.update(canPublish=True, canPublishData=True)
     elif role == "full":
@@ -110,7 +110,7 @@ def config_yaml(mode: str, port: int = 7880, udp_port: int = 7882, ip: str = "")
                 .replace("__SIGNAL_PORT__", str(int(port))).replace("__RTC_PORT__", str(int(udp_port))))
     elif mode == "tailnet":
         ip = ip or tailnet_ip()
-        iface, loopback = "utun", "false"  # prefix match: macOS names the Tailscale tunnel utunN
+        loopback = "false"  # the exact /32 filter also applies to UDP mux sockets
     else:
         raise ValueError("mode must be loopback or tailnet")
     if mode == "tailnet" and ipaddress.ip_address(ip) not in TAILNET:
@@ -123,7 +123,7 @@ def config_yaml(mode: str, port: int = 7880, udp_port: int = 7882, ip: str = "")
             f"  enable_loopback_candidate: {loopback}\n"
             "  tcp_port: 0\n"
             f"  udp_port: {udp_port}\n"
-            f"  interfaces: {{includes: [\"{iface}\"]}}\n"
+
             f"  ips: {{includes: [\"{ip}/32\"]}}\n"
             "room:\n"
             "  auto_create: true\n"
@@ -200,19 +200,21 @@ class Meetings:
                                       stdin=subprocess.DEVNULL, env=env, start_new_session=True)
         url = f"ws://{ip}:{port}"
         deadline = time.time() + 15
+        sockets = set()
         while time.time() < deadline:
             if server.poll() is not None:
                 raise RuntimeError(f"livekit-server exited {server.returncode}; see {self.dir / 'livekit-server.log'}")
             try:
                 with socket.create_connection((ip, port), timeout=0.5):
-                    if f"TCP {ip}:{port} (LISTEN)" in self.listeners(server.pid):
+                    sockets = {s for s in self.listeners(server.pid) if s.startswith("UDP ") or s.endswith(" (LISTEN)")}
+                    if sockets == {f"TCP {ip}:{port} (LISTEN)", f"UDP {ip}:{udp_port}"}:
                         break
             except OSError:
                 pass
             time.sleep(0.2)
         else:
             stop_process(server)
-            raise RuntimeError("livekit-server did not open its signal port in 15 s")
+            raise RuntimeError(f"LiveKit did not open exactly the expected signal/media sockets: {sorted(sockets)}")
         state = {"mode": mode, "room": room, "url": url, "ip": ip, "port": port, "udp_port": udp_port,
                  "owner": owner, "server_pid": server.pid, "started": time.time(), "bot_pid": None}
         state["controller"] = _CONTROLLER
@@ -235,11 +237,12 @@ class Meetings:
         with os.fdopen(fd, "w") as f:
             f.write(mint(keys["key"], keys["secret"], "z0", state["room"], "bot", name="z0 (Hermes)"))
 
-        args = [self.bot_python, str(Path(__file__).with_name("bot.py")), "--url", state["url"],
+        args = [self.bot_python, "-B", "-m", "meetings.bot", "--url", state["url"],
                 "--token-file", str(token_file), "--owner", state["owner"],
                 "--status-file", str(self.dir / "bot-status.json")] + extra
         with (self.dir / "bot.log").open("ab") as log:
             proc = subprocess.Popen(args, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True,
+                                    cwd=Path(__file__).resolve().parents[1],
                                     env={**os.environ, **self.bot_env})
         _CHILDREN[proc.pid] = proc
         return proc.pid

@@ -37,8 +37,9 @@ import numpy as np
 from aiohttp import web
 from livekit import rtc
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from server import Meetings  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from meetings.notes.store import NotesStore  # noqa: E402
+from meetings.server import Meetings  # noqa: E402
 
 SR = 48000
 LOUD = 500
@@ -342,7 +343,8 @@ async def main(a):
         started = m.start(mode="loopback", room="m1-selftest", port=a.lk_port, udp_port=a.lk_udp, bot=True,
                           owner="kevin", bot_args=["--voice-url", f"http://127.0.0.1:{adapter_port}",
                                                    "--voice-bearer-file", str(run / "voice.bearer"),
-                                                   "--profile", a.profile, "--guest-asr-url", asr.url])
+                                                   "--profile", a.profile, "--asr-url", asr.url,
+                                                   "--notes-dir", str((run / 'notes').absolute())])
         res["meetings_start"] = started
         log("meetings_start", **started)
         if not await wait_for(lambda: any(p["identity"] == "z0" for p in m.participants()), 30):
@@ -392,7 +394,7 @@ async def main(a):
         st = m.status()
         bot = st.get("bot") or {}
         res["bot_status"] = {k: bot.get(k) for k in ("forwarded_to_voice", "frames_in", "talkspurts", "counts", "voice")}
-        res["bot_transcript"] = bot.get("transcript")
+        res["bot_transcript"] = NotesStore(run / 'notes').record(bot['meeting_id'])['transcript']
         res["room_chat"] = rec.chat
         # --- local ASR
         await asyncio.to_thread(asr.wait)
@@ -410,7 +412,7 @@ async def main(a):
         c["asr_reply_matches"] = bool(rx.search(res["asr_reply"] or ""))
         c["guest_never_forwarded"] = (bot.get("forwarded_to_voice") or {}).get("guest-ana", 0) == 0 and \
             (bot.get("frames_in") or {}).get("guest-ana", 0) > 0
-        c["guest_transcribed_locally"] = any(x["who"] == "guest-ana" and x.get("heard_by") == "local-context"
+        c["guest_transcribed_locally"] = any(x["speaker"] == "guest-ana"
                                              and re.search(r"capital of japan", x["text"], re.I)
                                              for x in (res["bot_transcript"] or []))
         c["owner_forwarded_frames"] = (bot.get("forwarded_to_voice") or {}).get("kevin", 0)

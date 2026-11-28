@@ -22,7 +22,9 @@ config_schema:
   meetings_voice_url: {type: str, default: "http://127.0.0.1:9168", label: "z0live voice adapter URL", description: "Use a dedicated development adapter for M1"}
   meetings_voice_bearer_file: {type: str, default: "", label: "Voice bearer file path", description: "Path to a private file; never put the token itself in this setting"}
   meetings_profile: {type: str, default: "", label: "Voice Hermes profile"}
-  meetings_guest_asr_url: {type: str, default: "", label: "Local guest transcription URL", description: "Optional loopback LFM2.5-Audio server; no guest audio or text goes to the owner voice session"}
+  meetings_guest_asr_url: {type: str, default: "", label: "Local transcription URL", description: "Loopback LFM2.5-Audio for diarized notes and local owner mode commands"}
+  meetings_guest_config: {type: str, default: "", label: "Isolated guest host config path", description: "Optional operator-owned JSON file for paired mode; never a guest-controlled path"}
+  meetings_web_origin: {type: str, default: "", label: "Private meeting HTTPS origin", description: "Origin of the meetings.web tailnet gateway"}
   meetings_meet_url: {type: str, default: "http://127.0.0.1:3000/custom", label: "Trusted LiveKit Meet custom page", description: "Use a self-hosted Meet client that is allowed to receive guest join tokens"}
 provides_tools: ["z0live_status", "z0live_configure", "z0live_lanes", "meetings_start", "meetings_invite", "meetings_status", "meetings_leave"]
 provides_hooks: []

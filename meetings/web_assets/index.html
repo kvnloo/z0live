@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Private Meeting</title>
+  <link rel="stylesheet" href="/meeting.css">
+  <script defer src="/livekit-client-2.18.5.umd.js"></script>
+  <script type="module" src="/meeting.mjs"></script>
+</head>
+<body>
+<main>
+  <header><p class="eyebrow">TAILNET ONLY</p><h1>Private Meeting</h1></header>
+  <p id="status" role="status" aria-live="polite">Open an invite or enter a private meeting token.</p>
+  <form id="entry" autocomplete="off">
+    <label id="token-label">Private meeting token
+      <input id="token" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="8192">
+    </label>
+    <button id="join" type="submit" disabled>Join meeting</button>
+  </form>
+  <section id="controls" aria-label="Meeting controls" hidden>
+    <button id="mic" type="button" aria-pressed="false" hidden>Mic off</button>
+    <button id="camera" type="button" aria-pressed="false" hidden>Camera off</button>
+    <button id="share" type="button" aria-pressed="false" hidden>Share screen</button>
+    <button id="audio" type="button" hidden>Enable sound</button>
+    <button id="notes" type="button" hidden>Read notes</button>
+    <button id="leave" type="button">Leave</button>
+  </section>
+  <p id="notice" role="status" aria-live="polite"></p>
+  <div id="tracks" aria-label="Meeting media"></div>
+  <ol id="chat" aria-label="Room messages" aria-live="polite"></ol>
+  <section id="notes-panel" hidden aria-label="Meeting notes"><pre id="notes-text"></pre></section>
+</main>
+</body>
+</html>
