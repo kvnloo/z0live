@@ -9,6 +9,10 @@ import turn_preflight
 
 
 class VoicePreflightTests(unittest.IsolatedAsyncioTestCase):
+    def test_resource_question_does_not_claim_plain_job_counts(self):
+        self.assertTrue(turn_preflight.resource_question('How much credit is there to spin up jobs?'))
+        self.assertTrue(turn_preflight.resource_question('Is bot.dev in use?'))
+        self.assertFalse(turn_preflight.resource_question('How many jobs are running?'))
     async def test_local_provider_receives_each_request_on_stdin(self):
         with tempfile.TemporaryDirectory() as root:
             script = Path(root) / 'probe.py'
