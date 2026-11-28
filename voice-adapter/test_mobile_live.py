@@ -764,6 +764,26 @@ else:
         self.provider_channels[-1].send(json.dumps({'type': 'turn.done', 'turn': {'role': 'user', 'transcript': 'And now?'}}))
         await self.prefs_context('No active owner preferences.')
 
+    async def test_tek_chat_snapshot_reaches_gpt_live_call(self):
+        helper = os.environ.get('OWNER_PREFS_PROOF_HELPER')
+        snapshot = os.environ.get('OWNER_PREFS_PROOF_TEK_SNAPSHOT')
+        if not (helper and snapshot):
+            self.skipTest('requires captured store from the Hermes gateway replay')
+        store = self.prefs_fixture()
+        self.enterContext(patch.dict(os.environ, {'OWNER_PREFS_HELPER': helper}))
+        captured = Path(snapshot).read_bytes()
+        row = json.loads(captured)
+        self.assertEqual(row['source'], 'tek')
+        self.assertEqual(row['key'], 'approval-presentation')
+        _, provider, _, _ = await self.prefs_phone()
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(self.prefs_context('Batch approval cards per lane'), .2)
+        store.write_bytes(captured)
+        provider.send(json.dumps({'type': 'turn.created', 'turn': {'role': 'user', 'id': 'tek-proof'}}))
+        await self.prefs_context('Batch approval cards per lane without changing what requires approval.',
+                                 forbidden=row['quote'])
+        print('Voice wire: no preference -> batch approval cards per lane; raw quote absent')
+
     async def test_owner_prefs_rejects_nonowner_even_with_owner_profile(self):
         store = self.prefs_fixture()
         _, provider, call, _ = await self.prefs_phone(bearer='fixture-guest')
