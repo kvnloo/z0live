@@ -49,6 +49,7 @@ import ask_bot  # noqa: E402 - sibling module ("ask @pc to ...": another bot pro
 import live_status  # noqa: E402 - sibling module (status answers and the proof gate, from the live records)
 import voice_approvals  # noqa: E402 - sibling module (N230: Hermes approval prompts spoken on the call, pass-phrase answers)
 import guest_voice  # noqa: E402
+import intent_loop  # noqa: E402 - sibling module (Grok intent manager <-> Hermes chief of staff rounds)
 import guest_join  # noqa: E402 - sibling module ("add Tek to the call": a second agent for this call only)
 import answer_delivery  # noqa: E402 - sibling module (what each voice has actually said)
 from subscription_leg import Speaker, SubscriptionLeg  # noqa: E402
@@ -1773,6 +1774,12 @@ class Call:
         if self.guest_config:
             self.guest = (GPTGuest(self, self.guest_config) if self.guest_config.engine == "gpt-live"
                           else guest_voice.GuestVoice(self, self.guest_config))
+        # Grok as the owner's intent manager runs a bounded two-round loop with Hermes as chief of staff (t_78f648c4).
+        self.intent_loop = None
+        if isinstance(self.guest, guest_voice.GuestVoice) and self.guest.config.role == "intent-manager":
+            self.intent_loop = intent_loop.IntentLoop(
+                self.id, self.trace, intent_loop.kanban_verifier(live_status.kanban_db()),
+                intent_loop.file_publisher(self.id))
         self.brief = ""  # the call brief the primary opened with (shared with the Grok guest)
         self.duplex = self.guest if isinstance(self.guest, GPTGuest) else None  # the call's floor, if it has one
         if self.duplex:  # each voice's request is only the caller's words to that voice
@@ -2161,6 +2168,61 @@ class Call:
             if self.guest.share(snapshot, "turns"):
                 self.guest_note(snapshot)
 
+    def intent_loop_event(self, kind, text):
+        """One loop input (owner turn naming Grok, Grok's played reply, Hermes's round answer) and its actions."""
+        loop = self.__dict__.get("intent_loop")
+        if loop is None or self.closed:
+            return
+        guest = self.guest if isinstance(self.guest, guest_voice.GuestVoice) else None
+        if kind == "primary_done":  # Hermes finished speaking: a Grok turn held for its reading of the card may go now
+            due = self.__dict__.get("loop_grok_due")
+            card = loop.current.card if loop.current else ""
+            source = loop.current.hermes_said if loop.current else ""
+            if not due or (text and not intent_loop.read_aloud(text, source, card)):
+                return  # an earlier reply (an ack) ended, not the one that read this round's card
+            self.loop_grok_due = None
+            self.trace("intent_loop.primary_read", round_id=loop.current.id if loop.current else "", card=card,
+                       heard=bool(text), label=loop.label)
+            if guest:
+                guest.prompt(due)
+            return
+        step = {"owner": loop.owner_said, "grok": loop.grok_said, "hermes": loop.hermes_answered}.get(kind)
+        for action, payload in (step(text) if step else []):
+            if action == "primary_note":
+                self.guest_note(payload)
+            elif action == "grok_note" and guest:
+                guest.tasks.append(asyncio.create_task(guest.note(payload)))
+            elif action == "grok_turn" and guest and kind == "hermes":
+                # Hermes is about to read this answer aloud: Grok's verdict waits for that reply to end (a Grok claim
+                # now would mute it), or LOOP_HOLD_S at most if the voice never reads it.
+                self.loop_grok_due = payload
+                self.spawn(self.intent_loop_hold(payload))
+            elif action == "grok_turn" and guest:
+                guest.prompt(payload)
+            elif action == "hermes_request":
+                self.spawn(self.intent_loop_delegate(loop.current.id, payload))
+
+    async def intent_loop_hold(self, payload, hold_s=45.0):
+        await asyncio.sleep(hold_s)
+        if self.__dict__.get("loop_grok_due") is payload and not self.closed:
+            self.trace("intent_loop.hold_expired", s=hold_s)
+            self.intent_loop_event("primary_done", "")
+
+    async def intent_loop_delegate(self, did, request):
+        """The chief of staff's turn: one Hermes run for the round (did = the round id). Straight to ask_hermes, not
+        host_delegate: a round request mentions cards and status and must never be answered by the status reader."""
+        self.trace("delegation.start", did=did, request=request[:4000], intent_loop=True)
+        try:
+            answer = await self.ask_hermes(did, request)
+        except Exception as exc:  # noqa: BLE001 - a failed round is said and traced, never silent
+            self.trace("delegation.failed", did=did, error=type(exc).__name__, detail=str(exc)[:300], intent_loop=True)
+            answer = "I couldn't get a card for that round from Hermes."
+        if answer is None or self.closed:
+            self.trace("delegation.dropped_after_close" if self.closed else "delegation.folded", did=did)
+            return
+        self.trace("delegation.done", did=did, answer=answer[:4000], intent_loop=True)
+        self.speak_for(did, answer)
+
     def guest_note(self, text):
         for part in chunks(text):
             self.send({"type": "session.context.append", "channel": "developer",
@@ -2179,6 +2241,9 @@ class Call:
         if self.closed or not text.strip():
             return
         self.__dict__.setdefault("spoken_for", {}).setdefault(did, []).append(text)
+        loop = self.__dict__.get("intent_loop")
+        if loop and not lane and str(did or "").startswith("il-"):
+            self.intent_loop_event("hermes", text)  # this round's chief-of-staff answer: its card is the receipt
         self.handed_at = time.monotonic()  # the voice opens its reply to this a moment later: cards wait (HANDED)
         if self.duplex:
             if did in self.duplex.superseded:

@@ -235,6 +235,18 @@ of each call. Changing it does not restart or affect an open call.
 The intent manager can recommend or redirect priorities, not authorize actions as the caller. The optional
 `guest.template` path loads a short, explicitly selected text brief into Grok's instructions; only point it at
 material approved for the Grok provider. The adapter does not read or send a whole repo automatically.
+`deploy/intent-manager-seed.md` is a work-only seed distilled from z0id `docs/NORTH_STAR_20MIN.md` and
+`docs/DIGITAL_IDENTITY.md` (dd52709); it has no chat history or personal data.
+
+**Intent loop (`intent_loop.py`).** With the intent-manager role, the owner starts a bounded loop by naming Grok and
+the loop ("Grok, run the intent loop"). Each round: Grok states ONE priority; Hermes gets one run for it (delegation
+id = round id `il-<call8>-r<n>`) and must name ONE kanban card; the card is read from the board now (read-only), and
+an unverified card never goes to Grok; GPT-Live reads the answer aloud; then Grok is prompted and must say "accept" or
+"redirect" (a redirect becomes the next round's priority). After two rounds the loop stops; "Grok, stop the loop"
+ends it early. Trace events `intent_loop.armed|round_opened|receipt|primary_read|verdict|done` carry the round ids,
+and the round record is written to `~/.local/share/z0live/intent-loop/<call_id>.json` for the TV and Dash to show.
+Live acceptance needs both voices (`guest.said` + the primary's reading) per round before `call.closed`, and the same
+round ids on the TV and in Dash; a card id alone does not pass. Grok's accept is advice, never the owner's approval.
 
 Both voices receive the same bounded call snapshot (opening brief, recent turns, current live facts and request
 ledger) at startup, at periodic recap refreshes, and when GPT-Live's session is renewed. Grok's instructions take
