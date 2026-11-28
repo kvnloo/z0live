@@ -1,0 +1,17 @@
+# Conversational voice preferences
+
+- Say “switch to a deeper voice”, “talk faster”, or “be more casual”. The receipt names the next call’s setting. Descriptions resolve to an engine-specific preset (e.g. Cedar on OpenAI Realtime, Arbor on GPT-Live). A new preset never changes the current voice. Realtime uses the saved output speed at session creation; the other engines use delivery instructions rather than a precise rate multiplier.
+- On an adapter-backed GPT-Live call, say “preview” or “let me hear Cove” to hear a sentence without changing the default. The sample is generated in a separate session that receives only the fixed preview line and silence. Direct Realtime clients and Grok do not have preview playback in this branch. No mid-call voice swap is included.
+- The shared `voices.json` keeps guest config intact, records bounded verbatim requests, and backs up the old file before each write. `Z0LIVE_VOICES_FILE` overrides the default `~/.config/z0live/voices.json`. Do not use the deploy script’s optional full-file override to change just a guest; that can erase preferences. The adapter’s `GROK_VOICE` deployment override still takes precedence when set.
+
+## Voice clips: what exists and what is missing
+
+| Source | Verified prior art | Not proven |
+|---|---|---|
+| `z0live-voicebase`, `baf1c50`: `voice-adapter/bench/voicebase.py` and `docs/VOICE-LOCAL-BASELINE-20261120.md` | Isolated Liquid LFM2.5-Audio GGUF runner, warmed local TTS on a stock voice (25 ms median to first PCM), ASR and interleaved audio baselines. | Reference-audio voice conditioning, live phone playback, or a clone. `--tts-speaker-file` points to the audio detokenizer in that bundle; it is not a user WAV. |
+| `z0live-localvoice`, `375d6e2`: `voice-adapter/bench/local_voice_replay.py` and `docs/HILLCLIMB-OVERNIGHT.md` | Paced replay with Liquid ASR/TTS and Gemma. 44 ms median to first TTS PCM plus 253 ms to first voiced sample; 1.065 s median replay turn gap in one run. Includes interruption cancellation. | No production local engine or reference clip intake. One offline replay does not prove phone latency. |
+| `local-tts-voice-bakeoff` | Existing isolated model-comparison workflow, with stock voices, licensing checks and normalized listening samples. | No checked-in call integration or verified own-clip result. A model supported by MLX is not necessarily a usable voice-cloning service. |
+
+“Use the clip I sent” records the request as pending. It does **not** locate, download, play, or clone a recording. The preset stays unchanged. [The OpenAI Realtime session model](https://developers.openai.com/api/docs/guides/realtime-conversations) is separate from any local clip-backed renderer.
+
+Next, distinguish **play this clip**, **select a preset that sounds similar**, and **synthesize a voice from a reference clip**. For synthesis, accept only an authenticated attachment ID tied to explicit speaker consent and scope; keep raw audio in private storage with retention and deletion controls, not in config, Git, traces, or hosted prompts. Use the existing bake-off to prove a local candidate can synthesize different text from a consented fixture (paired with a plain preset control). Measure actual voiced output, fidelity and interruption behavior using the paced replay harness. Only after those receipts wire a loopback renderer into the adapter, with preset fallback and a staged phone end-to-end check. No cloning implementation or model/clip intake ships here.

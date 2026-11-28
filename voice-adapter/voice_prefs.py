@@ -1,4 +1,8 @@
-"""Voice preferences from conversation: "switch to a deeper voice", "talk faster", "use the clip I sent".
+"""Voice preferences from conversation: "switch to a deeper voice", "talk faster", "be concise",
+"don't read ID numbers to me", "use the clip I sent".
+
+Delivery rules and audio clip requests are separate. A clip request is recorded as pending; it never
+selects a voice. Delivery rules are bounded and deduplicated.
 
 One shared file (~/.config/z0live/voices.json, the same file that holds the guest voice) keeps the primary
 voice per engine plus speed and style. Realtime sessions cannot swap voice mid-session, so a change applies
@@ -9,10 +13,11 @@ Stdlib only: imported by mobile_live (phone path), grok_leg, the Hermes plugin a
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
-import shutil
+import tempfile
 import time
 from pathlib import Path
 
@@ -35,27 +40,38 @@ VOICES = {
              "rex": "confident and deep", "sal": "smooth and calm"},
 }
 DEFAULTS = {"gpt-live": "sol", "realtime": "marin", "grok": "eve"}
-# "a deeper voice" -> one pick per engine. Heuristic by the vendors' own descriptions; the receipt names the
-# voice and offers a preview, so a wrong guess costs one sentence.
+# "a deeper voice" -> one pick per engine. gpt-live pitch measured 11-28 on the cached preview WAVs (median F0):
+# arbor 120, spruce 129, ember 135, cove 144, breeze 152, juniper 192, maple 223, sol 229, vale 240 Hz. Other
+# engines follow the vendors' descriptions. The receipt names the voice and offers a preview.
 DESCRIBED = {
-    "deeper": ("cove", "cedar", "rex"), "lower": ("cove", "cedar", "rex"),
+    "deeper": ("arbor", "cedar", "rex"), "lower": ("arbor", "cedar", "rex"),
     "higher": ("vale", "shimmer", "ara"), "brighter": ("vale", "shimmer", "eve"), "lighter": ("vale", "shimmer", "ara"),
-    "warmer": ("arbor", "coral", "ara"), "softer": ("spruce", "ballad", "sal"), "calmer": ("spruce", "sage", "sal"),
+    "warmer": ("ember", "coral", "ara"), "softer": ("spruce", "ballad", "sal"), "calmer": ("spruce", "sage", "sal"),
     "more energetic": ("juniper", "verse", "eve"), "more upbeat": ("juniper", "verse", "eve"),
     "more direct": ("cove", "ash", "rex"), "more relaxed": ("sol", "marin", "sal"),
     "male": ("cove", "cedar", "rex"), "female": ("sol", "marin", "eve"),
     "man": ("cove", "cedar", "rex"), "woman": ("sol", "marin", "eve"),
+    "guy": ("cove", "cedar", "rex"), "dude": ("cove", "cedar", "rex"), "masculine": ("cove", "cedar", "rex"),
+    "girl": ("sol", "marin", "eve"), "lady": ("sol", "marin", "eve"), "feminine": ("sol", "marin", "eve"),
 }
+# "Yeah, man, ..." is not a voice request: these count only right before "voice" ("a guy's voice", "a male voice").
+GENDER = {"male", "female", "man", "woman", "guy", "dude", "masculine", "girl", "lady", "feminine"}
+MAX_WORDS = 25  # spoken preference commands are short; a long turn that mentions voice is conversation
 ENGINES = ("gpt-live", "realtime", "grok")
 SPEEDS = {-2: "much slower", -1: "a little slower", 0: "", 1: "a little faster", 2: "much faster"}
 REALTIME_SPEED = {-2: 0.8, -1: 0.9, 0: 1.0, 1: 1.12, 2: 1.25}  # gpt-realtime audio.output.speed (0.25-1.5)
-STYLES = ("casual", "formal", "concise", "brief", "warmer", "calmer", "more energetic", "more natural",
+MAX_RULES = 8
+RULE_CHARS = 120
+NOTE_CHARS = 600  # the persona note never grows past this: no context rot
+LENGTHS = {"concise": "keep answers short: one or two sentences unless Kevin asks for more",
+           "thorough": "give fuller answers with the important details when it helps"}
+STYLES = ("casual", "formal", "warmer", "calmer", "more energetic", "more natural",
           "less robotic", "friendlier", "more serious", "playful", "quieter", "louder")
 
 _NAMES = sorted({n for v in VOICES.values() for n in v}, key=len, reverse=True)
 _NAME = r"\b(?P<name>" + "|".join(_NAMES) + r")\b"
 _DESC = r"\b(?P<desc>" + "|".join(sorted(map(re.escape, DESCRIBED), key=len, reverse=True)) + r")\b"
-_YOUR = r"(?:your|the|a|an|that|this|my|z0live'?s?|hermes'?s?)?"
+
 # Anything about lanes, tiers or other bots is not a voice preference ("drop the sol lanes", "ask pc ...").
 NOT_VOICE = re.compile(r"\b(lanes?|tiers?|preset|council|@\w+|ask\s+(?:the\s+)?\w+\s+bot)\b", re.I)
 VOICE_WORD = re.compile(r"\b(voice|sound|accent|tone)\b", re.I)
@@ -63,17 +79,39 @@ CHANGE = re.compile(r"\b(change|switch|swap|set|use|try|pick|make|give\s+me|go\s
                     r"|i'?d\s+like|let'?s\s+(?:do|try|use|go\s+with))\b", re.I)
 PREVIEW = re.compile(r"\b(preview|let\s+me\s+hear|play|demo|audition|sample\s+of)\b|\bwhat\s+(?:does|do|would)\b.{0,40}"
                      r"\bsound(?:s)?\s+like\b|\bhow\s+(?:does|do|would)\b.{0,40}\bsound\b", re.I)
-SPEED = re.compile(r"\b(?:(?:talk|speak|go|say\s+it|read)\w*\s+(?:a\s+(?:little|bit|lot)\s+|much\s+|way\s+)?(?:bit\s+)?"
+SPEED = re.compile(r"\b(?:(?:talk|talking|speak|speaking|go|say\s+it|read)\s+(?:a\s+(?:little|bit|lot)\s+|much\s+|way\s+)?(?:bit\s+)?"
                    r"(?P<dir>faster|quicker|slower|more\s+slowly|more\s+quickly)|(?P<verb>slow|speed)\s+(?:it\s+)?"
                    r"(?P<updown>down|up)(?:\s+(?:your|the|a\s+bit|a\s+little)?\s*(?:talking|speech|speaking|pace|voice))?"
                    r"|(?P<normal>normal|regular|usual)\s+(?:speed|pace))\b", re.I)
 STYLE = re.compile(r"\b(?:sound|be|talk|speak|keep\s+it)\b.{0,20}?\b(?P<style>" + "|".join(map(re.escape, STYLES)) + r")\b", re.I)
-CLIP = re.compile(r"\b(clip|sample|recording|voice\s*memo|voice\s*note|audio\s+file|my\s+voice|clone|cloning|sound\s+like\s+me)\b",
+CLIP = re.compile(r"\b(?:use|try|switch\s+to|go\s+with|play\s+with|load)\b.{0,25}\b(?:clip|sample|recording|voice\s*memo"
+                  r"|voice\s*note|audio\s+file|my\s+voice)\b|\b(?:clone|copy)\s+my\s+voice\b|\bsound\s+like\s+(?:me|the\s+clip|my)\b",
                   re.I)
-RESET = re.compile(r"\b(?:reset|go\s+back\s+to|back\s+to|restore|default)\b.{0,30}\b(?:voice|normal|default|usual|original)\b"
-                   r"|\b(?:normal|default|usual|original|old)\s+voice\b", re.I)
+RESET = re.compile(r"\b(?:reset|go\s+back\s+to|back\s+to|restore)\b.{0,30}\bvoice\b"
+                   r"|\buse\b.{0,20}\b(?:default|normal|usual|original|old) voice\b", re.I)
+NEGATED_CHANGE = re.compile(r"\b(?:don'?t|do not|never)\s+(?:change|switch|swap|set|use|try|reset|preview|talk|speak)\b", re.I)
 QUERY = re.compile(r"\bwhat\s+voice\b|\bwhich\s+voice\b.{0,30}\b(?:using|on|is\s+this)\b|\bwhat\s+voices\b"
                    r"|\b(?:list|which|what)\b.{0,20}\bvoices?\b.{0,20}\b(?:available|options|can\s+you|do\s+you\s+have)\b", re.I)
+# Kevin describing the feature, not using it: "let's say I want you to talk faster", "like if I say ...".
+HYPOTHETICAL = re.compile(r"\b(?:let'?s\s+say|for\s+example|like\s+if|if\s+i\s+(?:say|want|ask|mention)|should\s+be\s+able"
+                          r"|so\s+that|imagine|what\s+if|would\s+it|could\s+we\s+get|can\s+we\s+get|is\s+it\s+possible)\b", re.I)
+# A standing length preference. "be concise", "talk less", "shorter answers" are one on their own; "say more about
+# that" or "explain more" asks about this answer, so those count only with a standing marker (PERSIST).
+LENGTH = re.compile(r"\b(?:(?P<less>talk\s+less|say\s+less|be\s+(?:more\s+)?(?:concise|brief|short(?:er)?)"
+                    r"|shorter\s+answers|less\s+wordy|stop\s+rambling)"
+                    r"|(?P<more>be\s+(?:more\s+)?(?:thorough|detailed)|longer\s+answers|fuller\s+answers))\b", re.I)
+LENGTH_WEAK = re.compile(r"\b(?:(?P<less>keep\s+it\s+(?:short|brief)|less\s+detail|get\s+to\s+the\s+point|too\s+long)"
+                         r"|(?P<more>talk\s+(?:a\s+lot\s+)?more|say\s+more|more\s+detail(?:s|ed)?|explain\s+more|talk\s+a\s+lot))\b"
+                         r"(?!\s+(?:slower|faster|quicker|more\s+slowly|slowly|quickly))", re.I)
+RULE = re.compile(r"\b(?P<neg>never|stop|quit|no\s+more|don'?t|do\s+not)\s+(?P<rule>(?:ever\s+)?"
+                  r"(?:read(?:ing)?|say(?:ing)?|spell(?:ing)?|mention(?:ing)?|list(?:ing)?|repeat(?:ing)?|narrat\w*|"
+                  r"tell(?:ing)?\s+me|call(?:ing)?\s+me|ask(?:ing)?\s+me|apologiz\w*|thank(?:ing)?\s+me)\b.{2,160})", re.I)
+PERSIST = re.compile(r"\b(?:to\s+me|out\s+loud|aloud|anymore|any\s+more|ever|going\s+forward|from\s+now\s+on|in\s+the\s+future"
+                     r"|useless|annoying|on\s+calls?|every\s+time|always|in\s+general|generally|by\s+default)\b", re.I)
+STANDING = re.compile(r"\b(?:going\s+forward|from\s+now\s+on|in\s+the\s+future|always|in\s+general|generally|by\s+default"
+                      r"|every\s+time|on\s+calls?|anymore)\b", re.I)
+UNDO = re.compile(r"\b(?:undo|revert|take\s+back)\b.{0,25}\b(?:voice|voice\s+change|preference)\b"
+                  r"|\bforget\b.{0,20}\b(?:voice\s+)?(?:rules?|preferences?)\b", re.I)
 GENERIC = re.compile(r"\b(?:change|switch|swap|new|different|another)\b.{0,20}\bvoice\b"
                      r"|\bvoice\b.{0,12}\b(?:change|switch)\b", re.I)
 
@@ -81,14 +119,23 @@ GENERIC = re.compile(r"\b(?:change|switch|swap|new|different|another)\b.{0,20}\b
 def command(text: str) -> dict | None:
     """Kevin's words -> one voice-preference command, or None when the words are not about the voice.
 
-    kinds: set (voice and/or speed/style), preview, clip, reset, query, choose (wants a change, named nothing).
+    kinds: set (voice, speed, style, length, rule), preview, clip, reset, undo, query, choose (wants a change,
+    named nothing). Hypotheticals ("let's say I want you to talk faster") are not commands.
     """
-    t = " ".join(str(text or "").split())[:500]
-    if not t or NOT_VOICE.search(t):
+    if not isinstance(text, str) or len(text) > 300:
+        return None
+    t = " ".join(text.split()).replace("\u2019", "'")
+    if not t or NOT_VOICE.search(t) or HYPOTHETICAL.search(t) or NEGATED_CHANGE.search(t) or len(t.split()) > MAX_WORDS:
         return None
     low = t.lower()
+    if re.fullmatch(r"preview(?: it)?(?: please)?[.!?]?", low):
+        return {"kind": "preview", "name": None, "desc": None, "pending": True}
+    if UNDO.search(low):
+        return {"kind": "undo"}
     name = re.search(_NAME, low)
     desc = re.search(_DESC, low)
+    if desc and desc.group("desc") in GENDER and not re.match(r"(?:'s)?\s+(?:sounding\s+)?voice\b", low[desc.end():]):
+        desc = None
     voiceish = bool(VOICE_WORD.search(low))
     if PREVIEW.search(low) and (name or desc or voiceish):
         if name or desc:
@@ -96,12 +143,11 @@ def command(text: str) -> dict | None:
                     "desc": desc.group("desc") if desc else None}
         if re.search(r"\b(?:new|that|the)\s+voice\b|\bit\b", low):
             return {"kind": "preview", "name": None, "desc": None, "pending": True}
-    if CLIP.search(low) and (CHANGE.search(low) or voiceish or "sound like" in low):
-        if not re.search(r"\b(?:record(?:ing)?\s+(?:the|this)\s+call|call\s+recording)\b", low):
-            return {"kind": "clip"}
+    if CLIP.search(low) and not re.search(r"\b(?:record(?:ing)?\s+(?:the|this)\s+call|call\s+recording)\b", low):
+        return {"kind": "clip"}
     if voiceish and QUERY.search(low):
         return {"kind": "query"}
-    if RESET.search(low) and (voiceish or SPEED.search(low)):
+    if RESET.search(low) and not name and not desc:
         return {"kind": "reset"}
     cmd: dict = {"kind": "set"}
     if name and (voiceish or CHANGE.search(low)) and not re.search(r"\b(?:sol|grok)\s+(?:lane|model|6)", low):
@@ -116,6 +162,8 @@ def command(text: str) -> dict | None:
     elif desc and "name" not in cmd and voiceish:
         cmd["desc"] = desc.group("desc")
     sp = SPEED.search(low)
+    if sp and sp.group("verb") and len(t.split()) > 6 and not re.search(r"\b(?:talk|speak|speech|pace|voice)", low):
+        sp = None  # "spin up servers to speed up": only a short "slow down" or one about talking is about pace
     if sp:
         if sp.group("normal"):
             cmd["speed"] = "normal"
@@ -123,6 +171,19 @@ def command(text: str) -> dict | None:
             faster = bool(re.search(r"faster|quicker|quickly", sp.group("dir") or "")) or (sp.group("updown") or "") == "up"
             big = bool(re.search(r"\b(?:a\s+lot|much|way)\b", low))
             cmd["speed"] = (2 if big else 1) * (1 if faster else -1)
+    ln = LENGTH.search(low) or (STANDING.search(low) and LENGTH_WEAK.search(low))
+    if ln:
+        cmd["length"] = "concise" if ln.group("less") else "thorough"
+    ru = RULE.search(t)
+    if ru and (ru.group("neg").lower() in ("never", "stop", "quit", "no more") or PERSIST.search(ru.group("rule"))):
+        rule = re.split(r"\b(?:because|since|cause|it's|that's)\b|[.;!?]", ru.group("rule"))[0].strip(" ,")
+        neg = "never" if ru.group("neg").lower() == "never" else "don't"
+        head, _, rest = rule.partition(" ")
+        if head.lower().endswith("ing"):  # "stop saying on it" -> "don't say on it"
+            base = {"apologizing": "apologize", "narrating": "narrate"}.get(head.lower(), head[:-3])
+            rule = (base + " " + rest).strip()
+        if len(rule.split()) >= 2:
+            cmd["rule"] = f"{neg} {rule}"[:RULE_CHARS]
     st = STYLE.search(low)
     if st and not (desc and st.group("style") == desc.group("desc") and "desc" in cmd):
         cmd["style"] = st.group("style")
@@ -144,19 +205,30 @@ def load(path: Path | None = None) -> dict:
 
 
 def primary(path: Path | None = None) -> dict:
-    value = load(path).get("primary")
+    return as_dict(load(path).get("primary"))
+
+
+def as_dict(value) -> dict:
     return value if isinstance(value, dict) else {}
+
+
+def list_value(value) -> list:
+    return value if isinstance(value, list) else []
 
 
 def voice(engine: str, path: Path | None = None) -> str:
     """The voice the next session on this engine starts with (validated; the default when unset or invalid)."""
-    chosen = (primary(path).get("voices") or {}).get(engine)
+    chosen = as_dict(primary(path).get("voices")).get(engine)
     return chosen if isinstance(chosen, str) and chosen in VOICES.get(engine, {}) else DEFAULTS.get(engine, "")
 
 
 def speed_level(path: Path | None = None) -> int:
-    level = primary(path).get("speed", 0)
-    return level if isinstance(level, int) and level in SPEEDS else 0
+    return _speed(primary(path))
+
+
+def _speed(pref: dict) -> int:
+    level = pref.get("speed", 0)
+    return level if type(level) is int and level in SPEEDS else 0
 
 
 def realtime_speed(path: Path | None = None) -> float:
@@ -167,33 +239,55 @@ def persona_note(path: Path | None = None) -> str:
     """Delivery preferences for the persona; empty when Kevin set none."""
     pref = primary(path)
     parts = []
-    if SPEEDS[speed_level(path)]:
-        parts.append(f"speak {SPEEDS[speed_level(path)]} than your default pace")
-    styles = [s for s in pref.get("style") or [] if isinstance(s, str) and s in STYLES][-3:]
+    if SPEEDS[_speed(pref)]:
+        parts.append(f"speak {SPEEDS[_speed(pref)]} than your default pace")
+    styles = [s for s in list_value(pref.get("style")) if s in STYLES][-3:]
     if styles:
         parts.append("sound " + ", ".join(styles))
+    length = pref.get("length")
+    if isinstance(length, str) and length in LENGTHS:
+        parts.append(LENGTHS[length])
+    parts += [r for r in list_value(pref.get("rules")) if isinstance(r, str)][-MAX_RULES:][::-1]
     if not parts:
         return ""
-    return "Kevin's voice preferences for this call: " + "; ".join(parts) + "."
+    return ("Kevin's standing voice preferences (he set these by voice; follow them): " + "; ".join(parts) + ".")[:NOTE_CHARS]
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        tmp = Path(out.name)
+        try:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def save(update, *, path: Path | None = None, now: float | None = None) -> dict:
-    """Back up voices.json, then merge `update(old) -> new` and write atomically. Returns the new document."""
+    """Serialize writers, back up the exact previous bytes, then atomically replace the config."""
     path = Path(path or os.environ.get("Z0LIVE_VOICES_FILE") or FILE)
     path.parent.mkdir(parents=True, exist_ok=True)
-    old = load(path)
-    new = update(json.loads(json.dumps(old)))
-    if path.exists():
-        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now or time.time()))
-        backup = path.with_name(f"{path.name}.bak-{stamp}-prefs")
-        if not backup.exists():
-            shutil.copy2(path, backup)
+    with path.with_name(path.name + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        old = load(path)
+        new = update(old)
+        if new is None:
+            return old
+        if path.exists():
+            stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime(time.time() if now is None else now))
+            seqs = (p.name.rsplit("-", 2)[1] for p in path.parent.glob(f"{path.name}.bak-{stamp}-[0-9]*-prefs"))
+            seq = max((int(s) for s in seqs if s.isdecimal()), default=-1) + 1
+            backup = path.with_name(f"{path.name}.bak-{stamp}-{seq:06d}-prefs")
+            _atomic_write(backup, path.read_bytes())
+        _atomic_write(path, (json.dumps(new, indent=1) + "\n").encode())
         backups = sorted(path.parent.glob(path.name + ".bak-*-prefs"))
         for stale in backups[:-KEEP_BACKUPS]:
-            stale.unlink(missing_ok=True)
-    tmp = path.with_suffix(".tmp-prefs")
-    tmp.write_text(json.dumps(new, indent=1) + "\n")
-    tmp.replace(path)  # atomic: the adapter reads this file at every call start
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass  # retention must not turn a successful save into a failure receipt
     return new
 
 
@@ -244,13 +338,13 @@ def apply(text: str, engine: str = "gpt-live", *, by: str = "voice", path: Path 
     if kind == "query":
         note = persona_note(path)
         return {"ok": True, "kind": kind, "voice": current,
-                "say": f"I'm on {current.capitalize()}. Other voices: {options(engine)}."
+                "say": f"Next call uses {current.capitalize()}. Available voices: {options(engine)}."
                        + (f" {note.split(': ', 1)[1].capitalize()}" if note else "")}
     if kind == "choose":
         return {"ok": True, "kind": kind, "voice": current,
                 "say": f"Sure. Pick one: {options(engine)}. Or say deeper, brighter, calmer or warmer."}
     if kind == "preview":
-        target = pick(cmd, engine) if not cmd.get("pending") else ((primary(path).get("voices") or {}).get(engine) or current)
+        target = current if cmd.get("pending") else pick(cmd, engine)
         if not target:
             return {"ok": False, "kind": kind, "error": "unknown voice for engine",
                     "say": f"{(cmd.get('name') or 'That').capitalize()} isn't a voice on this engine. Try {options(engine)}."}
@@ -258,32 +352,57 @@ def apply(text: str, engine: str = "gpt-live", *, by: str = "voice", path: Path 
                 "preview": {"engine": engine, "voice": target, "sentence": preview_sentence(target)},
                 "say": f"Here's {target.capitalize()}."}
     stamp = now or time.time()
-    said = " ".join(str(text or "").split())[:300]
+    said = text
+
+    def record(doc, changed):
+        pref = as_dict(doc.get("primary"))
+        doc["primary"] = pref
+        history = list_value(pref.get("history"))
+        pref["history"] = (history + [{"at": stamp, "said": said, "by": by, "changed": changed}])[-HISTORY:]
+        pref["updated"] = stamp
+        return pref
 
     if kind == "clip":
-        def update(doc):
-            pref = doc.setdefault("primary", {})
+        def set_clip(doc):
+            pref = record(doc, {"clip": "requested"})
             pref["clip"] = {"requested": said, "at": stamp, "status": "pending: no voice-cloning engine wired"}
-            pref.setdefault("history", []).append({"at": stamp, "said": said, "by": by, "changed": {"clip": "requested"}})
-            pref["history"] = pref["history"][-HISTORY:]
-            pref["updated"] = stamp
             return doc
-        save(update, path=path, now=stamp)
+        save(set_clip, path=path, now=stamp)
         return {"ok": False, "kind": kind, "voice": current, "saved": True,
                 "say": (f"I saved that you want the voice from your clip. Cloning isn't wired into calls yet, so calls "
                         f"stay on {current.capitalize()} until it is.")}
 
+    if kind == "undo":
+        target = Path(path or os.environ.get("Z0LIVE_VOICES_FILE") or FILE)
+        restored = None
+
+        def restore_prior(doc):
+            nonlocal restored
+            current_pref = as_dict(doc.get("primary"))
+            for path_ in sorted(target.parent.glob(target.name + ".bak-*-prefs"), reverse=True):
+                before = primary(path_)
+                if before != current_pref:
+                    restored = before
+                    doc["primary"] = before
+                    record(doc, {"undo": True})
+                    return doc
+            return None
+        save(restore_prior, path=target, now=stamp)
+        if restored is None:
+            return {"ok": False, "kind": kind, "voice": current, "say": "There's no earlier voice setting to go back to."}
+        back = voice(engine, path)
+        return {"ok": True, "kind": kind, "voice": back, "say": f"Undone. Next call uses {back.capitalize()}."}
+
     if kind == "reset":
-        def update(doc):
-            pref = doc.setdefault("primary", {})
+        def reset(doc):
+            pref = record(doc, {"reset": True})
             pref.pop("voices", None)
             pref.pop("speed", None)
             pref.pop("style", None)
-            pref.setdefault("history", []).append({"at": stamp, "said": said, "by": by, "changed": {"reset": True}})
-            pref["history"] = pref["history"][-HISTORY:]
-            pref["updated"] = stamp
+            pref.pop("length", None)
+            pref.pop("rules", None)
             return doc
-        save(update, path=path, now=stamp)
+        save(reset, path=path, now=stamp)
         return {"ok": True, "kind": kind, "voice": DEFAULTS[engine],
                 "say": f"Back to normal. Next call uses {DEFAULTS[engine].capitalize()} at the usual pace."}
 
@@ -299,28 +418,37 @@ def apply(text: str, engine: str = "gpt-live", *, by: str = "voice", path: Path 
             return {"ok": False, "kind": kind, "error": "unknown voice for engine",
                     "say": f"{str(cmd.get('name')).capitalize()} isn't a voice on this engine. Try {options(engine)}."}
         changed["voices"] = voices
-    level = speed_level(path)
-    if "speed" in cmd:
-        level = 0 if cmd["speed"] == "normal" else max(-2, min(2, level + cmd["speed"]))
-        changed["speed"] = level
+
     if "style" in cmd:
         changed["style"] = cmd["style"]
+    if "length" in cmd:
+        changed["length"] = cmd["length"]
+    if "rule" in cmd:
+        changed["rule"] = cmd["rule"]
 
     def update(doc):
-        pref = doc.setdefault("primary", {})
+        if "speed" in cmd:
+            level = _speed(as_dict(doc.get("primary")))
+            changed["speed"] = 0 if cmd["speed"] == "normal" else max(-2, min(2, level + cmd["speed"]))
+        pref = record(doc, changed)
         if voices:
-            pref["voices"] = {**(pref.get("voices") if isinstance(pref.get("voices"), dict) else {}), **voices}
+            pref["voices"] = {**as_dict(pref.get("voices")), **voices}
         if "speed" in changed:
-            if level:
-                pref["speed"] = level
+            if changed["speed"]:
+                pref["speed"] = changed["speed"]
             else:
                 pref.pop("speed", None)
         if "style" in changed:
-            styles = [s for s in pref.get("style") or [] if s != changed["style"]]
+            styles = [s for s in list_value(pref.get("style")) if s in STYLES and s != changed["style"]]
             pref["style"] = (styles + [changed["style"]])[-3:]
-        pref.setdefault("history", []).append({"at": stamp, "said": said, "by": by, "changed": changed})
-        pref["history"] = pref["history"][-HISTORY:]
-        pref["updated"] = stamp
+        if "length" in changed:
+            pref["length"] = changed["length"]
+        if "rule" in changed:
+            key = re.sub(r"\W+", " ", changed["rule"].lower()).strip()
+            rules = [r for r in list_value(pref.get("rules"))
+                     if isinstance(r, str) and re.sub(r"\W+", " ", r.lower()).strip() != key]
+            pref["rules"] = (rules + [changed["rule"]])[-MAX_RULES:]
+
         return doc
     save(update, path=path, now=stamp)
 
@@ -328,20 +456,30 @@ def apply(text: str, engine: str = "gpt-live", *, by: str = "voice", path: Path 
     if voices:
         parts.append(f"Next call uses {_say_voice(engine, voices[engine])}.")
     if "speed" in changed:
-        parts.append("Next call I'll talk at the usual pace." if not level else f"Next call I'll talk {SPEEDS[level]}.")
+        level = changed["speed"]
+        parts.append("Saved my usual pace for next call." if not level else f"Next call I'll talk {SPEEDS[level]}.")
     if "style" in changed:
         parts.append(f"Next call I'll sound {changed['style']}.")
+    if "length" in changed:
+        parts.append("Saved shorter answers for next call." if changed["length"] == "concise"
+                     else "Saved fuller answers for next call.")
+    if "rule" in changed:
+        parts.append(f"Saved: {changed['rule']}.")
     guest = load(path).get("guest")
     if voices and isinstance(guest, dict) and guest.get("voice") == voices.get("gpt-live") and engine == "gpt-live":
         parts.append(f"Heads up: your guest also uses {voices['gpt-live'].capitalize()}.")
-    if voices:
+    if voices and engine == "gpt-live":
         parts.append("Want to hear it? Say preview.")
-    return {"ok": True, "kind": kind, "voice": voices.get(engine, current), "changed": changed, "say": " ".join(parts)}
+    # Speed, style, length and rules can start now as a note to the live session; a new voice cannot (next call).
+    now_note = persona_note(path) if any(k in changed for k in ("speed", "style", "length", "rule")) else ""
+    return {"ok": True, "kind": kind, "voice": voices.get(engine, current), "changed": changed, "say": " ".join(parts),
+            **({"note": now_note} if now_note else {})}
 
 
 def preview_sentence(name: str) -> str:
-    return f"Hi Kevin, this is {name.capitalize()}. If you like how I sound, I'll be your voice from the next call."
+    return f"Hi Kevin, this is {name.capitalize()}, and this is how I sound on a call."
 
 
 def preview_file(engine: str, name: str) -> Path:
-    return PREVIEW_DIR / f"{engine}-{name}.wav"
+    directory = Path(os.environ.get("Z0LIVE_VOICE_PREVIEWS") or PREVIEW_DIR)
+    return directory / f"{engine}-{name}-v2.wav"

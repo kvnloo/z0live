@@ -48,6 +48,8 @@ import ledger as request_ledger  # noqa: E402 - sibling module (the request ledg
 import ask_bot  # noqa: E402 - sibling module ("ask @pc to ...": another bot profile answers, outside the agent sandbox)
 import live_status  # noqa: E402 - sibling module (status answers and the proof gate, from the live records)
 import voice_approvals  # noqa: E402 - sibling module (N230: Hermes approval prompts spoken on the call, pass-phrase answers)
+import voice_prefs  # noqa: E402 - sibling module (voice, pace and delivery rules Kevin sets by talking)
+import voice_preview  # noqa: E402 - sibling module (one sentence in a candidate voice, played into the call)
 import guest_voice  # noqa: E402
 import answer_delivery  # noqa: E402 - sibling module (what each voice has actually said)
 from subscription_leg import Speaker, SubscriptionLeg  # noqa: E402
@@ -257,6 +259,8 @@ answering as soon as the user is clearly done; do not wait for a long silence. L
 and stop immediately when interrupted. Handle greetings and ordinary small talk yourself.
 You have no tools. For facts, lookups or actions, delegate the complete request to the client.
 Kevin's Hermes chat runs on his PC with adb to his phone: it can screenshot and read his screen, watch logs and run commands. Never say you can't see his screen or aren't connected to the call. "Look at my screen" is a delegation, not a refusal.
+Changing your voice, how fast or how much you talk, or what you should never say aloud is an action too:
+delegate his exact words ("use a deeper voice", "talk faster", "don't read ID numbers to me").
 The client is the user's existing Hermes chat with its chosen model, tools and approvals.
 When you delegate, say at most a short neutral line such as "Let me check." The request may
 already be running, may wait in line or may be refused, so never promise new work, say you are
@@ -878,8 +882,12 @@ class AudioBridge(MediaStreamTrack):
                 call.input_loud_at = time.monotonic()
             if prior_on is None and self.level.on is not None:
                 call.trace.begin_turn(self.level.on - call.output_loud_at <= OUTPUT_FRAME_GRACE)
+                if preview := getattr(call, "preview", None):
+                    preview.cancel()
         if self.direction == "output" and call.duplex:
             frame = call.duplex.output(frame)
+        if self.direction == "output" and (preview := getattr(call, "preview", None)):
+            frame = preview.overlay(frame)
         if self.direction == "input" and not call.heard_user and self.level.on is not None and not call.muted:
             call.heard_user = True
             call.trace("output.gate_open", gated_frames=call.counts["output_gated"])
@@ -1654,6 +1662,9 @@ class Call:
         if self.engine not in ("gpt-live", "grok"):  # on_device (STT -> model -> TTS) is not built yet
             self.trace("engine.unavailable", wanted=self.engine, using="gpt-live")
             self.engine = "gpt-live"
+        # The voice is fixed per call (a session cannot change it; renewals keep it): Kevin's saved choice or sol.
+        self.primary_voice = voice_prefs.voice("gpt-live")
+        self.preview = None  # voice_preview.PreviewOverlay on the phone's output, once the primary audio is attached
         self.leg = grok_leg.GrokLeg(self, PERSONA) if self.engine == "grok" else None
         self.passthru = passthru.Passthru(self) if passthru.enabled() else None
         self.guest_config = guest_voice.configured() if self.engine == "gpt-live" else None
@@ -1726,6 +1737,7 @@ class Call:
         source = self.primary_audio
         if isinstance(self.guest, guest_voice.GuestVoice):
             source = guest_voice.FloorSwitch(source, self.guest)
+        self.preview = voice_preview.PreviewOverlay(source, self.trace)
         self.mobile.addTrack(AudioBridge(source, self, "output"))
 
     def spawn(self, coro):
@@ -1875,7 +1887,7 @@ class Call:
             else:
                 if not any(t.kind == "audio" for t in self.provider.getTransceivers()):
                     raise ValueError("An audio track is required")
-                await start_subscription(self.manager.http, self.provider, PERSONA, "sol", self.trace)
+                await start_subscription(self.manager.http, self.provider, PERSONA, self.primary_voice, self.trace)
             answer = await self.mobile.createAnswer()
             await self.mobile.setLocalDescription(answer)
             context = self.read_history(history)
@@ -1891,6 +1903,9 @@ class Call:
             if self.guest:
                 self.spawn(self.start_guest(brief))
             persona = PERSONA + ("\n" + guest_voice.PRIMARY_NOTE if isinstance(self.guest, guest_voice.GuestVoice) else "")
+            if prefs_note := voice_prefs.persona_note():  # pace, length and "don't read ID numbers" rules Kevin saved
+                persona += "\n" + prefs_note
+                self.trace("voice.prefs", voice=self.primary_voice, note=prefs_note[:600])
             self.opening_context = self.brief_events(persona + "\n" + brief, channel)
             for event in self.opening_context:
                 self.send(event, True, turn_id=0)
@@ -2060,6 +2075,8 @@ class Call:
             return
         # Before delegation.start: the TV conductor turns every delegation.start into worker lanes.
         if self.lane_command(did, request):  # "add two opus lanes": the layout changes here, Hermes never runs
+            return
+        if self.voice_command(did, request):  # "switch to a deeper voice", "talk faster": saved here, no Hermes run
             return
         if self.bot_ask(did, request):  # "ask @pc to list the drive": pc answers, tek's agent never runs
             return
@@ -2285,6 +2302,68 @@ class Call:
         if not self.closed:
             self.speak_for(did, result.get("say") or "")
         return True
+
+    def voice_command(self, did, request):
+        """A spoken voice preference ("use a deeper voice", "talk faster", "be concise", "don't read ID numbers to
+        me", "let me hear Cove") is saved to voices.json and its receipt spoken. A new voice starts on the next call
+        (a session cannot change voice); pace, length and rules also start now as a note to this session. A preview
+        plays one sentence in the candidate voice once the receipt line is done. One utterance applies once: the
+        same words within 20 s are swallowed. True when the request was a voice preference."""
+        user = str(self.protocol.turn_text.get("user") or "") if hasattr(self.protocol, "turn_text") else ""
+        # Kevin's own words back up a paraphrased request only when the request itself is about the voice.
+        about = re.search(r"\b(voice|faster|slower|pace|concise|thorough|preview)\b", request or "", re.I)
+        text = next((t for t in (request, user if about else "") if voice_prefs.command(t)), None)
+        if not text:
+            return False
+        cmd, now = voice_prefs.command(text), time.monotonic()
+        key = json.dumps(cmd, sort_keys=True)
+        recent = self.__dict__.setdefault("voice_done", {})
+        if cmd["kind"] not in ("query", "preview") and now - recent.get(key, -99) < 20:
+            self.trace("voice.prefs_repeat", did=did, cmd=cmd)
+            return True
+        recent[key] = now
+        engine = "grok" if self.leg else "gpt-live"
+        try:
+            result = voice_prefs.apply(text, engine, by="voice:" + self.id[-8:], cmd=cmd) or {}
+        except (OSError, ValueError) as exc:
+            result = {"ok": False, "say": "I couldn't save that voice setting.", "error": type(exc).__name__}
+        self.counts["voice_prefs_" + cmd["kind"]] += 1
+        self.trace("voice.prefs_command", did=did, request=(request or "")[:300], cmd=cmd, ok=result.get("ok"),
+                   say=result.get("say", "")[:300], error=result.get("error"))
+        if self.closed:
+            return True
+        if result.get("preview") and engine != "gpt-live":
+            self.speak_for(did, "Voice samples are only available on GPT-Live calls right now.")
+            return True
+        self.speak_for(did, result.get("say") or "")
+        if result.get("note"):
+            self.note(result["note"])
+        if result.get("preview"):
+            self.spawn(self.play_preview(result["preview"]["voice"], did))
+        return True
+
+    async def play_preview(self, voice, did):
+        """Render (or reuse) the candidate voice's sentence and play it once the primary has finished its line."""
+        began = time.monotonic()
+        self.preview_request = token = object()
+        try:
+            path = await voice_preview.ensure(self.manager.http, start_subscription, voice,
+                                              trace=lambda ev, **d: self.trace("voice.preview." + ev, **d))
+            pcm = await asyncio.to_thread(voice_preview.read_wav, path)
+        except Exception as exc:  # a failed preview must never hurt the call
+            self.trace("voice.preview_failed", voice=voice, error=type(exc).__name__)
+            if not self.closed and self.preview_request is token:
+                self.speak_for(None, f"I couldn't play the {voice.capitalize()} sample. Your voice setting is unchanged.")
+            return
+        deadline = time.monotonic() + 10
+        while not self.closed and self.preview_request is token and time.monotonic() < deadline:
+            now = time.monotonic()
+            if self.preview and now - max(began, self.output_loud_at, self.input_loud_at) >= 0.8 and not (
+                    self.protocol.assistant_open or (self.microphone and self.microphone[1].level.on is not None)):
+                self.preview.play(pcm)
+                self.trace("voice.preview", did=did, voice=voice, ready_s=round(now - began, 2))
+                return
+            await asyncio.sleep(0.1)
 
     def bot_ask(self, did, request):
         """A spoken "ask @pc to list the drive" / "ask the PC bot ..." goes straight to that profile's own Hermes host
@@ -3166,7 +3245,7 @@ class Call:
         try:
             candidate.attach(self.subscribe_mic())
             await start_subscription(self.manager.http, candidate.peer, guest.persona if guest else PERSONA,
-                                     guest.config.voice if guest else "sol", trace)
+                                     guest.config.voice if guest else self.primary_voice, trace)
             await candidate.ready.wait()
             # Prefer a quiet boundary. A job that outlasts the deadline can still enqueue its answer.
             while time.monotonic() < deadline - 2 and not owner.closed and (
@@ -3313,7 +3392,7 @@ async def status(request):
         ready, reason = False, str(exc)
     LOG.info("mobile voice readiness available=%s", ready)
     return web.json_response({"ok": True, "mode": "gpt-live", "available": ready,
-                              "reason": reason, "model": MODEL, "voice": "sol"})
+                              "reason": reason, "model": MODEL, "voice": voice_prefs.voice("gpt-live")})
 
 
 async def session(request):

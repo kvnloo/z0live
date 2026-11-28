@@ -31,6 +31,17 @@ from call_trace import context_sent
 LOG = logging.getLogger("hermes.mobile.grok")
 URL = os.environ.get("GROK_VOICE_URL", "wss://api.x.ai/v1/realtime?model=grok-voice-latest")
 VOICE = os.environ.get("GROK_VOICE", "eve")
+
+
+def voice() -> str:
+    """GROK_VOICE when set, else the voice Kevin chose by talking (voice_prefs), else eve."""
+    if os.environ.get("GROK_VOICE"):
+        return VOICE
+    try:
+        import voice_prefs
+        return voice_prefs.voice("grok")
+    except Exception:  # the leg must start even if the prefs file is unreadable
+        return VOICE
 RATE_IN, RATE_OUT, FRAME = 24000, 48000, 960  # Grok PCM rate; phone rate; 20 ms at 48 kHz
 SECRET_SCRIPT = Path(__file__).with_name("xai_secret.py")
 HERMES_BIN = os.environ.get("HERMES_BIN") or shutil.which("hermes") or str(Path.home() / ".hermes/hermes-agent/.hermes/bin/hermes")
@@ -113,7 +124,7 @@ class GrokLeg:
         self.ws = await self.call.manager.http.ws_connect(URL, headers={"Authorization": f"Bearer {secret}"},
                                                           max_msg_size=4 * 1024 * 1024, heartbeat=20)
         await self.raw({"type": "session.update", "session": {
-            "voice": VOICE, "instructions": self.persona, "turn_detection": {"type": "server_vad"}, "tools": [TOOL],
+            "voice": voice(), "instructions": self.persona, "turn_detection": {"type": "server_vad"}, "tools": [TOOL],
             "audio": {"input": {"format": {"type": "audio/pcm", "rate": RATE_IN}},
                       "output": {"format": {"type": "audio/pcm", "rate": RATE_IN}}}}})
         self.tasks.append(asyncio.create_task(self.reader()))

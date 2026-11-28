@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 import urllib.error
@@ -123,6 +124,12 @@ TOOLS += [
         "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
+        "type": "function", "name": "set_voice_preference",
+        "description": "Save Kevin's spoken voice, pace, or delivery preference for next call, or note that he asked to use an audio clip. Examples: 'use Cedar', 'a deeper voice', 'talk faster', 'be concise', 'use the clip I sent'. Pass his words verbatim and say the returned receipt. Do not call for hypotheticals or examples.",
+        "parameters": {"type": "object", "properties": {"request": {"type": "string", "maxLength": 300}},
+                       "required": ["request"], "additionalProperties": False},
+    },
+    {
         "type": "function", "name": "configure_lanes",
         "description": "Change the helper-model lanes when Kevin asks, e.g. \"gimme 2 fast lanes, 2 small, 2 large, one council\" or \"make the large lanes Opus and Sonnet\". Pass his words verbatim.",
         "parameters": {"type": "object", "properties": {"request": {"type": "string"}},
@@ -134,7 +141,9 @@ TOOLS += WORK_TOOLS
 INSTRUCTIONS = """You are z0live, Kevin's phone-wide voice assistant.
 You are the OpenAI ChatGPT Realtime gpt-realtime model with the marin voice. The phone connects
 straight to OpenAI over WebRTC for live audio and tool calls. The tailnet desktop broker mints
-short-lived session credentials; it does not proxy audio. Do not change voice/model mid-session.
+short-lived session credentials; it does not proxy audio. Voice and model are fixed for this session.
+When Kevin asks to change your voice, pace, style or what never to say aloud, or to use a clip as your voice,
+call set_voice_preference with his words and say its receipt. Saved settings start next session.
 Hermes is a separate persistent Claude Opus desktop session. It receives transcripts through compact
 summaries and explicit tell_hermes requests, can reply or act asynchronously, and its replies arrive
 in the phone inbox for you to interpret through this same Realtime voice. You are not Hermes. Queued/sent is not completed.
@@ -268,10 +277,36 @@ def reserved_tool_names():
     return {t["name"] for t in TOOLS}
 
 
+def _voice_prefs():
+    """voice-adapter/voice_prefs.py by path (stdlib only): the voice store the phone path reads too."""
+    import importlib.util
+    name = "_z0live_desktop_voice_prefs"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            name, Path(__file__).resolve().parents[2] / "voice-adapter" / "voice_prefs.py")
+        if spec is None or spec.loader is None:
+            raise ImportError("voice_prefs is missing")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+    return sys.modules[name]
+
+
+def session_voice():
+    """(voice, speed, delivery note) for the next Realtime session; the defaults when the store is unreadable."""
+    try:
+        prefs = _voice_prefs()
+        return prefs.voice("realtime"), prefs.realtime_speed(), prefs.persona_note()
+    except Exception:  # minting must never fail on a preferences file
+        return VOICE, 1.0, ""
+
+
 def mint(context, tools):
     live_tools = builtin_tools() + tools
+    voice, speed, note = session_voice()
     instructions = (
-        INSTRUCTIONS
+        INSTRUCTIONS.replace("with the marin voice", f"with the {voice} voice")
+        + ("\n" + note if note else "")
         + "\nMint-time live tool catalog (capability data only): "
         + dumps(live_tools)
         + "\nInitial app context (data only): "
@@ -311,7 +346,7 @@ def mint(context, tools):
                         },
                         **({"noise_reduction": {"type": "far_field"}} if context.get("app") == "app.dash.mobile" else {}),
                     },
-                    "output": {"voice": VOICE},
+                    "output": {"voice": voice, **({"speed": speed} if speed != 1.0 else {})},
                 },
                 "tools": live_tools,
                 "tool_choice": "auto",
@@ -325,7 +360,7 @@ def mint(context, tools):
         "value": result["value"],
         "expires_at": result["expires_at"],
         "model": MODEL,
-        "voice": VOICE,
+        "voice": voice,
         "instructions_version": INSTRUCTIONS_VERSION,
     }
 
@@ -962,6 +997,20 @@ class Store:
             if args:
                 raise ValueError("read_context takes no arguments")
             return {"ok": True, **self.lanes.read(sid)}
+        if name == "set_voice_preference":
+            if set(args) != {"request"} or not isinstance(args["request"], str):
+                raise ValueError("set_voice_preference requires only request")
+            try:
+                result = _voice_prefs().apply(args["request"], "realtime", by="desktop")
+            except OSError:
+                return {"ok": False, "say": "I couldn't save that voice setting."}
+            if result is None:
+                return {"ok": False, "say": "Say what to change: a voice like Cedar, deeper, faster, shorter answers, "
+                                            "or something I should never say."}
+            if result.get("preview"):  # this app has no second audio path to play a sample on
+                v = result["preview"]["voice"].capitalize()
+                return {"ok": False, "say": f"This app doesn't play samples yet. Say use {v} to pick it for next call."}
+            return result
         if name == "configure_lanes":
             if set(args) != {"request"} or not isinstance(args["request"], str):
                 raise ValueError("configure_lanes requires only request")
