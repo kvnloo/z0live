@@ -68,6 +68,7 @@ from aiortc.contrib.media import MediaRelay  # noqa: E402
 # the warm-Haiku/Groq instant lane, the Fable lanes and the core lanes relay.
 TIERS_ON = os.environ.get("Z0LIVE_TIERS", "off") == "on"
 import needs_voice  # noqa: E402 - sibling module (blockers spoken when the TV is away)
+import finding_voice  # noqa: E402 - narrates and highlights the current TV finding
 import handoff  # noqa: E402 - sibling module (call continues on z0live when the owner leaves the screen)
 import owner as owner_identity  # noqa: E402 - sibling module (who the prompts name: Z0LIVE_OWNER_NAME, default "the owner")
 import passthru  # noqa: E402 - sibling module (z0 joins the owner's other video call)
@@ -2304,6 +2305,7 @@ class Call:
             self.spawn(self.audio_health())
             if not self.multi:
                 self.spawn(needs_voice.run(self))  # blockers out loud while the TV is away (the owner 11-28)
+                self.spawn(finding_voice.run(self))  # shared TV is not authoritative in multi-caller rooms
                 self.env_sent_at, self.env_stamp = time.monotonic(), time.time()
                 self.env_dirty.set()  # first full read (TV page) at once, then every live_env.POLL_SECONDS
                 self.spawn(self.watch_environment())
