@@ -13,7 +13,7 @@ const rig = ({busyFor = 0, clip = fx.clip} = {}) => {
     req: async (path, body) => { calls.push([path, body]); return clip; },
     sid: () => fx.sid,
     busy: () => state.busy-- > 0,
-    sink: {play: (bytes, meta) => played.push({bytes, meta}), stop: () => state.stops++},
+    sink: {play: (bytes, meta) => { played.push({bytes, meta}); return 'played'; }, stop: () => state.stops++},
     wait: async () => {}, patienceMs: 1000,
   });
   return {player, played, calls, state};
@@ -38,7 +38,7 @@ test('barge-in or end stops it before it starts and after', async () => {
   r.player.stop();
   assert.equal(await pending, 'cancelled');
   assert.equal(r.played.length, 0);
-  assert.equal(r.state.stops, 1);
+  assert.equal(r.state.stops, 2);
 });
 test('a refused or failed render plays nothing', async () => {
   for (const clip of [{ok: false, say: "I couldn't render that sample."}, {ok: true}]) {

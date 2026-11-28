@@ -7,6 +7,8 @@
 
 The direct Realtime desktop client links each tool call to its response’s committed audio item and waits briefly for the matching finalized transcript. The broker uses that transcript, not the model’s wording; if the transcript is missing, no setting changes. The spoken receipt says **“Next OpenAI Realtime call…”**. It does not promise a change on native Dash calls: Dash negotiates [broker-owned Bidi](LIVE-BIDI.md) by default when offered, and that transport does not consume the shared preference file or play conversational previews. Its voice remains controlled by `Z0LIVE_LIVE_VOICE` (default Sol). The native identity route does not expose the Realtime setter, even for the native Realtime fallback. Supported direct Realtime clients need the same turn binding (`input_item_id` on the tool request, `event_id: realtime-final:<input_item_id>` and `final: true` on the corresponding `user_transcript` event).
 
+A desktop preview is confirmed only after the local audio element finishes playing. If fetching, rendering, or playback fails, the call reports that the sample couldn't play. Speaking again or ending the call cancels the preview without a late announcement.
+
 ## Voice clips: what exists and what is missing
 
 | Source | Verified prior art | Not proven |

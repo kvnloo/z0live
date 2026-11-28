@@ -227,8 +227,9 @@ class VoicePreviewTests(unittest.TestCase):
         fixture.write_text(json.dumps({"sid": sid, "tool_result": tool_result, "refusal": refusal, "clip": clip,
                                        "wav_sha256": hashlib.sha256(wav).hexdigest(), "wav_bytes": len(wav)}))
         here = Path(__file__).resolve().parent
-        done = subprocess.run(["node", "--test", str(here / "test_voice_preview_player.mjs")], capture_output=True,
-                              text=True, env={**os.environ, "Z0LIVE_PREVIEW_FIXTURE": str(fixture)})
+        done = subprocess.run(["node", "--test", str(here / "test_voice_preview_player.mjs"),
+                               str(here / "test_gesture_voice_preview.mjs")], capture_output=True,
+                              text=True, timeout=30, env={**os.environ, "Z0LIVE_PREVIEW_FIXTURE": str(fixture)})
         self.assertEqual(done.returncode, 0, done.stdout[-3000:] + done.stderr[-1500:])
         self.assertEqual(self.voices.read_bytes(), before)
 

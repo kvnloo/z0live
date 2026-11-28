@@ -26,11 +26,38 @@ const turnSource=fs.readFileSync(new URL('./realtime-voice-turn.mjs',import.meta
 await page.evaluate(turnSource.replace('export function realtimeVoiceTurn', 'globalThis.z0liveRealtimeVoiceTurn = function'));
 await page.evaluate(({base,token})=>{
  const state=document.querySelector('#state'); let pc,dc,stream,sid,muted=false,starting=false,active=false,creating=false,pending=0,continuation=false,cursor=0,timer,dead=false,userSpeaking=false,outputPlaying=false,utterance=0;
- const req=async(p,b)=>{const r=await fetch(base+p,{method:b===undefined?'GET':'POST',redirect:'error',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:b===undefined?undefined:JSON.stringify(b)});if(!r.ok)throw Error('Broker unavailable');return r.json();};
+ const req=async(p,b,signal)=>{const r=await fetch(base+p,{method:b===undefined?'GET':'POST',redirect:'error',signal,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:b===undefined?undefined:JSON.stringify(b)});if(!r.ok)throw Error('Broker unavailable');return r.json();};
  const send=x=>{if(dc?.readyState==='open')dc.send(JSON.stringify(x));};
  const event=(type,text='',data={})=>sid?req('/v1/events',[{session_id:sid,type,text,data:{event_id:crypto.randomUUID(),...data}}]).catch(()=>{}):Promise.resolve();
- const previewSink={el:null,url:null,stop(){if(this.el){this.el.pause();this.el=null;}if(this.url){URL.revokeObjectURL(this.url);this.url=null;}},play(bytes){this.stop();this.url=URL.createObjectURL(new Blob([bytes],{type:'audio/wav'}));this.el=new Audio(this.url);this.el.onended=()=>this.stop();this.el.play().catch(()=>this.stop());}};
- const preview=globalThis.z0livePreviewPlayer({req,sid:()=>sid,busy:()=>userSpeaking||outputPlaying||active||creating||pending>0||continuation,sink:previewSink});
+ const previewSink={
+  finish:null,
+  stop(){this.finish?.('cancelled');},
+  play(bytes){
+   this.stop();
+   return new Promise(resolve=>{
+    const url=URL.createObjectURL(new Blob([bytes],{type:'audio/wav'}));
+    let el, timer;
+    const finish=outcome=>{
+     if(this.finish!==finish)return;
+     this.finish=null;clearTimeout(timer);
+     if(el){el.onended=el.onerror=null;el.pause();}
+     URL.revokeObjectURL(url);resolve(outcome);
+    };
+    this.finish=finish;
+    try{
+     el=new Audio(url);
+     el.onended=()=>finish('played');
+     el.onerror=()=>finish('playback_failed');
+     timer=setTimeout(()=>finish('playback_failed'),20000);
+     el.play().catch(()=>finish('playback_failed'));
+    }catch{finish('playback_failed');}
+   });
+  },
+ };
+ const preview=globalThis.z0livePreviewPlayer({
+  req:(p,b,signal)=>req(p,b,AbortSignal.any([signal,AbortSignal.timeout(45000)])),
+  sid:()=>sid,busy:()=>userSpeaking||outputPlaying||active||creating,sink:previewSink,
+ });
  const create=()=>{if(active||creating||pending)return;creating=true;send({type:'response.create'});};
  const advance=()=>{if(continuation&&!active&&!creating&&!pending){continuation=false;create();}};
  const end=async()=>{dead=true;preview.stop();clearInterval(timer);stream?.getTracks().forEach(t=>t.stop());pc?.close();pc=dc=stream=null;const old=sid;sid=null;starting=false;active=creating=continuation=userSpeaking=outputPlaying=false;pending=0;if(old)await req('/v1/sessions/'+old+'/end',{}).catch(()=>{});state.textContent='Ready — no microphone capture';};
@@ -63,7 +90,34 @@ await page.evaluate(({base,token})=>{
     if(e.type==='output_audio_buffer.stopped'||e.type==='output_audio_buffer.cleared')outputPlaying=false;
     if(e.type==='response.function_call_arguments.done'){
      const call=sid, turn=utterance;
-     pending++;try{const args=JSON.parse(e.arguments);await event('tool_call','',{name:e.name,call_id:e.call_id,arguments:args});if(sid!==call)return;const body={session_id:call,call_id:e.call_id,arguments:args};const result=await (e.name==='set_voice_preference'?voiceTurn.apply(e,body):req('/v1/tools/'+e.name,body));if(sid!==call)return;await event('tool_result','',{name:e.name,call_id:e.call_id,success:!!result.ok});if(sid!==call)return;send({type:'conversation.item.create',item:{type:'function_call_output',call_id:e.call_id,output:JSON.stringify(result)}});continuation=true;if(turn===utterance)preview.offer(result).catch(()=>{});}catch{if(sid===call)state.textContent='Tool unavailable';}finally{if(sid===call){pending--;advance();}}
+     pending++;
+     try{
+      const args=JSON.parse(e.arguments);
+      await event('tool_call','',{name:e.name,call_id:e.call_id,arguments:args});
+      if(sid!==call)return;
+      const body={session_id:call,call_id:e.call_id,arguments:args};
+      let result=await (e.name==='set_voice_preference'?voiceTurn.apply(e,body):req('/v1/tools/'+e.name,body));
+      if(sid!==call)return;
+      const sample=e.name==='set_voice_preference'&&result.ok&&result.preview;
+      let cancelled=false;
+      if(sample){
+       // Keep this tool pending so response.done can't start the receipt over the sample.
+       const outcome=turn===utterance&&!userSpeaking?await preview.offer(result):'cancelled';
+       if(sid!==call)return;
+       cancelled=outcome==='cancelled'||turn!==utterance;
+       const voice=sample.voice;
+       const label=voice.charAt(0).toUpperCase()+voice.slice(1);
+       result={ok:outcome==='played'&&!cancelled,kind:'preview',voice,playback:cancelled?'cancelled':outcome};
+       if(!cancelled)result.say=result.ok?`I played the ${label} sample.`:`I couldn't play the ${label} sample.`;
+      }
+      // A preview's receipt must not wait on a ledger POST that can outlive this turn.
+      const ledger={name:e.name,call_id:e.call_id,success:!!result.ok};
+      if(!sample)await event('tool_result','',ledger);
+      if(sid!==call)return;
+      send({type:'conversation.item.create',item:{type:'function_call_output',call_id:e.call_id,output:JSON.stringify(result)}});
+      if(!cancelled)continuation=true;
+      if(sample)event('tool_result','',ledger);
+     }catch{if(sid===call)state.textContent='Tool unavailable';}finally{if(sid===call){pending--;advance();}}
     }
     if(e.type==='response.done'){active=false;creating=false;event('floor','',{state:'quiet'});advance();}
     if(e.type==='error'&&e.error?.code!=='response_cancel_not_active')state.textContent='Realtime error — End and retry';
