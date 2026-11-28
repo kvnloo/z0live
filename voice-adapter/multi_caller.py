@@ -172,6 +172,14 @@ def _pcm(frame) -> np.ndarray:
     return np.frombuffer(frame.planes[0], dtype=np.int16, count=frame.samples * channels)
 
 
+def _write(frame, pcm: np.ndarray) -> None:
+    """Put samples back into a frame. Decoded WebRTC frames carry a padded plane (23040 bytes for 3840 bytes of
+    20 ms stereo s16), and plane.update() takes exactly buffer_size bytes, so pad the tail with zeros."""
+    plane = frame.planes[0]
+    raw = pcm.tobytes()
+    plane.update(raw + bytes(plane.buffer_size - len(raw)))
+
+
 class Caller:
     def __init__(self, cid: str, name: str, member: str, remote: str, peer=None):
         self.id, self.name, self.member, self.remote, self.peer = cid, name, member, remote, peer
@@ -288,7 +296,10 @@ class Room:
         if skipped:
             self.skipped += skipped
             self.call.counts["caller_mix_skipped"] += skipped
-        frame.planes[0].update(mixed.tobytes())
+        try:
+            _write(frame, mixed)
+        except Exception:  # noqa: BLE001 - a failed mix passes the host's frame through; the uplink must live
+            self.call.counts["caller_mix_error"] += 1
         return frame
 
     def end_turn(self, text: str = "") -> None:

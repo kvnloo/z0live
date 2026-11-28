@@ -21,6 +21,23 @@ def frame(value, samples=960):
     return f
 
 
+def decoded_frame(value):
+    """A frame as aiortc hands it over: through a real Opus encode/decode, so its plane is padded."""
+    enc = av.CodecContext.create("libopus", "w")
+    enc.sample_rate, enc.layout, enc.format = 48000, "stereo", "s16"
+    enc.open()
+    dec = av.CodecContext.create("libopus", "r")
+    dec.sample_rate, dec.layout, dec.format = 48000, "stereo", "s16"
+    src = av.AudioFrame.from_ndarray(pcm(value).reshape(1, -1), format="s16", layout="stereo")
+    src.sample_rate = 48000
+    for _ in range(10):
+        for packet in enc.encode(src):
+            for out in dec.decode(packet):
+                last = out
+    last.planes[0].update(pcm(value).tobytes() + bytes(last.planes[0].buffer_size - 3840))  # exact samples
+    return last
+
+
 class FakeCall:
     id = "hermes-subscription-test"
 
@@ -160,6 +177,24 @@ class RoomMixTest(unittest.TestCase):
         self.assertEqual(self.call.counts["caller_mixed:guest-1"], 1)
         self.assertIn(("caller.audio.on", {"caller": "guest-1", "peak": 3000}), self.call.events)
         self.assertIn(("caller.audio.on", {"caller": "host", "peak": 1000}), self.call.events)
+
+    def test_decoded_frame_with_padded_plane(self):
+        # A WebRTC (Opus-decoded) frame's plane is padded far past its samples (23040 vs 3840 bytes); the first
+        # live two-host run died here: plane.update(<3840 bytes>) raised and ended the host's uplink.
+        decoded = decoded_frame(1000)
+        self.assertGreater(decoded.planes[0].buffer_size, 960 * 2 * 2)
+        self.guest.queue.append(pcm(3000))
+        out = self.room.mix_frame(decoded)
+        got = np.frombuffer(out.planes[0], dtype=np.int16, count=1920)
+        self.assertTrue((got == 4000).all(), got[:8])
+
+    def test_mix_failure_never_breaks_the_uplink(self):
+        f = frame(1000)
+        self.guest.queue.append(pcm(3000))
+        with mock.patch.object(mc, "_write", side_effect=RuntimeError("boom")):
+            out = self.room.mix_frame(f)
+        self.assertIs(out, f)
+        self.assertEqual(self.call.counts["caller_mix_error"], 1)
 
     def test_missing_guest_frame_passes_host_through(self):
         out = self.room.mix_frame(frame(1000))
