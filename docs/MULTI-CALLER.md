@@ -17,7 +17,7 @@ This note covers the first slice: a second (or third) person joins an open z0liv
  Ada (Studio browser) ──DTLS-SRTP──┐                      ┌── GPT-Live
                                    ├─ adapter: mix ▶ voice ┤
  Bob (groot browser) ──DTLS-SRTP──┘   reply ◀ fan-out      └── (Hermes lanes)
-        ▲                                   
+        ▲
         └──────── direct DTLS-SRTP peer link (Ada⇄Bob): people audio never touches the adapter
 ```
 
