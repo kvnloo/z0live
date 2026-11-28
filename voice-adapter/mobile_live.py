@@ -53,6 +53,7 @@ from aiortc.contrib.media import MediaRelay  # noqa: E402
 TIERS_ON = os.environ.get("Z0LIVE_TIERS", "off") == "on"
 import handoff  # noqa: E402 - sibling module (call continues on z0live when the user leaves the screen)
 import passthru  # noqa: E402 - sibling module (z0 joins the user's other video call)
+import multi_caller  # noqa: E402 - sibling module (a second caller joins the call; Z0LIVE_MULTI_CALLER)
 import turn_slots  # noqa: E402 - sibling module (a call's bounded line of Hermes runs)
 CHAT_CONTINUITY = os.environ.get("HERMES_MOBILE_VOICE_CHAT", "1") != "0"
 TTFT_MODEL = os.environ.get("VOICE_TTFT_MODEL", "qwen/qwen3.8-27b")  # Groq: ~0.2 s whole answer (11-15 probe)
@@ -1477,6 +1478,8 @@ class Call:
             self.guest = (GPTGuest(self, self.guest_config) if self.guest_config.engine == "gpt-live"
                           else guest_voice.GuestVoice(self))
         self.duplex = self.guest if isinstance(self.guest, GPTGuest) else None  # the call's floor, if it has one
+        # Other callers on this call (GPT-Live only: Grok's leg has no shared output track to fan out yet).
+        self.multi = multi_caller.Room(self) if multi_caller.enabled() and not self.leg else None
         if self.duplex:  # each voice's request is only the caller's words to that voice
             self.protocol.own = lambda said: self.guest.own_words("primary", said)
             self.guest.protocol.own = lambda said: self.guest.own_words("guest", said)
@@ -1489,7 +1492,7 @@ class Call:
         def mobile_track(track):
             if track.kind != "audio":
                 return
-            mic = AudioBridge(track, self, "input")
+            mic = AudioBridge(self.multi.mixed(track) if self.multi else track, self, "input")
             if self.leg:
                 self.leg.attach(mic)
             else:
@@ -1541,7 +1544,8 @@ class Call:
         source = self.primary_audio
         if isinstance(self.guest, guest_voice.GuestVoice):
             source = guest_voice.FloorSwitch(source, self.guest)
-        self.mobile.addTrack(AudioBridge(source, self, "output"))
+        output = AudioBridge(source, self, "output")
+        self.mobile.addTrack(self.multi.fan_out(output) if self.multi else output)
 
     def spawn(self, coro):
         task = asyncio.create_task(coro)
@@ -1614,6 +1618,8 @@ class Call:
                 text = turn.get("transcript", "")
                 if turn.get("role") == "user" and isinstance(text, str):
                     self.trace.finish_turn(text or self.protocol.turn_text["user"])
+                    if self.multi:
+                        self.multi.end_turn(text or self.protocol.turn_text["user"])
             if self.passthru:
                 self.passthru_event(kind, event)
         duplex = self.duplex
@@ -1717,7 +1723,8 @@ class Call:
             self.trace("call.negotiated", setup_s=round(time.monotonic() - self.created, 3), context_items=len(context))
             LOG.info("subscription voice negotiated id=%s", self.id)
             return {"ok": True, "session": {"id": self.id},
-                    "transport": {"type": "webrtc", "sdp": self.mobile.localDescription.sdp}}
+                    "transport": {"type": "webrtc", "sdp": self.mobile.localDescription.sdp},
+                    **({"multi": self.multi.host_member()} if self.multi else {})}
         except BaseException as exc:
             self.trace("call.setup_failed", error=type(exc).__name__, detail=str(exc)[:300])
             await self.close("setup_failed")
@@ -2352,7 +2359,8 @@ class Call:
             jb.close()
             self.trace("uplink.jitter_summary", counts=dict(jb.counts))
         await asyncio.gather(self.mobile.close(), self.subscription.close(), *([self.leg.close()] if self.leg else []),
-                             *(voice.close() for voice in {self.guest, self.duplex} if voice), return_exceptions=True)
+                             *(voice.close() for voice in {self.guest, self.duplex} if voice),
+                             *([self.multi.close()] if self.multi else []), return_exceptions=True)
         if self.relay:
             await self.relay.close()
             self.counts.update({"relay_" + k: v for k, v in self.relay.counts.items()})
@@ -2476,6 +2484,7 @@ def make_app():
     app.router.add_get("/api/audio/voice-live/status", status)
     app.router.add_post("/api/audio/voice-live/session", session)
     app.router.add_get("/api/audio/voice-live/diagnostics", diagnostics)
+    multi_caller.routes(app, authenticate)  # 404 unless Z0LIVE_MULTI_CALLER=on
     return app
 
 
