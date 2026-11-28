@@ -119,7 +119,9 @@ class VoicePreviewTests(unittest.TestCase):
         self.store.voice_preview(self.device, {"session_id": sid, "voice": "cedar"})
         self.assertEqual(len(self.renders), 1)
 
-    def test_realtime_receipt_and_reconnect_do_not_promise_a_bidi_change(self):
+    def test_realtime_receipt_stays_scoped_and_bidi_reconnect_reads_the_shared_store(self):
+        # Receipts stay transport-specific; the shared store is one source of truth, so the next Bidi call
+        # starts with the GPT-Live pick for "deeper" (Arbor) and the saved pace/style (t_5efb3ca7).
         desktop = self.session([])
         for words in ("Switch to a deeper voice.", "Talk faster.", "Be more casual."):
             result = self.tool(desktop, words)
@@ -128,7 +130,7 @@ class VoicePreviewTests(unittest.TestCase):
         saved = self.voices.read_bytes()
         with patch.dict(os.environ, {"Z0LIVE_LIVE_TRANSPORT": "bidi", "Z0LIVE_LIVE_VOICE": "sol"}):
             phone = self.store.new_session(self.device, {"client": "dash", "transports": ["bidi", "realtime"]})
-        self.assertEqual((phone["transport"], phone["voice"]), ("bidi", "sol"))
+        self.assertEqual((phone["transport"], phone["voice"]), ("bidi", "arbor"))
         signaled = []
         def signal(offer, instructions, voice, *_):
             signaled.append((voice, instructions))
@@ -137,8 +139,8 @@ class VoicePreviewTests(unittest.TestCase):
         with patch.dict(os.environ, {"Z0LIVE_LIVE_VOICE": "sol"}), patch.object(live.LiveCall, "start"), \
              patch.object(live, "grounding", return_value=""), patch.object(live, "handoff_context", return_value=""):
             opened = calls.open(self.device, {"session_id": phone["session_id"], "sdp": "v=0 offer"})
-        self.assertEqual((opened["voice"], signaled[0][0]), ("sol", "sol"))
-        self.assertNotIn("deep and grounded", signaled[0][1])
+        self.assertEqual((opened["voice"], signaled[0][0]), ("arbor", "arbor"))
+        self.assertIn("speak a little faster than your default pace; sound casual", signaled[0][1])
         self.assertFalse(voice_route("POST", "/v1/tools/set_voice_preference"))
         self.assertFalse(self.tool(phone["session_id"], "Use Marin")["ok"])
         self.assertEqual(self.voices.read_bytes(), saved)

@@ -372,14 +372,43 @@ def render_realtime_preview(voice, sentence, *, connector=None, timeout: float =
     return bytes(pcm)
 
 
-def preview_wav(pcm: bytes) -> bytes:
+BIDI_PREVIEW_RATE = 48000  # voice-adapter/voice_preview.py records GPT-Live samples at 48 kHz mono PCM16
+
+
+def render_gpt_live_preview(voice, sentence, *, timeout: float = 60.0):
+    """PCM16 48 kHz of `sentence` in a GPT-Live voice, via voice-adapter/voice_preview.py in its own venv.
+
+    That renderer opens its own short subscription session (aiortc), separate from any live call; the broker
+    stays stdlib-only and never touches the caller's session or the saved preference.
+    """
+    import subprocess
+    import tempfile
+    import wave
+    adapter = Path(__file__).resolve().parents[2] / "voice-adapter"
+    python = Path(os.environ.get("Z0LIVE_ADAPTER_PYTHON") or adapter / ".venv" / "bin" / "python")
+    if not python.exists():
+        raise RuntimeError("voice adapter environment missing")
+    prefs = _voice_prefs()
+    if voice not in prefs.VOICES["gpt-live"] or sentence != prefs.preview_sentence(voice):
+        raise ValueError("preview renders only the fixed sentence in a GPT-Live preset")
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "preview.wav"
+        subprocess.run([str(python), "voice_preview.py", voice, "--out", str(out)], cwd=adapter,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout, check=True)
+        with wave.open(str(out), "rb") as w:
+            if (w.getnchannels(), w.getsampwidth(), w.getframerate()) != (1, 2, BIDI_PREVIEW_RATE):
+                raise RuntimeError("unexpected preview format")
+            return w.readframes(w.getnframes())
+
+
+def preview_wav(pcm: bytes, rate: int = PREVIEW_RATE) -> bytes:
     import io
     import wave
     out = io.BytesIO()
     with wave.open(out, "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
-        w.setframerate(PREVIEW_RATE)
+        w.setframerate(rate)
         w.writeframes(pcm)
     return out.getvalue()
 
@@ -478,6 +507,7 @@ class Store:
         self.live_lock = threading.Lock()
         self._lanes = None
         self.preview_renderer = render_realtime_preview  # tests inject a fake; it only returns PCM bytes
+        self.bidi_preview_renderer = render_gpt_live_preview
         self.preview_grants = {}  # sid -> (voice, expires): one preview per spoken "let me hear X"
         self.preview_lock = threading.Lock()  # grants
         self.render_lock = threading.Lock()  # one render at a time
@@ -1175,19 +1205,26 @@ class Store:
             raise ValueError("voice preview takes session_id and voice")
         sid, voice = body["session_id"], body["voice"]
         with self.connect() as db:
-            if self.owned(db, sid, device)["ended"]:
+            session = self.owned(db, sid, device)
+            if session["ended"]:
                 raise LookupError("session ended")
         prefs = _voice_prefs()
+        # Frameless Bidi grants a GPT-Live sample (48 kHz); direct Realtime grants a Realtime one (24 kHz).
+        engine = "gpt-live" if session["transport"] == "bidi" else "realtime"
+        key = engine + ":" + voice if engine == "gpt-live" else voice
+        rate = BIDI_PREVIEW_RATE if engine == "gpt-live" else PREVIEW_RATE
+        max_bytes = rate * 2 * 12
+        renderer = self.bidi_preview_renderer if engine == "gpt-live" else self.preview_renderer
         with self.preview_lock:
             grant = self.preview_grants.pop(sid, None)
-        if not grant or grant[0] != voice or grant[1] < time.monotonic() or voice not in prefs.VOICES["realtime"]:
+        if not grant or grant[0] != key or grant[1] < time.monotonic() or voice not in prefs.VOICES[engine]:
             raise LookupError("no preview was requested for this voice")
-        cache = prefs.preview_file("realtime", voice)
+        cache = prefs.preview_file(engine, voice)
         import wave
         try:
             with wave.open(str(cache), "rb") as w:
-                if ((w.getnchannels(), w.getsampwidth(), w.getframerate()) == (1, 2, PREVIEW_RATE)
-                        and w.getnframes() * 2 <= PREVIEW_MAX_BYTES):
+                if ((w.getnchannels(), w.getsampwidth(), w.getframerate()) == (1, 2, rate)
+                        and w.getnframes() * 2 <= max_bytes):
                     pcm = w.readframes(w.getnframes())
                 else:
                     pcm = b""
@@ -1197,13 +1234,13 @@ class Store:
             if not self.render_lock.acquire(blocking=False):
                 return {"ok": False, "say": "Another sample is still rendering."}
             try:
-                pcm = self.preview_renderer(voice, prefs.preview_sentence(voice))
-                if not pcm or len(pcm) % 2 or len(pcm) > PREVIEW_MAX_BYTES:
+                pcm = renderer(voice, prefs.preview_sentence(voice))
+                if not pcm or len(pcm) % 2 or len(pcm) > max_bytes:
                     raise RuntimeError("preview audio out of bounds")
                 try:
                     cache.parent.mkdir(parents=True, exist_ok=True)
                     tmp = cache.with_name(cache.name + f".{os.getpid()}.tmp")
-                    tmp.write_bytes(preview_wav(pcm))
+                    tmp.write_bytes(preview_wav(pcm, rate))
                     tmp.replace(cache)
                 except OSError:
                     pass  # an uncacheable sample is still playable
@@ -1212,8 +1249,8 @@ class Store:
                 return {"ok": False, "say": "I couldn't render that sample."}
             finally:
                 self.render_lock.release()
-        return {"ok": True, "voice": voice, "format": "audio/wav", "rate": PREVIEW_RATE,
-                "bytes": len(pcm), "audio_b64": base64.b64encode(preview_wav(pcm)).decode()}
+        return {"ok": True, "voice": voice, "engine": engine, "format": "audio/wav", "rate": rate,
+                "bytes": len(pcm), "audio_b64": base64.b64encode(preview_wav(pcm, rate)).decode()}
 
     @staticmethod
     def realtime_work():

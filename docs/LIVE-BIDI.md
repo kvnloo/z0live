@@ -35,9 +35,10 @@ desktop broker  ── POST /codex/realtime/calls ────────┘
   Desktop headers (`OpenAI-Alpha: quicksilver=v2`, originator, version, account id). The call id
   comes from the `Location` header. Wire details are in `bidi_protocol.py`, mirrored from OMP
   `packages/coding-agent/src/live/{protocol,transport}.ts`.
-- **Voice settings**: Bidi uses `Z0LIVE_LIVE_VOICE` (default `sol`) at mint and signaling. It has no
-  conversational voice setter or preset preview. [Direct Realtime preferences](VOICE-PREFERENCES.md)
-  do not apply to this transport.
+- **Voice settings**: at mint and signaling Bidi uses Kevin's saved GPT-Live preset from the shared
+  [preference store](VOICE-PREFERENCES.md#native-dash-phone-calls-frameless-bidi), else `Z0LIVE_LIVE_VOICE`,
+  else `sol`. Saved pace and style go into the persona. A spoken change applies to the **next** call only;
+  the broker binds it to the provider's finalized owner transcript, never the delegation text.
 - **Sideband**: the broker opens `wss://api.openai.com/v1/live/{call_id}` with the same headers,
   retrying 5× with backoff like OMP. Base64 audio frames that also flow there are skipped by a
   prefix check before JSON parsing. User and assistant `turn.done` transcripts are recorded as
@@ -85,7 +86,7 @@ has no tool surface either. So phone actions go through delegation:
 | Variable | Default | Meaning |
 |---|---|---|
 | `Z0LIVE_LIVE_TRANSPORT` | `bidi` | `realtime` forces gpt-realtime for every client. Clients that do not send `transports` (all APKs before this change) always get gpt-realtime. |
-| `Z0LIVE_LIVE_VOICE` | `sol` | Frameless Bidi voice: arbor, breeze, cove, ember, juniper, maple, sol, spruce, vale. |
+| `Z0LIVE_LIVE_VOICE` | `sol` | Default Frameless Bidi voice when Kevin has not saved one: arbor, breeze, cove, ember, juniper, maple, sol, spruce, vale. A saved preset wins. |
 | `Z0LIVE_DELEGATE_SESSION` | `z0live-voice` | Persistent Hermes session for delegations. |
 | `Z0LIVE_DELEGATE_API` | `Z0LIVE_HERMES_API` or `http://127.0.0.1:8644` | Native Hermes API host. |
 | `Z0LIVE_DELEGATE_MODEL` / `_PROVIDER` | `claude-opus-5-5` / `anthropic` | Model lock for the delegation session. |

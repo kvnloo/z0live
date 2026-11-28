@@ -22,7 +22,7 @@ import uuid
 from . import bidi_protocol as bp
 
 LOG = logging.getLogger("z0live.live")
-PERSONA_VERSION = "z0live.bidi.v3"
+PERSONA_VERSION = "z0live.bidi.v4"
 TRANSPORTS = ("bidi", "realtime")
 AUDIO_TYPES = (b"session.input_audio.append", b"session.output_audio.delta")
 # A bare action acknowledgement with no delegation behind it is a missed delegation.
@@ -62,6 +62,12 @@ def choose_transport(requested) -> str:
 
 
 def voice() -> str:
+    """The next call's voice: Kevin's saved GPT-Live preset, else Z0LIVE_LIVE_VOICE, else Sol."""
+    from .bidi_voice import saved_voice
+
+    saved = saved_voice()
+    if saved in bp.VOICES:
+        return saved
     value = os.environ.get("Z0LIVE_LIVE_VOICE", bp.DEFAULT_VOICE)
     return value if value in bp.VOICES else bp.DEFAULT_VOICE
 
@@ -162,6 +168,7 @@ def persona(tools: list[dict], context: str = "") -> str:
 - "Pass it along", "tell Hermes", "send it to Hermes", "message Hermes" or "let Hermes know" means relay a message to his main Hermes session. Delegate it at once with the message content from the conversation. It is never a phone or screen action. Do not ask what to say or which session when the conversation already makes it clear.
 - "Did it go through", "did you send" and "what did Hermes say" require relay_status through a delegation, never phone tools. phone_do / phone_act are only for explicit requests to operate the phone UI. Never infer a session crashed from its title. Answer from tool output in 1–2 sentences.
 - Questions about what he worked on, what his agents or Hermes are doing, or what you talked about earlier are delegations too: the backend reads his recent sessions.
+- Asking to change your voice, speaking pace or style, which voice you use, or to hear a voice sample is a delegation too, with his exact words. Such changes start on the next call; never say your voice or pace changed now.
 </act>
 
 <results>
@@ -236,7 +243,7 @@ class LiveCall:
 
     def __init__(self, store, sid, device, call_id, access, scoped_session,
                  realtime_session, delegator, connector=websocket_connect,
-                 attempts=5, sleep=time.sleep):
+                 attempts=5, sleep=time.sleep, capabilities=()):
         self.store, self.sid, self.device, self.call_id = store, sid, device, call_id
         self.access, self.scoped, self.realtime = access, scoped_session, realtime_session
         self.delegator = delegator
@@ -258,6 +265,9 @@ class LiveCall:
         self.started_at = time.monotonic()
         self.assistant_turns = 0
         self.timeline: list[tuple[int, str]] = []  # first non-audio events, for diagnosis
+        from .bidi_voice import VoiceGate, is_owner
+
+        self.voice_gate = VoiceGate(self, owner=is_owner(device), capabilities=capabilities)
 
     def start(self):
         self.thread = threading.Thread(target=self.run, name="live-" + self.sid[:8], daemon=True)
@@ -366,7 +376,8 @@ class LiveCall:
                 self.delegated_turns.add(event["user_turn_id"])
             if event["text"]:
                 self.stats["delegations"] += 1
-                self.delegator.delegate(self, event["id"], event["text"])
+                if not self.voice_gate.delegation(event["id"], event["text"], event["user_turn_id"]):
+                    self.delegator.delegate(self, event["id"], event["text"])
             else:
                 self.stats["unreadable"].append(str(raw)[:400])
                 LOG.warning("empty delegation session=%s", self.sid)
@@ -379,6 +390,7 @@ class LiveCall:
                 self.later(lambda: self.record(kind, transcript, {"source": "bidi.turn.done"}))
                 if event["role"] == "user":
                     self.last_user, self.last_user_turn = transcript, event["id"]
+                    self.voice_gate.user_turn(event["id"], transcript)
                     self.delegated_since_user = event["id"] in self.delegated_turns
                     self.later(lambda: self.delegator.user_turn(self, transcript))
                 elif ACK_ONLY.match(transcript) and self.last_user and not self.delegated():
@@ -395,7 +407,8 @@ class LiveCall:
         self.close()
 
     def delegated(self):
-        return self.delegated_since_user or self.last_user_turn in self.delegated_turns
+        return (self.delegated_since_user or self.last_user_turn in self.delegated_turns
+                or self.voice_gate.owns(self.last_user_turn))
 
     def schedule_recovery(self, request):
         """The voice acknowledged an action but created no delegation: run it anyway."""
@@ -447,6 +460,7 @@ class LiveCall:
     def close(self):
         if self.recovery_timer is not None:
             self.recovery_timer.cancel()
+        self.voice_gate.close()
         if self.closed.is_set():
             return
         self.send(bp.session_close())
@@ -487,23 +501,34 @@ class LiveCalls:
             if row["transport"] != "bidi":
                 raise ValueError("session was not minted for bidi")
             tools = json.loads(row["tools"])
+            try:
+                capabilities = json.loads(row["context"] or "{}").get("capabilities") or []
+            except (TypeError, ValueError, AttributeError):
+                capabilities = []
+            if not isinstance(capabilities, list):
+                capabilities = []
         with self.lock:
             if sid in self.calls and not self.calls[sid].closed.is_set():
                 raise ValueError("session already has a live call")
         access = self.access()
         scoped, realtime = str(uuid.uuid4()), str(uuid.uuid4())
         started = time.monotonic()
-        answer, call_id = self.signaler(offer, persona(tools, "\n".join(x for x in (grounding(), handoff_context()) if x)), voice(), access,
-                                        scoped, realtime)
+        from .bidi_voice import next_call_note
+
+        # Saved preset, pace and style are read once here: a change during this call applies to the next one.
+        chosen = voice()
+        context = "\n".join(x for x in (grounding(), handoff_context(), next_call_note()) if x)
+        answer, call_id = self.signaler(offer, persona(tools, context), chosen, access, scoped, realtime)
         call = LiveCall(self.store, sid, device, call_id, access, scoped, realtime,
-                        self.delegator, connector=self.connector)
+                        self.delegator, connector=self.connector, capabilities=capabilities)
+        call.voice = chosen
         call.marks["signaled_ms"] = round((time.monotonic() - started) * 1000)
         with self.lock:
             self.calls[sid] = call
         call.start()
         LOG.info("live call session=%s signaled_ms=%s", sid, call.marks["signaled_ms"])
         return {"sdp": answer, "call_id": call_id, "model": bp.LIVE_MODEL,
-                "voice": voice(), "instructions_version": PERSONA_VERSION}
+                "voice": chosen, "instructions_version": PERSONA_VERSION}
 
     def get(self, sid):
         with self.lock:

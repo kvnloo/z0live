@@ -334,17 +334,20 @@ def options(engine: str) -> str:
 
 
 def apply(text: str, engine: str = "gpt-live", *, by: str = "voice", path: Path | None = None,
-          now: float | None = None, cmd: dict | None = None) -> dict | None:
+          now: float | None = None, cmd: dict | None = None, next_call: str | None = None,
+          offer_preview: bool | None = None) -> dict | None:
     """Run one spoken voice-preference request. None when the words are not about the voice.
 
     Returns {ok, kind, say, ...}; `say` is the one-line receipt to speak. `preview` (engine, voice, sentence) is
     set when the caller should play a sample. Writes only for set/reset/clip; query/choose/preview are reads.
+    `next_call` names the transport in the receipt (default by engine); `offer_preview` overrides whether the
+    receipt invites a preview (default: GPT-Live engine).
     """
     cmd = cmd or command(text)
     if not cmd:
         return None
     engine = engine if engine in VOICES else "gpt-live"
-    next_call = "next OpenAI Realtime call" if engine == "realtime" else "next call"
+    next_call = next_call or ("next OpenAI Realtime call" if engine == "realtime" else "next call")
     next_sentence = "N" + next_call[1:]
     current = voice(engine, path)
     kind = cmd["kind"]
@@ -479,7 +482,7 @@ def apply(text: str, engine: str = "gpt-live", *, by: str = "voice", path: Path 
     guest = load(path).get("guest")
     if voices and isinstance(guest, dict) and guest.get("voice") == voices.get("gpt-live") and engine == "gpt-live":
         parts.append(f"Heads up: your guest also uses {voices['gpt-live'].capitalize()}.")
-    if voices and engine == "gpt-live":
+    if voices and (engine == "gpt-live" if offer_preview is None else offer_preview):
         parts.append("Want to hear it? Say preview.")
     # Speed, style, length and rules can start now as a note to the live session; a new voice cannot (next call).
     now_note = persona_note(path) if any(k in changed for k in ("speed", "style", "length", "rule")) else ""
