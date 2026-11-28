@@ -40,6 +40,7 @@ import numpy as np
 LOG = logging.getLogger("hermes.mobile.subscription_voice")
 import chat_continuity  # noqa: E402 - sibling module (voice turns land in the owner's open chat)
 import call_brief  # noqa: E402 - sibling module (context packet in the session instructions)
+import turn_preflight  # noqa: E402
 import grok_leg  # noqa: E402 - sibling module (Grok Voice as the voice model)
 import tiers  # noqa: E402 - sibling module (fast/medium/slow model lanes)
 import lane_cards  # noqa: E402 - sibling module (the TV conductor's lane cards, spoken on their call)
@@ -1812,8 +1813,11 @@ class Call:
                     said = text or self.protocol.turn_text["user"]
                     if heard is not None:
                         pass  # N230: an approval answer (approval_mask decided it); never a status question
-                    elif said and live_status.topics(said):  # N216: his own words; the voice may never delegate it
-                        self.spawn(self.status_answer(f"turn-{turn.get('id') or uuid.uuid4().hex[:8]}", said))
+                    elif said:
+                        if turn_preflight.enabled() and not self.approvals and time.monotonic() >= self.approval_quiet_until:
+                            self.spawn(self.refresh_turn_preflight(said, self.trace.turn_id))
+                        if live_status.topics(said):
+                            self.spawn(self.status_answer(f"turn-{turn.get('id') or uuid.uuid4().hex[:8]}", said))
                 elif turn.get("role") == "assistant" and self.ack_due:  # the voice acked a request: the gap starts
                     self.ack_due = False
                     self.status_at = time.monotonic()
@@ -1891,6 +1895,10 @@ class Call:
             if self.guest:
                 self.spawn(self.start_guest(brief))
             persona = PERSONA + ("\n" + guest_voice.PRIMARY_NOTE if isinstance(self.guest, guest_voice.GuestVoice) else "")
+            if turn_preflight.enabled():
+                persona += ("\nFor current quota, worker capacity, tool health, infrastructure or skill recommendations, "
+                            "use only preflight for the current request. If it has not arrived, hand the question "
+                            "to the host instead of guessing or using an earlier turn's preflight.")
             self.opening_context = self.brief_events(persona + "\n" + brief, channel)
             for event in self.opening_context:
                 self.send(event, True, turn_id=0)
@@ -2023,6 +2031,12 @@ class Call:
         for part in chunks(text[:4000]):
             self.send({"type": "session.context.append", "channel": "commentary",
                        "content": [{"type": "input_text", "text": part}]}, True, turn_id=turn_id)
+
+    async def refresh_turn_preflight(self, request, turn_id):
+        # The native voice may already be generating; never interrupt it or leak a late note into a new turn.
+        text = await turn_preflight.read(request, self.profile)
+        if text and not self.closed and not self.approvals and self.trace.turn_id == turn_id:
+            self.note(text, turn_id)
 
     async def lane_final(self, text, turn_id):
         """One user final through the lanes; later verified/corrected entries become silent notes."""
@@ -2881,6 +2895,9 @@ class Call:
         async with self.host_slots.slot(did, self.queued_notice(did)):
             self.dequeued(did)
             context = self.host_context(did)
+            preflight = await turn_preflight.read(request, self.profile)
+            if preflight:
+                context = "\n\n".join(part for part in (context, preflight) if part)
             return await self.run_host(did, context + "\n\nRequest: " + request if context else request)
 
     def queued_notice(self, did):
@@ -2924,6 +2941,7 @@ class Call:
             self.chat_turn = did  # set before the first await: a request a moment later sees the turn running
             try:
                 # No fallback once submitted: a lost acknowledgement or final reply does not mean the turn didn't run.
+                # The typed hook injects context without changing the caller's visible request.
                 answer = await asyncio.wait_for(chat_continuity.ask_chat(
                     self.manager.http, self.token, self.profile, sid, request, DELEGATION_TIMEOUT_SECONDS,
                     only_if_idle=True), DELEGATION_TIMEOUT_SECONDS)
@@ -2949,8 +2967,10 @@ class Call:
         # advances under it the way a thread hop let it.
         memory = chat_continuity.chat_memory(self.profile, sid)
         self.trace("delegation.memory", did=did, chat=sid, chars=len(memory))
+        preflight = await turn_preflight.read(request, self.profile)
+        prompt = self.side_request(request, memory, sid, did)
         answer = await asyncio.wait_for(chat_continuity.ask_background(
-            self.manager.http, self.token, self.profile, sid, self.side_request(request, memory, sid, did),
+            self.manager.http, self.token, self.profile, sid, f"{preflight}\n\n{prompt}" if preflight else prompt,
             lambda task: self.trace("delegation.background", did=did, task=task)),
             DELEGATION_TIMEOUT_SECONDS)
         self.counts["background_turns"] += 1
