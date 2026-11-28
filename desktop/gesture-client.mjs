@@ -58,24 +58,28 @@ await page.evaluate(({base,token})=>{
   req:(p,b,signal)=>req(p,b,AbortSignal.any([signal,AbortSignal.timeout(45000)])),
   sid:()=>sid,busy:()=>userSpeaking||outputPlaying||active||creating,sink:previewSink,
  });
- const previewReceipts=[];
+ const voiceReceipts=[];
  const toolOutput=(call_id,result)=>send({type:'conversation.item.create',item:{type:'function_call_output',call_id,output:JSON.stringify(result)}});
+ const ownsFloor=turn=>turn===utterance&&!userSpeaking;
+ const cancelledVoiceReceipt=result=>result?.kind==='preview'
+  ?{ok:false,kind:'preview',voice:result.voice,playback:'cancelled'}
+  :{ok:false,cancelled:true};
  // Stage the output as well as the continuation: a later turn must not see an interrupted receipt in its context.
- const flushPreviewReceipts=()=>{
+ const flushVoiceReceipts=()=>{
   let ready=false;
-  for(const {turn,callId,result} of previewReceipts.splice(0)){
-   if(turn===utterance&&!userSpeaking){toolOutput(callId,result);ready=true;}
-   else toolOutput(callId,{ok:false,kind:'preview',voice:result.voice,playback:'cancelled'});
+  for(const {turn,callId,result} of voiceReceipts.splice(0)){
+   if(ownsFloor(turn)){toolOutput(callId,result);ready=true;}
+   else toolOutput(callId,cancelledVoiceReceipt(result));
   }
   return ready;
  };
  const create=()=>{if(active||creating||pending)return;creating=true;send({type:'response.create'});};
  const advance=()=>{
   if(active||creating||pending)return;
-  const previewReady=flushPreviewReceipts();
-  if(continuation||previewReady){continuation=false;create();}
+  const voiceReady=flushVoiceReceipts();
+  if(continuation||voiceReady){continuation=false;create();}
  };
- const end=async()=>{dead=true;preview.stop();previewReceipts.length=0;clearInterval(timer);stream?.getTracks().forEach(t=>t.stop());pc?.close();pc=dc=stream=null;const old=sid;sid=null;starting=false;active=creating=continuation=userSpeaking=outputPlaying=false;pending=0;if(old)await req('/v1/sessions/'+old+'/end',{}).catch(()=>{});state.textContent='Ready — no microphone capture';};
+ const end=async()=>{dead=true;preview.stop();voiceReceipts.length=0;clearInterval(timer);stream?.getTracks().forEach(t=>t.stop());pc?.close();pc=dc=stream=null;const old=sid;sid=null;starting=false;active=creating=continuation=userSpeaking=outputPlaying=false;pending=0;if(old)await req('/v1/sessions/'+old+'/end',{}).catch(()=>{});state.textContent='Ready — no microphone capture';};
  const start=async()=>{
   if(starting)return;starting=true;dead=false;state.textContent='Connecting';
   try{
@@ -90,6 +94,7 @@ await page.evaluate(({base,token})=>{
    const audio=new Audio();audio.autoplay=true;pc.ontrack=e=>{audio.srcObject=e.streams[0];audio.play().catch(()=>{state.textContent='Click voice window to permit playback';});};
    dc=pc.createDataChannel('oai-events');const opened=new Promise(r=>dc.onopen=r);
    const turnSession=sid;
+   let responseTurn;
    const voiceTurn=globalThis.z0liveRealtimeVoiceTurn({
     record:(id,words)=>sid===turnSession && event('user_transcript',words,{event_id:'realtime-final:'+id,final:true}),
     submit:body=>sid===turnSession ? req('/v1/tools/set_voice_preference',body) : {ok:false},
@@ -98,38 +103,40 @@ await page.evaluate(({base,token})=>{
     if(sid!==turnSession)return;
     const e=JSON.parse(data);
     voiceTurn.observe(e);
-    if(e.type==='response.created'){active=true;creating=false;event('floor','',{state:'assistant'});}
-    if(e.type==='input_audio_buffer.speech_started'){userSpeaking=true;utterance++;event('floor','',{state:'user',barge_in:true});preview.stop();send({type:'response.cancel'});send({type:'output_audio_buffer.clear'});flushPreviewReceipts();}
+    if(e.type==='response.created'){responseTurn={id:e.response.id,turn:utterance};active=true;creating=false;event('floor','',{state:'assistant'});}
+    if(e.type==='input_audio_buffer.speech_started'){userSpeaking=true;utterance++;event('floor','',{state:'user',barge_in:true});preview.stop();send({type:'response.cancel'});send({type:'output_audio_buffer.clear'});flushVoiceReceipts();}
     if(e.type==='input_audio_buffer.speech_stopped'){userSpeaking=false;event('floor','',{state:'quiet'});}
     if(e.type==='output_audio_buffer.started'){outputPlaying=true;previewSink.stop();}
     if(e.type==='output_audio_buffer.stopped'||e.type==='output_audio_buffer.cleared')outputPlaying=false;
     if(e.type==='response.function_call_arguments.done'){
-     const call=sid, turn=utterance;
+     const call=sid, isVoice=e.name==='set_voice_preference';
+     // Arguments can arrive after barge-in. Use the epoch at response creation, not tool arrival.
+     const turn=responseTurn?.id===e.response_id?responseTurn?.turn:undefined;
      pending++;
      try{
       const args=JSON.parse(e.arguments);
       await event('tool_call','',{name:e.name,call_id:e.call_id,arguments:args});
       if(sid!==call)return;
       const body={session_id:call,call_id:e.call_id,arguments:args};
-      let result=await (e.name==='set_voice_preference'?voiceTurn.apply(e,body):req('/v1/tools/'+e.name,body));
+      let result=await (isVoice?(ownsFloor(turn)?voiceTurn.apply(e,body):cancelledVoiceReceipt()):req('/v1/tools/'+e.name,body));
       if(sid!==call)return;
-      const sample=e.name==='set_voice_preference'&&result.ok&&result.preview;
+      const sample=isVoice&&result.ok&&result.preview;
       let cancelled=false;
       if(sample){
        // Keep this tool pending so response.done can't start the receipt over the sample.
-       const outcome=turn===utterance&&!userSpeaking?await preview.offer(result):'cancelled';
+       const outcome=ownsFloor(turn)?await preview.offer(result):'cancelled';
        if(sid!==call)return;
-       cancelled=outcome==='cancelled'||turn!==utterance;
+       cancelled=outcome==='cancelled';
        const voice=sample.voice;
        const label=voice.charAt(0).toUpperCase()+voice.slice(1);
-       result={ok:outcome==='played'&&!cancelled,kind:'preview',voice,playback:cancelled?'cancelled':outcome};
+       result={ok:outcome==='played',kind:'preview',voice,playback:outcome};
        if(!cancelled)result.say=result.ok?`I played the ${label} sample.`:`I couldn't play the ${label} sample.`;
       }
-      // A preview's receipt must not wait on a ledger POST that can outlive this turn.
+      // Voice receipts must not wait on a ledger POST that can outlive this turn.
       const ledger={name:e.name,call_id:e.call_id,success:!!result.ok};
-      if(sample){
-       if(cancelled)toolOutput(e.call_id,result);
-       else previewReceipts.push({turn,callId:e.call_id,result});
+      if(isVoice){
+       if(cancelled||!ownsFloor(turn))toolOutput(e.call_id,cancelledVoiceReceipt(result));
+       else voiceReceipts.push({turn,callId:e.call_id,result});
        event('tool_result','',ledger);
       }else{
        await event('tool_result','',ledger);
@@ -137,7 +144,12 @@ await page.evaluate(({base,token})=>{
        toolOutput(e.call_id,result);
        continuation=true;
       }
-     }catch{if(sid===call)state.textContent='Tool unavailable';}finally{if(sid===call){pending--;advance();}}
+     }catch{
+      if(sid===call){
+       if(isVoice&&!ownsFloor(turn))toolOutput(e.call_id,cancelledVoiceReceipt());
+       else state.textContent='Tool unavailable';
+      }
+     }finally{if(sid===call){pending--;advance();}}
     }
     if(e.type==='response.done'){active=false;creating=false;event('floor','',{state:'quiet'});advance();}
     if(e.type==='error'&&e.error?.code!=='response_cancel_not_active')state.textContent='Realtime error — End and retry';

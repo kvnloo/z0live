@@ -16,7 +16,7 @@ const previewResult = fixture?.tool_result ?? {ok:true, kind:'preview', voice:'c
 const hash = b => createHash('sha256').update(b).digest('hex');
 const data = (value={ok:true}) => ({ok:true,json:async()=>value,text:async()=>''});
 
-async function requestPreview(mode, {deferResponseDone=false}={}) {
+async function requestPreview(mode, {deferResponseDone=false,deferTranscript=false,deferTool=false, brokerResult=previewResult}={}) {
   const state = {}, sent = [], posts = [], played = [], revoked = [];
   let closed = 0, releaseRender;
   const render = new Promise(r=>releaseRender=r);
@@ -34,7 +34,7 @@ async function requestPreview(mode, {deferResponseDone=false}={}) {
       if(p==='/v1/inbox')return data({after:0,has_more:false,messages:[]});
       if(p==='/v1/realtime/session')return data({session_id:'isolated',value:'fixture'});
       if(p==='/v1/events'||p==='/v1/sessions/isolated/end')return data();
-      if(p==='/v1/tools/set_voice_preference')return data(previewResult);
+      if(p==='/v1/tools/set_voice_preference')return data(brokerResult);
       if(p==='/v1/tools/configure_lanes')return data({ok:true,say:'Lanes unchanged.'});
       if(p==='/v1/voice/preview') {
         if(mode==='render_failed')return data({ok:false,say:"I couldn't render that sample."});
@@ -52,9 +52,11 @@ async function requestPreview(mode, {deferResponseDone=false}={}) {
   await ctx.window.z0live.toggle();
   const emit = e => dc.onmessage({data:JSON.stringify(e)});
   await emit({type:'input_audio_buffer.committed',item_id:'input1'});
-  await emit({type:'conversation.item.input_audio_transcription.completed',item_id:'input1',transcript:'Let me hear Cedar.'});
+  const finalize = ()=>emit({type:'conversation.item.input_audio_transcription.completed',item_id:'input1',transcript:'Let me hear Cedar.'});
+  if(!deferTranscript)await finalize();
   await emit({type:'response.created',response:{id:'r1'}});
-  const tool = emit({type:'response.function_call_arguments.done',response_id:'r1',call_id:'x',name:'set_voice_preference',arguments:JSON.stringify({request:'Let me hear Cedar.'})});
+  const invoke = ()=>emit({type:'response.function_call_arguments.done',response_id:'r1',call_id:'x',name:'set_voice_preference',arguments:JSON.stringify({request:'Let me hear Cedar.'})});
+  const tool = deferTool?undefined:invoke();
   if(!deferResponseDone)await emit({type:'response.done',response:{id:'r1',status:'completed'}});
   const outputs = ()=>sent.filter(e=>e.type==='conversation.item.create').map(e=>JSON.parse(e.item.output));
   const continuations = ()=>sent.filter(e=>e.type==='response.create');
@@ -63,8 +65,57 @@ async function requestPreview(mode, {deferResponseDone=false}={}) {
     for(let i=0;i<200;i++) { if(check())return; await new Promise(r=>setTimeout(r,1)); }
     assert.fail('expected preview activity did not occur');
   };
-  return {state, played, revoked, posts, emit, tool, outputs, continuations, hasFetch, closed:()=>closed, end:ctx.window.z0live.end, releaseRender, until};
+  return {state, played, revoked, posts, emit, tool, invoke, finalize, outputs, continuations, hasFetch, closed:()=>closed, end:ctx.window.z0live.end, releaseRender, until};
 }
+
+for(const lateArguments of [false,true]) {
+  test(`barge-in silences a voice tool with late ${lateArguments?'arguments':'transcript'}`,async()=>{
+    const r=await requestPreview('success',{deferResponseDone:true,deferTranscript:true,deferTool:lateArguments});
+    if(!lateArguments) {
+      await r.until(()=>r.posts.some(([p,b])=>p==='/v1/events'&&b?.[0]?.type==='tool_call'));
+      await new Promise(resolve=>setImmediate(resolve)); // let the tool enter its transcript wait
+    }
+    await r.emit({type:'input_audio_buffer.speech_started',item_id:'input2'});
+    const stop=()=>r.emit({type:'input_audio_buffer.speech_stopped',item_id:'input2'});
+    if(lateArguments)await stop(); // a quiet floor does not make an old response current again
+    const tool=lateArguments?r.invoke():r.tool;
+    await r.finalize();
+    await r.emit({type:'response.done',response:{id:'r1',status:'cancelled'}});
+    await tool;
+    assert.equal(r.continuations().length,0,'interrupted voice tool must not start a reply');
+    assert.equal(r.played.length,0);
+    assert(!r.hasFetch());
+    assert(!r.posts.some(([p])=>p==='/v1/tools/set_voice_preference'));
+    assert.deepEqual(r.outputs(),[{ok:false,cancelled:true}]);
+    if(!lateArguments)await stop();
+    await r.emit({type:'input_audio_buffer.committed',item_id:'input2'});
+    await r.emit({type:'response.created',response:{id:'r2'}});
+    await r.emit({type:'response.function_call_arguments.done',response_id:'r2',call_id:'y',name:'configure_lanes',arguments:'{}'});
+    await r.emit({type:'response.done',response:{id:'r2',status:'completed'}});
+    assert.equal(r.continuations().length,1);
+    assert.equal(r.outputs()[1].say,'Lanes unchanged.');
+  });
+}
+
+test('missing transcript without interruption reports no setting change',async()=>{
+  const r=await requestPreview('success',{deferTranscript:true});
+  await r.emit({type:'conversation.item.input_audio_transcription.failed',item_id:'input1'});
+  await r.tool;
+  assert(!r.posts.some(([p])=>p==='/v1/tools/set_voice_preference'));
+  assert.match(r.outputs()[0].say,/No voice setting changed/);
+  assert.equal(r.continuations().length,1);
+});
+
+test('barge-in also silences a queued non-preview voice receipt',async()=>{
+  const r=await requestPreview('success',{deferResponseDone:true,brokerResult:{ok:true,say:'Next call uses Cedar.'}});
+  await r.tool;
+  assert(r.posts.some(([p])=>p==='/v1/tools/set_voice_preference'));
+  await r.emit({type:'input_audio_buffer.speech_started',item_id:'input2'});
+  await r.emit({type:'input_audio_buffer.speech_stopped',item_id:'input2'});
+  await r.emit({type:'response.done',response:{id:'r1',status:'cancelled'}});
+  assert.equal(r.continuations().length,0,'interrupted voice tool must not start a reply');
+  assert.deepEqual(r.outputs(),[{ok:false,cancelled:true}]);
+});
 
 test('renderer rejection reaches Realtime as a failure, without closing the call', async()=>{
   const r = await requestPreview('render_failed');
