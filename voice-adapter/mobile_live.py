@@ -57,6 +57,7 @@ import guest_voice  # noqa: E402
 import guest_join  # noqa: E402 - sibling module ("add Tek to the call": a second agent for this call only)
 import answer_delivery  # noqa: E402 - sibling module (what each voice has actually said)
 import live_env  # noqa: E402 - sibling module (the call's live environment: engine, model, plugin, time, TV, lanes)
+import actor_switch  # noqa: E402 - sibling module (mid-call primary handoff: GPT-Live <-> Grok Voice, Grok presets)
 from subscription_leg import Speaker, SubscriptionLeg  # noqa: E402
 import av  # noqa: E402
 from aiortc.contrib.media import MediaRelay  # noqa: E402
@@ -473,6 +474,7 @@ if covered is None:  # a pure text check the tier lanes need even with the core 
 # The voice model is lane 0 of the z0live lanes config (z0live.lanes.v1 lanes.voice.actor), hot-reloaded per
 # call, so `z0live engine grok` (or a config edit) before a call picks the engine. HERMES_VOICE_ENGINE overrides.
 ENGINES = {"voice_plan": "gpt-live", "grok_voice": "grok", "on_device": "chained"}
+actor_switch.DESKTOP = Z0LIVE_DESKTOP
 
 
 def configured_engine() -> str | None:
@@ -1895,7 +1897,10 @@ class Call:
             if track.kind != "audio":
                 return
             mic = AudioBridge(track, self, "input")
-            if self.leg:
+            if self.leg and actor_switch.enabled():  # swappable Grok primary: the mic goes through a relay
+                self.microphone = MediaRelay(), mic
+                self.leg.attach(self.subscribe_mic())
+            elif self.leg:
                 self.leg.attach(mic)
             else:
                 self.microphone = MediaRelay(), mic
@@ -2177,7 +2182,10 @@ class Call:
                 self.leg.persona = self.voice_persona()  # start() sends it as the session's instructions
                 await self.leg.start()
                 self.trace("signaling.answer", status="grok")
-                self.mobile.addTrack(AudioBridge(self.leg.output, self, "output"))  # same level/frame trace
+                if actor_switch.enabled():  # through a Speaker, so a mid-call handoff keeps the phone's RTP clock
+                    self.attach_primary_output(self.leg.output)
+                else:
+                    self.mobile.addTrack(AudioBridge(self.leg.output, self, "output"))  # same level/frame trace
             else:
                 if not any(t.kind == "audio" for t in self.provider.getTransceivers()):
                     raise ValueError("An audio track is required")
@@ -2842,6 +2850,9 @@ class Call:
         return self.profile != "guest"
 
     def maybe_voice_swap(self, text):
+        # Primary actor handoff (GPT-Live <-> Grok Voice) and Grok preset changes: actor_switch, opt-in.
+        if actor_switch.maybe_start(self, text):
+            return True
         # Initial rollout is owner, single-voice, GPT-Live only. Other modes keep the existing next-call behavior.
         if not (getattr(self, "voice_swap_on", False) and self.voice_swap_allowed()):
             return False
@@ -4183,6 +4194,10 @@ class Call:
                  "content": [{"type": "input_text", "text": part}]}
                 for part in chunks(text, int(os.environ.get("HERMES_VOICE_BRIEF_CHUNK", "1800")))]
 
+    async def start_provider(self, peer, persona, voice):
+        """Signal one GPT-Live primary transport (actor_switch's candidate)."""
+        await start_subscription(self.manager.http, peer, persona, voice, self.trace, leg="primary")
+
     async def renew_subscription(self, guest=None):
         owner = guest or self
         await owner.subscription.ready.wait()
@@ -4198,6 +4213,8 @@ class Call:
             await asyncio.sleep(max(0, renew_at - time.monotonic()))
             if owner.closed:
                 return
+            if not guest and self.leg:
+                return  # an actor handoff made Grok the primary; a later switch back starts a new timer
             if owner.subscription is not retiring:
                 continue  # a manual hot-swap renewed the provider while this timer slept
             try:
@@ -4213,8 +4230,8 @@ class Call:
         if guest:
             return await self._replace_subscription(deadline, guest, voice=None)
         async with self.voice_swap_lock:
-            if expected is not None and self.subscription is not expected:
-                return
+            if (expected is not None and self.subscription is not expected) or self.leg:
+                return  # replaced meanwhile, or the primary is Grok now (actor_switch)
             return await self._replace_subscription(deadline, None, voice=voice)
 
     async def _replace_subscription(self, deadline, guest, *, voice):
