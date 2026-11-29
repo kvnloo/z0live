@@ -5,9 +5,12 @@
 The separately installed voice adapter and desktop broker have access beyond
 the Hermes plugin's tools:
 
-- The GPT-Live path reuses the host's existing login by reading
-  `~/.codex/auth.json` without modifying it. It uses the login against
-  `chatgpt.com` with `Codex Desktop` client headers.
+- The mobile GPT-Live adapter uses the host's Hermes `openai-codex` login for the
+  profile selected by `Z0LIVE_OPENAI_HERMES_PROFILE` (default: `default`). Hermes
+  owns token refresh; the adapter sends the access token to `chatgpt.com` with
+  `Codex Desktop` client headers. It reads `~/.codex/auth.json` only when the
+  legacy fallback is explicitly enabled. The separate desktop broker still reads
+  the Codex auth file for its own voice routes. See [voice adapter credentials](../voice-adapter/README.md#credentials-and-trust).
 - The stack reads every local Hermes profile's `state.db` in read-only mode to
   discover sessions and gather context. This is not limited to the profile
   that enabled the plugin.
@@ -111,7 +114,8 @@ An unsuccessful setup seed blocks later jobs (`meta.seed_failed`): inspect the f
 then explicitly clear that flag and enqueue an appropriate recovery instruction; do not silently retry tools.
 The broker's own retries have no authority to approve Hermes tools. Approval-required turns stay pending
 and notify the phone to inspect the desktop. Keep serialized jobs intact while fixing upstream access.
-Do not delete native sessions to fix OAuth. Refresh the existing Codex OAuth login if Realtime minting fails.
+Do not delete native sessions to fix OAuth. If GPT-Live reports an unavailable login,
+check the `openai-codex` sign-in for the Hermes profile named in the error.
 
 Events deduplicate on `(session_id,data.event_id)`; builtin/direct dispatch has queued acceptance semantics.
 Do not blindly resend a direct/builtin work request after an ambiguous network timeout (inspect inbox first).

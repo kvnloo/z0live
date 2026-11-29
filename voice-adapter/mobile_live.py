@@ -294,7 +294,8 @@ REFRESH_LOCK = threading.Lock()
 # delegation events away from the phone. HERMES_MOBILE_VOICE_CLIENT_DELEGATION=1
 # restores the original client delegation.
 HOST_DELEGATION = os.environ.get("HERMES_MOBILE_VOICE_CLIENT_DELEGATION", "") != "1"
-HERMES_BIN = os.environ.get("HERMES_BIN", str(Path.home() / ".hermes/hermes-agent/venv/bin/hermes"))
+HERMES_BIN = (os.environ.get("HERMES_BIN") or shutil.which("hermes")
+              or str(Path.home() / ".hermes/hermes-agent/.hermes/bin/hermes"))
 DELEGATION_TIMEOUT_SECONDS = 600
 # Fire-and-receipt (A0190/A0124): a request made while this call's chat turn runs goes to a Hermes background agent
 # beside it, so a 95-411 s turn no longer holds (or redirects) it. A Hermes request still running after
@@ -594,7 +595,7 @@ def refresh_codex_login():
         proc.stdin.close();proc.stdout.close()
 
 
-def codex_headers() -> dict[str, str]:
+def _legacy_codex_login() -> tuple[str, str]:
     # Read-only except for refresh performed by Codex's own account/read API.
     home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
     def read():
@@ -617,6 +618,34 @@ def codex_headers() -> dict[str, str]:
                 raise ValueError("expired login")
     except (OSError, ValueError, KeyError, IndexError, TypeError):
         raise RuntimeError("The host Codex subscription login needs refreshing") from None
+    return token, account
+
+
+def _hermes_openai_login(profile: str) -> tuple[str, str]:
+    try:
+        runtime = json.loads(subprocess.check_output([HERMES_BIN, "--print-runtime-command"],
+                                                     text=True, timeout=5, stderr=subprocess.DEVNULL))
+        helper = Path(__file__).with_name("openai_login.py")
+        login = json.loads(subprocess.check_output([runtime[0], "-I", str(helper), profile],
+                                                   text=True, timeout=40, stderr=subprocess.DEVNULL))
+        return login["access_token"], login["account_id"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError):
+        raise RuntimeError(f"Hermes openai-codex login unavailable for profile {profile!r}") from None
+
+
+def codex_headers() -> dict[str, str]:
+    # This is host configuration, not the mobile caller's chat/delegation profile.
+    profile = os.environ.get("Z0LIVE_OPENAI_HERMES_PROFILE", "").strip() or "default"
+    try:
+        token, account = _hermes_openai_login(profile)
+    except RuntimeError as exc:
+        if os.environ.get("Z0LIVE_CODEX_CLI_FALLBACK") != "1":
+            raise
+        LOG.warning("Hermes OpenAI login unavailable; trying the explicitly enabled Codex CLI fallback")
+        try:
+            token, account = _legacy_codex_login()
+        except RuntimeError:
+            raise RuntimeError(f"{exc}; Codex CLI fallback also unavailable") from None
     return {
         "Authorization": "Bearer " + token,
         "chatgpt-account-id": account,
