@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Voice result follow · synthetic replay</title>
+<style>
+:root{color-scheme:dark;font:17px system-ui;background:#13161b;color:#f3f3f1}body{max-width:760px;margin:3rem auto;padding:0 1rem}h1{margin-bottom:.25em}p{color:#bac1ca}button{font:inherit;padding:.5rem .8rem;margin:0 .3rem .4rem 0;border:1px solid #6b7787;border-radius:.45rem;background:#222a34;color:inherit;cursor:pointer}section{margin-top:1rem}article{border:2px solid #424b57;border-radius:.6rem;padding:1rem;margin:.7rem 0;background:#1b2028}article h3{margin:0 0 .4rem}article[aria-current="true"]{border-color:#ffc66b;box-shadow:0 0 0 2px #ffc66b;background:#352b20}.badge{color:#ffc66b;display:none}article[aria-current="true"] .badge{display:inline}#status{min-height:1.5em}
+</style>
+<main>
+<h1>Voice result follow</h1><p>Synthetic replay · no live call or private data</p>
+<button id="play">Play sample answer</button><button id="stop">Stop</button>
+<nav aria-label="Browse result pages"><button data-view="checks">Browse Checks</button><button data-view="reports">Browse Reports</button></nav>
+<p id="status" role="status">Ready</p>
+<section id="checks"><h2>Checks</h2><article id="demo-1"><h3>Link check <small class="badge">· Now speaking</small></h3>All sample links passed.</article><article id="demo-2"><h3>Image check <small class="badge">· Now speaking</small></h3>One sample image is missing.</article></section>
+<section id="reports" hidden><h2>Reports</h2><article id="demo-3"><h3>Release summary <small class="badge">· Now speaking</small></h3>The sample summary is ready.</article></section>
+</main>
+<script type="module" src="./replay.mjs"></script>
+</html>
