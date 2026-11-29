@@ -106,11 +106,15 @@ class NotesStore:
 
     def record(self, meeting_id):
         """Read a snapshot of the private record. Never return this to a model or guest."""
+        from .approvals import history
         with self._db() as db:
             record = self._meeting(db, meeting_id)
             record["transcript"] = [dict(row) for row in db.execute("""
                 SELECT id, speaker, text, start_ms, end_ms FROM segments
                 WHERE meeting_id = ? ORDER BY start_ms, id""", (meeting_id,))]
+            approvals = history(db, meeting_id)
+            if approvals:
+                record['approvals'] = approvals
         record.update(extract(record["transcript"]))
         return record
 

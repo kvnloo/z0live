@@ -31,7 +31,33 @@ The private directory (`0700`) contains `records.sqlite3` (`0600`) and any
 transient SQLite journal. Use a trusted local parent directory outside the
 checkout, static servers and shared/backup sync trees. These mode checks are
 not encryption or isolation from processes running under the same OS account.
-There is no audio, cloud call, task posting or session-history indexing here.
+The recorder stores no audio, calls no cloud service and does not index session history. Optional owner-approved follow-ups are described below.
+
+## Owner-approved follow-ups (opt in)
+
+Run the web gateway with the same `--notes-dir` as the meeting bot and supply
+`--kanban-board`, `--kanban-assignee`, `--calendar-id`, and an absolute
+`--gws-credentials-file` for the owner's existing gws OAuth credentials with
+Calendar Events access. Set `--kanban-home` to an absolute Hermes home when
+required. The gateway defaults to no writes if no destinations are configured.
+
+In the call, the owner enters a calendar title, date, time, and zone, then
+selects **Prepare approval**. The preview contains only actions attributed to
+and spoken by the signed owner. It shows the target board and calendar, the
+card text, and event time, and expires after two minutes. The owner taps
+**Approve** or says “approve” on their own microphone. An updated preview or
+changed owner actions requires fresh confirmation. A room data-channel notice
+refreshes the owner UI only; it never grants authority or carries private text.
+
+One confirmed batch per meeting. Cards go to triage, not to automatic agent
+execution; the Calendar event has no invitees. The gateway reads each write
+back before adding its ID to the private receipt and meeting record. A timed out
+or interrupted write isn't retried automatically: inspect the destination if
+an effect could not be verified. No guest, model, or transcript text can
+invoke the writers directly.
+
+`meetings.selftest_approvals` uses a disposable Hermes database and a recorded
+Calendar mock. Do not point the fixture at a real calendar or shared board.
 
 Notes are deterministic and extractive. `Note:`, `Decision:`, `Proposal:`,
 `Question:` and `Blocker:` mark notes; `Action: ...` is unassigned,

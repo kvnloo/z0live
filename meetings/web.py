@@ -121,13 +121,17 @@ def _bind_key():
     return web.AppKey('meetings.web.bind', tuple)
 
 
-def create_app(*, state, keys, origin, notes: Callable[[dict], Any] | None = None, notes_store=None):
+def create_app(*, state, keys, origin, notes: Callable[[dict], Any] | None = None, notes_store=None,
+               current_meeting=None, destinations=None):
     """Build one dedicated aiohttp app. Optional notes(claims) returns owner-only JSON."""
     import aiohttp
     from aiohttp import web
     from yarl import URL
 
+    from .notes.approvals import ApprovalConflict, Journal
+
     state, keys = dict(state), dict(keys)
+    journal = Journal(notes_store) if notes_store and current_meeting and destinations else None
     origin = _origin(origin)
     host = urlsplit(origin).netloc
     upstream = _upstream(state)
@@ -179,6 +183,33 @@ def create_app(*, state, keys, origin, notes: Callable[[dict], Any] | None = Non
 
     app.cleanup_ctx.append(resources_context)
 
+    async def approval_worker(_app):
+        assert journal is not None and current_meeting is not None
+        stop = asyncio.Event()
+
+        async def run():
+            while not stop.is_set():
+                try:
+                    mid = await asyncio.to_thread(current_meeting)
+                    if mid:
+                        await asyncio.to_thread(journal.execute, mid, destinations)
+                except (OSError, ValueError, KeyError):
+                    pass
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pass
+
+        task = asyncio.create_task(run())
+        try:
+            yield
+        finally:
+            stop.set()
+            await task
+
+    if journal is not None:
+        app.cleanup_ctx.append(approval_worker)
+
     async def asset(request):
         content_type, body = static[request.path]
         return web.Response(body=body, content_type=content_type)
@@ -200,9 +231,43 @@ def create_app(*, state, keys, origin, notes: Callable[[dict], Any] | None = Non
     async def session_info(request):
         claims, _ = authorize(request)
         role = claims['attributes']['hermes.role']
-        return web.json_response({'room': state['room'], 'identity': claims['sub'], 'role': role,
+        result = {'room': state['room'], 'identity': claims['sub'], 'role': role,
                                   'canPublish': role != 'view' and claims['video'].get('canPublish') is True,
-                                  'notes': notes is not None and role == 'owner'})
+                                  'notes': notes is not None and role == 'owner'}
+        if journal is not None and role == 'owner':
+            result['approvals'] = True
+        return web.json_response(result)
+
+    async def approvals(request):
+        assert journal is not None and current_meeting is not None
+        claims, _ = authorize(request)
+        if claims['attributes']['hermes.role'] != 'owner':
+            raise web.HTTPForbidden()
+        mid = await asyncio.to_thread(current_meeting)
+        if not mid:
+            if request.method == 'GET':
+                return web.json_response({'request': None})
+            raise web.HTTPConflict()
+        try:
+            if request.method == 'GET':
+                result = await asyncio.to_thread(journal.latest, mid)
+            else:
+                if request.content_type != 'application/json':
+                    raise web.HTTPUnsupportedMediaType()
+                data = await request.json()
+                if request.path.endswith('/approve'):
+                    if (not isinstance(data, dict) or set(data) != {'id', 'hash'}
+                            or not all(isinstance(value, str) for value in data.values())):
+                        raise ValueError('Invalid approval.')
+                    result = await asyncio.to_thread(journal.approve, mid, data['id'], data['hash'], via='tap')
+                    result['status'] = 'processing'
+                else:
+                    result = await asyncio.to_thread(journal.propose, mid, claims['sub'], data, destinations)
+        except (ApprovalConflict, KeyError):
+            raise web.HTTPConflict() from None
+        except (ValueError, RecursionError):
+            raise web.HTTPBadRequest() from None
+        return web.json_response({'request': result})
 
     async def get_notes(request):
         if notes is None:
@@ -271,6 +336,10 @@ def create_app(*, state, keys, origin, notes: Callable[[dict], Any] | None = Non
     for path in static:
         app.router.add_get(path, asset)
     app.router.add_get('/api/session', session_info, allow_head=False)
+    if journal is not None:
+        app.router.add_get('/api/approvals', approvals, allow_head=False)
+        app.router.add_post('/api/approvals', approvals)
+        app.router.add_post('/api/approvals/approve', approvals)
     if notes is not None:
         app.router.add_get('/api/notes', get_notes, allow_head=False)
     if notes_store is not None:
@@ -315,6 +384,26 @@ async def _run(args):
     origin = f'https://{args.hostname}:{args.port}' if args.port != 443 else f'https://{args.hostname}'
     from .notes.store import NotesStore
     store = NotesStore(args.notes_dir) if args.notes_dir else None
+    configured = (args.kanban_board, args.kanban_assignee, args.calendar_id, args.gws_credentials_file)
+    destinations = None
+    if any(configured):
+        if not store or not all(configured):
+            raise ValueError('follow-ups require notes, board, assignee, calendar and gws credential file')
+        from .notes.destinations import Destinations
+        destinations = Destinations(board=args.kanban_board, assignee=args.kanban_assignee,
+                                    calendar_id=args.calendar_id, credentials_file=args.gws_credentials_file,
+                                    hermes=args.hermes_bin, gws=args.gws_bin, hermes_home=args.kanban_home)
+
+    def current_meeting():
+        try:
+            status_file = meeting.dir / 'bot-status.json'
+            stamp = status_file.stat().st_mtime
+            status = json.loads(status_file.read_text())
+            if stamp >= state['started'] and 0 <= time.time() - status['t'] <= 5 and status['owner'] == state['owner']:
+                return status['meeting_id']
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
 
     def current_notes(_claims):
         try:
@@ -324,7 +413,7 @@ async def _run(args):
             return {'transcript': [], 'notes': [], 'action_items': []}
 
     app = create_app(state=state, keys=keys, origin=origin, notes=current_notes if store else None,
-                     notes_store=store)
+                     notes_store=store, current_meeting=current_meeting, destinations=destinations)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -345,6 +434,13 @@ def main():
     parser.add_argument('--cert-file', required=True)
     parser.add_argument('--key-file', required=True)
     parser.add_argument('--notes-dir')
+    parser.add_argument('--kanban-board')
+    parser.add_argument('--kanban-assignee')
+    parser.add_argument('--kanban-home')
+    parser.add_argument('--calendar-id')
+    parser.add_argument('--gws-credentials-file')
+    parser.add_argument('--gws-bin', default='gws')
+    parser.add_argument('--hermes-bin', default='hermes')
     asyncio.run(_run(parser.parse_args()))
 
 

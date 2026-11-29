@@ -30,6 +30,19 @@
   <p id="notice" role="status" aria-live="polite"></p>
   <div id="tracks" aria-label="Meeting media"></div>
   <ol id="chat" aria-label="Room messages" aria-live="polite"></ol>
+  <section id="approvals-panel" hidden aria-label="Owner approvals">
+    <h2>Action approval</h2>
+    <form id="approval-form" autocomplete="off">
+      <label>Action<input id="ap-summary" type="text" maxlength="200" required></label>
+      <label>Date<input id="ap-date" type="date" required></label>
+      <label>Time<input id="ap-time" type="time" required></label>
+      <label>Length (minutes)<input id="ap-minutes" type="number" min="5" max="480" step="5" value="30"></label>
+      <label>Time zone<input id="ap-zone" type="text" spellcheck="false" autocapitalize="off" placeholder="America/Chicago" required></label>
+      <button id="ap-prepare" type="submit">Prepare approval</button>
+    </form>
+    <p id="approval-note" role="status" aria-live="polite"></p>
+    <div id="approval-view" aria-live="polite"></div>
+  </section>
   <section id="notes-panel" hidden aria-label="Meeting notes"><pre id="notes-text"></pre></section>
 </main>
 </body>

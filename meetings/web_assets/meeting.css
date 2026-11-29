@@ -19,3 +19,13 @@ button:focus-visible, input:focus-visible { outline: 2px solid #ade6bf; outline-
 #tracks figcaption { padding: .3rem .2rem 0; overflow-wrap: anywhere; }
 #tracks video { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: #050705; }
 #notes-panel pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+#approvals-panel { margin-top: 1.5rem; padding: 1rem; border: 1px solid #536257; border-radius: .6rem; }
+#approvals-panel h2, #approvals-panel h3 { margin: .6rem 0 .3rem; }
+#approvals-panel li, #approvals-panel p { overflow-wrap: anywhere; }
+#approval-form { align-items: flex-end; }
+#approval-form label { flex: 1 1 11rem; }
+#approval-note { color: #ffd79e; }
+.status-pending { color: #ffd79e; }
+.status-done { color: #ade6bf; }
+.status-partial, .status-failed { color: #ff9f9f; }
+#approve { background: #ade6bf; color: #131614; min-width: 44px; }

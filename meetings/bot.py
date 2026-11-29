@@ -35,7 +35,12 @@ from aiortc.mediastreams import MediaStreamError
 from livekit import rtc
 from meetings.guest_client import GuestHermes
 from meetings.notes.store import NotesStore
-from meetings.turns import Turns
+from meetings.turns import APPROVAL_TOPIC, ApprovalNotices, Turns
+
+try:
+    from meetings.notes.approvals import Journal
+except ImportError:  # standalone install: no approval journal, no approval features
+    Journal = None
 
 LOG = logging.getLogger("hermes.meetings.bot")
 SR = 48000
@@ -225,7 +230,12 @@ class Bot:
             raise ValueError("notes require local ASR")
         self.meeting_id = a.meeting_id or (self.notes.create() if self.notes else None)
         self.clock = time.monotonic()
-        self.turns = Turns(self.recognize, self.note, self.owner_audio, self.say_in_chat, self.counts)
+        # Approvals exist only with notes. The web process writes the journal; the bot only reads it and sends nudges.
+        self.journal = Journal(self.notes) if self.notes and Journal else None
+        self.turns = Turns(self.recognize, self.note, self.owner_audio, self.say_in_chat, self.counts,
+                           journal=self.journal, meeting_id=self.meeting_id, owner_ident=self.owner)
+        self.notices = (ApprovalNotices(self.journal, self.meeting_id, self.owner, self.publish_private, self.counts)
+                        if self.journal else None)
         self.jobs = set()
 
     def spawn(self, coro):
@@ -261,6 +271,24 @@ class Bot:
         if text and text.strip():
             self.lines.append({"t": round(time.time(), 3), "who": who, "text": text.strip(), **kw})
             del self.lines[:-200]
+
+    async def publish_private(self, data, topic, identities):
+        if topic != APPROVAL_TOPIC or identities != [self.owner] or not self.owner:
+            raise ValueError("private notices go to the owner only")
+        await asyncio.wait_for(self.room.local_participant.publish_data(
+            data, reliable=True, destination_identities=list(identities), topic=topic), 5)
+
+    def owner_present(self):
+        p = self.room.remote_participants.get(self.owner)
+        return bool(p and (p.attributes or {}).get("hermes.role") == "owner")
+
+    async def watch_approvals(self):
+        while not self.stop.is_set():
+            await self.notices.check(self.owner_present())
+            try:
+                await asyncio.wait_for(self.stop.wait(), 0.5)
+            except asyncio.TimeoutError:
+                pass
 
     # -- input ---------------------------------------------------------------------------------------------------
     async def recognize(self, pcm):
@@ -298,6 +326,7 @@ class Bot:
         clip = bytearray()
         spurt = self.talk[ident]
         opened = 0.0
+        wall = None  # wall time of the first loud frame of this clip
         epoch = -1
         async for ev in stream:
             f = ev.frame
@@ -309,6 +338,7 @@ class Bot:
                 spurt["on"] = now
                 spurt["last"] = now
                 opened = now
+                wall = time.time()
                 epoch = self.turns.epoch if self.turns.allowed(self.turns.epoch) else -1
             elif loud:
                 spurt["last"] = now
@@ -329,8 +359,9 @@ class Bot:
                     if len(clip) >= SR // 2:
                         start = int((opened - self.clock) * 1000)
                         end = max(start, int((spurt["last"] - self.clock) * 1000))
-                        self.turns.submit(ident, owner, sid, bytes(clip), start, end, epoch)
+                        self.turns.submit(ident, owner, sid, bytes(clip), start, end, epoch, wall)
                     opened = now
+                    wall = time.time()
                     clip.clear()
 
     async def open_voice(self):
@@ -423,6 +454,8 @@ class Bot:
                               + ("Live notes transcribe microphones locally; no audio is saved." if self.notes else "")))
         # already-present participants are delivered via track_subscribed by the SDK
         self.spawn(self.keep_alive())
+        if self.notices:
+            self.spawn(self.watch_approvals())
         while not self.stop.is_set():
             self.write_status()
             try:
