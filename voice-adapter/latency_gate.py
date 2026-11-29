@@ -3,7 +3,7 @@
 The same code runs in CI (PR head against its base) and in deploy/macos/release.sh (candidate against the live
 release), and after a roll it watches the first real call and rolls back a slower release.
 
-  latency_gate.py bench   --release DIR [--login stub|real] [--calls N] [--out FILE]
+  latency_gate.py bench   --release DIR [--axis callstart|lanes|ttfw] [--login stub|real] [--calls N] [--out FILE]
       Run DIR's own mobile_live.py (imported from DIR/voice-adapter, run by DIR's venv in release.sh) through the
       phone's call-start sequence against a local fake provider: readiness probe, then N x (GET status, POST session).
       Records call.start -> signaling.request and call.start -> call.negotiated (talk-ready: the phone gets its SDP
@@ -12,10 +12,11 @@ release), and after a roll it watches the first real call and rolls back a slowe
       import is 5 s; the helper is otherwise the release's real openai_login.py). Deterministic; used in CI.
       --login real: the host's real Hermes login helper and credentials (only release.sh on the Studio). Tokens
       only go to the local fake signaling server and are never printed.
+      The lanes and ttfw replays use stub services in both login modes.
   latency_gate.py compare BASE.json CANDIDATE.json [--override-text FILE] [--receipt FILE]
       Exit 1 if any gated axis is slower than base beyond its noise margin and no `latency-regression-ok: <reason>`
       line is present in the override text (commit messages base..candidate, the PR body).
-  latency_gate.py gate --base-dir DIR --candidate-dir DIR [--login stub|real] [--repo R] [--receipt FILE]
+  latency_gate.py gate --base-dir DIR --candidate-dir DIR [--axes callstart,lanes,ttfw] [--login stub|real]
       bench both (fresh processes, same host, same moment, interleaved), then compare. release.sh and CI call this.
   latency_gate.py watch --release DIR --previous DIR [--since EPOCH] [--once] [--dry-run]
       After a roll: wait for the first real call served by DIR's code (trace call.created rev), compare its
@@ -28,6 +29,7 @@ import base64
 import glob
 import hashlib
 import json
+import math
 import os
 import re
 import statistics
@@ -37,7 +39,7 @@ import tempfile
 import time
 from pathlib import Path
 
-GATE_VERSION = 1
+GATE_VERSION = 2
 OVERRIDE = re.compile(r"^\s*latency-regression-ok:\s*(\S.*?)\s*$", re.I | re.M)
 STUB_LOGIN_COST = float(os.environ.get("Z0LIVE_BENCH_LOGIN_COST", "1.0"))
 
@@ -45,13 +47,16 @@ STUB_LOGIN_COST = float(os.environ.get("Z0LIVE_BENCH_LOGIN_COST", "1.0"))
 # base_median * (1 + rel) + abs. The absolute part absorbs scheduler noise on a ~0.01 s base; the relative part
 # keeps a 25 % slowdown of a multi-second axis from hiding inside a fixed margin.
 CONTEXT_AXES = {"pre_turn_context_events": (0, 0.0), "pre_turn_context_bytes": (256, 0.05)}
+REPLAY_AXES = {"lanes": "deleg_first_answer_s", "ttfw": "turn_to_audio_s"}
+GROUPS = ("callstart", *REPLAY_AXES)
+REPLAY_MARGINS = {"deleg_first_answer_s": (0.1, 0.25), "turn_to_audio_s": (0.075, 0.25)}
 AXES = {
     "stub": {"start_to_signaling_s": (0.15, 0.25), "start_to_negotiated_s": (0.25, 0.25),
              "start_to_provider_ready_s": (0.25, 0.25), "status_s": (0.25, 0.25), "session_post_s": (0.25, 0.25),
-             **CONTEXT_AXES},
+             **CONTEXT_AXES, **REPLAY_MARGINS},
     "real": {"start_to_signaling_s": (0.5, 0.25), "start_to_negotiated_s": (0.75, 0.25),
              "start_to_provider_ready_s": (0.75, 0.25), "status_s": (0.75, 0.25), "session_post_s": (0.75, 0.25),
-             **CONTEXT_AXES},
+             **CONTEXT_AXES, **REPLAY_MARGINS},
 }
 # Pre-first-turn context budget (poteto t_cc327b33, from t_b940a112's real GPT-Live repro: 28 appends / 12.8 KB
 # before the first turn -> 0/5 first replies decoded; no initial burst -> 5/5). Data-channel appends from the
@@ -195,11 +200,12 @@ def pre_turn_context(events) -> tuple[int, int]:
 def _trace_events(trace_dir: Path, call_id: str) -> list[dict]:
     out = []
     for path in glob.glob(str(trace_dir / "*" / f"*{call_id}*.jsonl")):
-        for line in open(path, errors="replace"):
-            try:
-                out.append(json.loads(line))
-            except ValueError:
-                continue
+        with open(path, errors="replace") as f:
+            for line in f:
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    continue
     return out
 
 
@@ -359,28 +365,47 @@ async def asyncio_gather_close(peers):
 
 
 def bench_main(a) -> int:
-    import asyncio
     release = Path(a.release).resolve(strict=True)
-    work = Path(tempfile.mkdtemp(prefix="latency-gate-"))
-    env = {"HERMES_MOBILE_VOICE_TRACE_DIR": str(work / "traces"), "HERMES_VOICE_ENGINE": "gpt-live",
-           "Z0LIVE_GUEST": "off", "HERMES_VOICE_HANDOFF": "off", "HERMES_MOBILE_VOICE_CHAT": "0",
-           "Z0LIVE_CROSS_BRIEF": "0", "VOICE_WARM_HAIKU": "0", "HERMES_MOBILE_VOICE_LANES": "0",
-           "HERMES_MOBILE_VOICE_DRAIN": "0", "Z0LIVE_DESKTOP": str(release / "desktop"),
-           "Z0LIVE_VOICE_APPROVALS": "0", "HERMES_MOBILE_VOICE_CLIENT_DELEGATION": "1"}
-    if a.login == "stub":
-        env.update(_stub_login(work, STUB_LOGIN_COST))
-        Path(env["HOME"]).mkdir()
-    else:
-        env.update(slot_login_env())
-        os.environ.pop("HERMES_HOME", None)  # the helper picks the profile's home itself; never the caller's
-    os.environ.update(env)
-    result = asyncio.run(_bench(release, a.login, a.calls, work))
+    with tempfile.TemporaryDirectory(prefix="latency-gate-") as tmp:
+        result = measure(release, a.login, a.calls, a.axis, Path(tmp))
     text = json.dumps(result, indent=1)
     if a.out:
         Path(a.out).write_text(text + "\n")
     else:
         print(text)
     return 0 if not result["errors"] else 3
+
+
+def measure(release, login, calls, group, work):
+    import asyncio
+
+    env = {"HERMES_MOBILE_VOICE_TRACE_DIR": str(work / "traces"), "HERMES_VOICE_ENGINE": "gpt-live",
+           "Z0LIVE_GUEST": "off", "HERMES_VOICE_HANDOFF": "off", "HERMES_MOBILE_VOICE_CHAT": "0",
+           "Z0LIVE_CROSS_BRIEF": "0", "VOICE_WARM_HAIKU": "0", "HERMES_MOBILE_VOICE_LANES": "0",
+           "HERMES_MOBILE_VOICE_DRAIN": "0", "Z0LIVE_DESKTOP": str(release / "desktop"),
+           "Z0LIVE_VOICE_APPROVALS": "0", "HERMES_MOBILE_VOICE_CLIENT_DELEGATION": "1"}
+    if group != "callstart":
+        env.update(HOME=str(work), HERMES_HOME=str(work / "hermes"), Z0LIVE_DATA=str(work / "data"),
+                   Z0LIVE_CONDUCTOR=str(work), Z0LIVE_TIERS="on", HERMES_MOBILE_VOICE_CLIENT_DELEGATION="0")
+    elif login == "stub":
+        env.update(_stub_login(work, STUB_LOGIN_COST))
+        Path(env["HOME"]).mkdir()
+    else:
+        env.update(slot_login_env())
+        os.environ.pop("HERMES_HOME", None)  # the helper picks the profile's home itself; never the caller's
+    os.environ.update(env)
+    if group == "callstart":
+        return asyncio.run(_bench(release, login, calls, work))
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "bench"))
+    from latency_replay import replay
+    adapter = release / "voice-adapter"
+    sys.path.insert(0, str(adapter))
+    os.chdir(adapter)
+    import mobile_live as live
+    values = asyncio.run(replay(live, group, calls, work, _trace_events))
+    axis = REPLAY_AXES[group]
+    return {"release": release.name, "rev": live.ADAPTER_REV, "login": login, "samples": {axis: values}, "errors": []}
 
 
 # ----------------------------------------------------------------------------- gate (orchestrates two benches)
@@ -390,20 +415,29 @@ def release_python(directory: Path) -> str:
     return str(venv) if os.access(venv, os.X_OK) else sys.executable
 
 
-def run_bench(directory: Path, login: str, calls: int, out: Path) -> dict:
+def run_bench(directory: Path, login: str, calls: int, out: Path, group: str) -> dict:
     # A fresh process per release: each imports its own mobile_live with its own venv, like its voice slot.
     cmd = [release_python(directory), "-B", str(Path(__file__).resolve()), "bench", "--release", str(directory),
-           "--login", login, "--calls", str(calls), "--out", str(out)]
+           "--login", login, "--calls", str(calls), "--out", str(out), "--axis", group]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-    if not out.exists():
+    if proc.returncode not in (0, 3) or not out.exists():
         tail = (proc.stderr or "").strip().splitlines()[-5:]
         raise RuntimeError(f"bench of {directory.name} failed (exit {proc.returncode}): " + " | ".join(tail))
-    return json.loads(out.read_text())
+    result = json.loads(out.read_text())
+    expected = {REPLAY_AXES[group]} if group in REPLAY_AXES else AXES[login].keys() - REPLAY_AXES.values()
+    for axis in expected:
+        values = result["samples"].get(axis, [])
+        if len(values) != calls or any(not isinstance(v, (int, float)) or not math.isfinite(v) for v in values):
+            raise RuntimeError(f"{directory.name}: incomplete {axis} measurement")
+    return result
 
 
 def merge(benches: list[dict]) -> dict:
     out = dict(benches[0])
-    out["samples"] = {k: [x for b in benches for x in b["samples"].get(k, [])] for k in benches[0]["samples"]}
+    out["samples"] = {}
+    for bench in benches:
+        for axis, samples in bench["samples"].items():
+            out["samples"].setdefault(axis, []).extend(samples)
     out["errors"] = [e for b in benches for e in b["errors"]]
     out["medians"] = {k: median(v) for k, v in out["samples"].items()}
     return out
@@ -419,14 +453,15 @@ def commit_messages(repo: Path | None, base: str | None, cand: str | None) -> st
 
 def gate_main(a) -> int:
     base_dir, cand_dir = Path(a.base_dir).resolve(strict=True), Path(a.candidate_dir).resolve(strict=True)
-    work = Path(tempfile.mkdtemp(prefix="latency-gate-run-"))
     bases, cands = [], []
     try:
-        for i in range(a.rounds):  # interleaved so host load hits both sides alike
-            bases.append(run_bench(base_dir, a.login, a.calls, work / f"base-{i}.json"))
-            cands.append(run_bench(cand_dir, a.login, a.calls, work / f"cand-{i}.json"))
-    except (RuntimeError, subprocess.TimeoutExpired) as exc:
-        # Fail closed: a release whose start cannot be measured is not shown to be no slower.
+        with tempfile.TemporaryDirectory(prefix="latency-gate-run-") as tmp:
+            work = Path(tmp)
+            for i in range(a.rounds):  # interleaved so host load hits both sides alike
+                for group in a.axes:
+                    bases.append(run_bench(base_dir, a.login, a.calls, work / f"base-{i}-{group}.json", group))
+                    cands.append(run_bench(cand_dir, a.login, a.calls, work / f"cand-{i}-{group}.json", group))
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         print(f"latency gate: REFUSED, could not measure: {exc}", file=sys.stderr)
         if a.receipt:
             Path(a.receipt).write_text(json.dumps({"gate_version": GATE_VERSION, "verdict": "fail", "login": a.login,
@@ -620,13 +655,28 @@ def watch_main(a) -> int:
         time.sleep(a.poll)
 
 
+def axis_groups(value):
+    groups = value.split(",")
+    if len(set(groups)) != len(groups) or any(group not in GROUPS for group in groups):
+        raise argparse.ArgumentTypeError(f"expected unique comma-separated groups from {','.join(GROUPS)}")
+    return groups
+
+
+def positive_int(value):
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return number
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("bench")
     b.add_argument("--release", required=True)
     b.add_argument("--login", choices=("stub", "real"), default="stub")
-    b.add_argument("--calls", type=int, default=5)
+    b.add_argument("--calls", type=positive_int, default=5)
+    b.add_argument("--axis", choices=GROUPS, default="callstart")
     b.add_argument("--out")
     c = sub.add_parser("compare")
     c.add_argument("base")
@@ -637,8 +687,9 @@ def main(argv=None) -> int:
     g.add_argument("--base-dir", required=True)
     g.add_argument("--candidate-dir", required=True)
     g.add_argument("--login", choices=("stub", "real"), default="stub")
-    g.add_argument("--calls", type=int, default=5)
-    g.add_argument("--rounds", type=int, default=2)
+    g.add_argument("--calls", type=positive_int, default=5)
+    g.add_argument("--rounds", type=positive_int, default=2)
+    g.add_argument("--axes", type=axis_groups, default=GROUPS, help="comma-separated groups (default: %(default)s)")
     g.add_argument("--repo")
     g.add_argument("--base-rev")
     g.add_argument("--candidate-rev")

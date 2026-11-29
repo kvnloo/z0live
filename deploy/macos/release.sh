@@ -5,8 +5,8 @@
 # release, then hands it to the release's own rolling-restart.sh, which moves new calls to the spare slot and lets open
 # calls finish on the old one. Safe while a call is open.
 #
-# Latency gate (voice-adapter/latency_gate.py, the same gate as CI): the candidate's call start (call.start ->
-# signaling.request, -> talk-ready, the phone's status and session requests) is benched against the live release on
+# Latency gate (voice-adapter/latency_gate.py, the same gate as CI): call start, lane answers, and adapter
+# turn-to-audio are benched against the live release on
 # this host, with a stub login and with the real Hermes login helper. Slower beyond the noise margin -> refused, unless
 # a commit in live..candidate carries `latency-regression-ok: <reason>`. rolling_restart.py refuses a release without
 # a passing receipt. After the roll, a watcher reads the first real call on the new release and rolls back to the
@@ -31,13 +31,25 @@ if [ "$LIVE" != "$(readlink -f "$DIR")" ]; then
   # The live release's gate judges the candidate (a candidate cannot loosen its own gate); before the first gated
   # release is live, the candidate's gate is the only one there is.
   GATE=$LIVE/voice-adapter/latency_gate.py
-  [ -f "$GATE" ] || GATE=$DIR/voice-adapter/latency_gate.py
+  HEAD_GATE=$DIR/voice-adapter/latency_gate.py
+  [ -f "$GATE" ] || GATE=$HEAD_GATE
   [ -f "$GATE" ] || { echo "release.sh: no latency_gate.py in $LIVE_SHA or $SHA; refusing" >&2; exit 1; }
+  GATE_PY=$DIR/voice-adapter/.venv/bin/python
+  run_gate() {
+    local login=$1
+    shift
+    local args=(--base-dir "$LIVE" --candidate-dir "$DIR" --login "$login" --repo "$REPO"
+                --base-rev "$LIVE_SHA" --candidate-rev "$SHA" --store "$Z0/latency")
+    local judge=$GATE
+    if ! "$GATE_PY" -B "$judge" gate --help | grep -- '--axes' >/dev/null; then
+      "$GATE_PY" -B "$judge" gate "${args[@]}" || return
+      judge=$HEAD_GATE
+    fi
+    "$GATE_PY" -B "$judge" gate "${args[@]}" --axes callstart,lanes,ttfw "$@"
+  }
   for LOGIN in stub real; do
     rm -f "$DIR/.latency-gate-$LOGIN.json"
-    if ! "$DIR/voice-adapter/.venv/bin/python" -B "$GATE" gate --base-dir "$LIVE" --candidate-dir "$DIR" \
-        --login "$LOGIN" --repo "$REPO" --base-rev "$LIVE_SHA" --candidate-rev "$SHA" \
-        --receipt "$DIR/.latency-gate-$LOGIN.json" --store "$Z0/latency"; then
+    if ! run_gate "$LOGIN" --receipt "$DIR/.latency-gate-$LOGIN.json"; then
       echo "$(date '+%F %T') REFUSED $SHA: latency gate ($LOGIN login) vs live $LIVE_SHA" | tee -a "$Z0/deploy.log" >&2
       exit 1
     fi

@@ -12,6 +12,10 @@ No z0live release may make a hill-climbed latency slower without a stated reason
 Override: a line `latency-regression-ok: <reason>` in a commit message in base..candidate or in the PR body.
 The reason is stored in the receipt. An empty reason does not count.
 
+CI and `release.sh` request `--axes callstart,lanes,ttfw`. The base owns the policy and the replay fixtures.
+When the base has the original call-start-only gate, that gate must pass before the candidate's gate adds the
+new measurements. Releases with no gate script still use the candidate's gate as before.
+
 ## The call-start bench
 
 `latency_gate.py bench --release DIR` imports DIR's own `mobile_live.py`. In release.sh it runs under DIR's venv.
@@ -103,9 +107,25 @@ candidate's own roller instead of the invoking checkout's possibly stale copy.
 | Call start: signaling, talk-ready, status (this doc) | none until now | **yes** (`latency_gate.py gate`) | **yes** (`watch`: signaling, unmute) |
 | Pre-first-turn context (appends, bytes) | none (found by t_b940a112's real-audio repro) | **yes** (budget ratchet + margin) | **yes** (`watch`) |
 | First speech → first audible reply | `z0live-intel-climb` ttfw is per turn and adapter-side only | not deterministic: real-audio paired check (t_b940a112), not CI | not yet |
-| Voice turn TTFW (`ttfw_p50_s` ≤ 1.0, p90) | `z0live-intel-climb` (rubric, real calls) | not yet: needs a replay bench of real turns (`bench/call_scorecard.py`) (t_d818046c) | not yet; its rubric gate is post-hoc and only for its own deploys |
-| Lane / delegation answer latency (`deleg_first_answer_p50_s`) | `z0live-intel-climb` (rubric, real calls) | not yet: `bench/lane_replay.py` exists but is not wired to a base-vs-head gate | not yet |
+| Voice turn TTFW (`ttfw_p50_s` ≤ 1.0, p90) | `z0live-intel-climb` (rubric, real calls) | adapter-only `turn_to_audio_s` replay | not yet; its rubric gate is post-hoc and only for its own deploys |
+| Lane / delegation answer latency (`deleg_first_answer_p50_s`) | `z0live-intel-climb` (rubric, real calls) | `deleg_first_answer_s` replay | not yet |
 | TV view switch latency | **not measured anywhere.** The TV climb (O1) scores views visually 0–10; atlas-engine-tv has no switch timing | needs a bench first | needs a trace event first |
 
 The comparator (`compare`), the override rule, receipts and the watcher's rollback are axis-agnostic. Adding an axis
 means one bench that emits `samples` and one `AXES` entry. The open rows are separate cards.
+
+## Offline answer replays
+
+`latency_gate.py bench --release DIR --axis lanes` and `--axis ttfw` each emit one series of seconds.
+Both import `DIR`'s adapter in a fresh process. They use a temporary home and do not use the host's login,
+even during `gate --login real`.
+
+- `deleg_first_answer_s` uses the answerable cases from `bench/lane-replay-synthetic.json`. A stub conductor
+  publishes a verified card after 50 ms. A stub Hermes returns the fixture answer after 6 s. The stub leaves the
+  card eligible to speak rather than reserving the request for Hermes. The release keeps its own card polling,
+  batching, and speech rules. The probe measures from `delegation.start` to the first `delegation.first_sentence`,
+  `lanes.card_spoken`, or `delegation.done` for that request. Limit: base median × 1.25 + 0.10 s.
+- `turn_to_audio_s` feeds a synthetic user `turn.done` to `Call.message` and pulls the first loud frame through
+  the release's outbound `AudioBridge`. The probe subtracts the stub provider's fixed 40 ms wait. It requires
+  an output `audio.on` event and a non-silent frame. Limit: base median × 1.25 + 0.075 s. It does not measure
+  provider inference, WebRTC transport, or playback on a phone.
