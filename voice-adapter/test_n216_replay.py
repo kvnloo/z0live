@@ -88,7 +88,8 @@ FALSE_CLAIMS = [
 class Replay(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="n216-"))
-        self.env = mock.patch.dict(os.environ, {"Z0LIVE_LEDGER": str(self.tmp / "ledger")})
+        self.env = mock.patch.dict(os.environ, {"Z0LIVE_LEDGER": str(self.tmp / "ledger"),
+                                                "Z0LIVE_RECORD_ROUTE": "on"})
         self.env.start()
 
     async def asyncTearDown(self):
@@ -210,6 +211,48 @@ class Replay(unittest.IsolatedAsyncioTestCase):
                                                    "transcript": " Three lanes are active right now."}}
             call.message(json.dumps(voice), True)
             self.assertIn("Correction, from the records: As of 23:49:19: 2 TV lanes running", self.spoken(sent))
+        finally:
+            await call.close("test")
+
+    async def test_record_question_bypasses_both_status_entries(self):
+        call, sent = self.call_at(412, AT_412)
+        question = "Did we already approve the overnight jobs?"
+        try:
+            user = {"type": "turn.done", "turn": {"id": "record-1", "role": "user", "start_ms": 0,
+                                                  "end_ms": 2000, "transcript": question}}
+            call.message(json.dumps(user), True)
+            await asyncio.sleep(0)
+            tier = mock.AsyncMock()
+            with mock.patch.object(live, "TIERS_ON", True), mock.patch.object(call, "tier_lanes", tier), \
+                    mock.patch.object(call, "ask_hermes", new_callable=mock.AsyncMock,
+                                      return_value="The approval is in the meeting notes.") as hermes:
+                await call.host_delegate("d1", question)
+                hermes.assert_awaited_once_with("d1", question)
+                tier.assert_awaited_once_with("d1", question)
+            self.assertEqual(call.counts["status_answers"], 0)
+            self.assertIn("The approval is in the meeting notes.", self.spoken(sent))
+        finally:
+            await call.close("test")
+
+    async def test_ambiguous_progress_phrases_keep_the_status_shortcut(self):
+        for question in ("What is the status of the lanes?", "What's the latest on the jobs?",
+                         "How far along are the hill climbs?"):
+            with self.subTest(question=question):
+                call, sent = self.call_at(412, AT_412)
+                try:
+                    await call.host_delegate("d1", question)
+                    self.assertEqual(call.counts["status_answers"], 1)
+                    self.assertIn("As of", self.spoken(sent))
+                finally:
+                    await call.close("test")
+
+    async def test_record_gate_can_be_disabled(self):
+        call, sent = self.call_at(412, AT_412)
+        try:
+            with mock.patch.dict(os.environ, {"Z0LIVE_RECORD_ROUTE": "off"}):
+                await call.host_delegate("d1", "Did we already approve the overnight jobs?")
+            self.assertEqual(call.counts["status_answers"], 1)
+            self.assertIn("As of", self.spoken(sent))
         finally:
             await call.close("test")
 

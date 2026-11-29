@@ -39,6 +39,7 @@ import numpy as np
 
 LOG = logging.getLogger("hermes.mobile.subscription_voice")
 import call_recall  # noqa: E402 - sibling module (the records' cited block for a spoken request)
+import record_route  # noqa: E402 - sibling module (record intent overrides status topics)
 import chat_continuity  # noqa: E402 - sibling module (voice turns land in the owner's open chat)
 import call_brief  # noqa: E402 - sibling module (context packet in the session instructions)
 import grok_leg  # noqa: E402 - sibling module (Grok Voice as the voice model)
@@ -1816,7 +1817,7 @@ class Call:
                     said = text or self.protocol.turn_text["user"]
                     if heard is not None:
                         pass  # N230: an approval answer (approval_mask decided it); never a status question
-                    elif said and live_status.topics(said):  # N216: his own words; the voice may never delegate it
+                    elif said and self.status_topics(said):  # N216: the voice may never delegate it
                         self.spawn(self.status_answer(f"turn-{turn.get('id') or uuid.uuid4().hex[:8]}", said))
                 elif turn.get("role") == "assistant" and self.ack_due:  # the voice acked a request: the gap starts
                     self.ack_due = False
@@ -2486,7 +2487,7 @@ class Call:
         live records read now, with the read time, never by a model or a cached snapshot. Before delegation.start, so
         asking "how many lanes" never starts lanes. The answer is the request's ledger result; the voice is told to say
         it verbatim and its reading is checked once (check_verbatim). True when the request was a status question."""
-        topics = live_status.topics(request)
+        topics = self.status_topics(request)
         if not topics or self.profile == "guest" or not self.live_records:
             return False
         # One utterance is one answer: Kevin's turn.done answers it at once, and the voice's delegation of the same
@@ -2517,6 +2518,11 @@ class Call:
         self.verbatim = (did, text, time.monotonic())
         self.speak_for(did, text)
         return True
+
+    @staticmethod
+    def status_topics(request):
+        topics = live_status.topics(request)
+        return [] if topics and record_route.routed(request) else topics
 
     def check_verbatim(self, spoken: str):
         """The voice's reading of the last status answer keeps every count and clock time (live_status.reworded); if it
