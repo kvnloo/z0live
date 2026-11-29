@@ -957,9 +957,11 @@ class AudioBridge(MediaStreamTrack):
         # "He Hey") ~0.4 s into the session while the persona context lands. Silence its audio until he speaks.
         overlap = (self.direction == "output" and call.protocol.user_open
                    and time.monotonic() - call.input_loud_at < 0.25)
-        if (self.direction == "input" and call.muted) or (self.direction == "output" and not call.heard_user) or overlap:
+        hushed = self.direction == "output" and getattr(call, "swap_hush", None) is not None and call.swap_hushed()
+        if (self.direction == "input" and call.muted) or (self.direction == "output" and not call.heard_user) or overlap \
+                or hushed:
             if self.direction == "output":
-                call.counts["output_gated"] += 1
+                call.counts["output_swap_hushed" if hushed else "output_gated"] += 1
             for plane in frame.planes:
                 plane.update(bytes(plane.buffer_size))
         if self.direction == "output":
@@ -977,6 +979,14 @@ class AudioBridge(MediaStreamTrack):
             # profile) and every other leg; no leg hears the room until a sandboxed guest route exists.
             call.trace.record_audio(frame)
         return frame
+
+
+SWAP_CONFIRMATION = "This is the new voice."
+SWAP_SETTLE_CAP_S = float(os.environ.get("Z0LIVE_SWAP_SETTLE_CAP_S", "3"))  # never wait longer for context acks
+
+
+def swap_key(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9']+", str(text).lower()))
 
 
 async def start_subscription(http, peer, persona, voice, trace, leg=None):
@@ -1873,6 +1883,14 @@ class Call:
         self.voice_swap_on = os.environ.get("Z0LIVE_MIDCALL_VOICE_SWAP") == "1"
         self.voice_swap_lock = asyncio.Lock()
         self.voice_swap_task = None
+        # While a finalized swap command warms the new voice, the old provider answers the delegated command with
+        # its own line ("One sec.", real endpoint 11-28). swap_hush names that provider: its replies are silenced,
+        # kept off the phone transcript and recap, and do not hold the cutover. The hush lifts the moment the owner
+        # speaks again or Hermes hands the old voice a line, so a bona fide turn is heard and waited for.
+        self.swap_hush = None
+        self.hushed_reply = False
+        self.swap_words: set[str] = set()  # finalized swap commands: never replayed into a new voice's recap
+        self.swap_final_at = float("-inf")
         self.preview = None  # voice_preview.PreviewOverlay on the phone's output, once the primary audio is attached
         self.leg = grok_leg.GrokLeg(self, PERSONA) if self.engine == "grok" else None
         self.passthru = passthru.Passthru(self) if passthru.enabled() else None
@@ -1974,6 +1992,8 @@ class Call:
 
     def send(self, event, to_provider=False, *, turn_id=None):
         self.trace("tx", to="provider" if to_provider else "mobile", type=event.get("type"), event=slim(event))
+        if to_provider and event.get("channel") == "speakable" and getattr(self, "swap_hush", None) is not None:
+            self.lift_swap_hush("line_handed")  # any real line (worker result, needs) is heard; the cutover waits
         if to_provider:
             if turn_id is None:
                 turn_id = self.trace.delegations.get(event.get("delegation_item_id"), self.trace.turn_id)
@@ -2031,6 +2051,16 @@ class Call:
         if not from_provider and kind in ("session.input_audio.mute", "session.input_audio.unmute"):
             self.muted = kind.endswith(".mute")
             return
+        hushed = False
+        if from_provider and getattr(self, "swap_hush", None) is not None:
+            role = (event.get("turn") or {}).get("role") if isinstance(event.get("turn"), dict) else None
+            if ((kind == "input_transcript.added" and str((event.get("item") or {}).get("text") or "").strip())
+                    or (kind == "turn.created" and role == "user")):
+                self.lift_swap_hush("owner_spoke")  # his next words get a heard answer from whichever voice is live
+            elif kind == "output_transcript.added" or (kind in ("turn.created", "turn.done") and role == "assistant"):
+                hushed = self.swap_hushed()
+                if hushed and kind == "turn.created":
+                    self.hushed_reply = True
         final_action, final_id = "", ""
         if from_provider:
             if kind == "input_transcript.added" or (kind == "turn.created" and (event.get("turn") or {}).get("role") == "user"):
@@ -2067,7 +2097,11 @@ class Call:
             audible = duplex.observe("primary", event) if duplex else True
             if isinstance(self.guest, guest_voice.GuestVoice) and self.guest.floor():
                 audible = False  # do not put muted primary words into the shared recap
-            translated = self.protocol.from_provider(event, assistant_audible=audible)
+            translated = self.protocol.from_provider(event, assistant_audible=audible and not hushed)
+            if hushed and kind == "turn.done":  # muted turn.done keeps assistant_open; this reply is over
+                self.protocol.assistant_open = self.hushed_reply = False
+                self.counts["swap_hushed_reply"] += 1
+                self.trace("voice.swap_hushed_reply", text=str((event.get("turn") or {}).get("transcript") or "")[:120])
         else:
             translated = self.protocol.from_mobile(event)
         if from_provider and kind == "delegation.created":
@@ -2317,6 +2351,22 @@ class Call:
     @staticmethod
     def call_recap(protocol):
         return "\n".join(f"{role}: {' '.join(text.split())[:400]}" for role, text in protocol.exchanges)
+
+    def swap_seed_lines(self, protocol):
+        """The recap and ledger lines a new voice gets. A swap command and its confirmation are omitted: the new
+        voice must neither act on them again nor read its own confirmation as an answer already given (real
+        endpoint, third switch 11-28: with both in the recap the confirmation was never spoken)."""
+        lines = [f"{role}: {' '.join(text.split())[:400]}" for role, text in protocol.exchanges
+                 if not (role == "user" and swap_key(text) in self.swap_words)
+                 and not (role == "assistant" and swap_key(SWAP_CONFIRMATION) in swap_key(text))]
+        lines += [f"ledger {item}: {self.hermes_path.get(did, 'call request')}; "
+                  f"{'already delivered a line' if self.__dict__.get('spoken_for', {}).get(did) else 'no line delivered yet'}"
+                  for did, item in list(self.item_of.items())[-12:] if item]
+        return lines
+
+    SWAP_RECAP_HEADER = ("Continuing the same call in a new voice. The lines below are a recap, not a new request: do "
+                         "not greet, restate, answer or redo anything in them. Lines starting with 'ledger' are request "
+                         "ledger pointers (reference only; never read aloud or restart).\n")
 
     def refresh_guest_context(self):
         if isinstance(self.guest, guest_voice.GuestVoice):
@@ -2865,8 +2915,25 @@ class Call:
         if self.voice_swap_task and not self.voice_swap_task.done():
             self.speak_for(None, "A voice switch is already in progress.")
         else:
+            self.swap_words.add(swap_key(text))
+            self.swap_final_at = time.monotonic()
+            if target != self.primary_voice:
+                # The old voice's own answer to this command ("One sec.") is silenced and does not hold the cutover.
+                self.swap_hush, self.hushed_reply = self.subscription, False
+                self.trace("voice.swap_hush", voice=target)
             self.voice_swap_task = self.spawn(self.swap_voice(text, cmd, target))
         return True
+
+    def swap_hushed(self):
+        """True while the provider still speaking is the one a pending swap command silenced."""
+        return self.swap_hush is not None and self.swap_hush is self.subscription and not self.leg
+
+    def lift_swap_hush(self, reason):
+        if self.swap_hush is None:
+            return
+        self.swap_hush, open_reply = None, self.hushed_reply
+        self.hushed_reply = False
+        self.trace("voice.swap_hush_lifted", reason=reason, reply_open=open_reply)
 
     def voice_swap_allowed(self):
         return (self.owner_features_allowed() and not self.closed and not self.leg and not self.guest
@@ -2882,10 +2949,14 @@ class Call:
                     self.speak_for(None, f"You're already hearing {target.capitalize()}.")
         except Exception as exc:
             if self.primary_voice != target:
+                self.lift_swap_hush("swap_failed")  # the old voice says it could not switch, audibly
                 self.trace("voice.swap_failed", voice=target, error=type(exc).__name__)
                 self.speak_for(None, "I couldn't switch voices. Your voice setting is unchanged.")
                 return
             self.trace("voice.swap_retirement_failed", voice=target, error=type(exc).__name__)
+        finally:
+            if self.swap_hush is not None and self.swap_hush is not self.subscription:
+                self.lift_swap_hush("swapped")
         try:
             await asyncio.to_thread(voice_prefs.apply, text, "gpt-live", by="voice:" + self.id[-8:], cmd=cmd)
         except (OSError, ValueError) as exc:
@@ -4245,20 +4316,55 @@ class Call:
         duplex = self.duplex
         source = "guest" if guest else "primary"
         trace = guest.trace if guest else self.trace
+        seeded, seeded_at = [], float("inf")
+
+        def seed(events):
+            send = getattr(candidate, "seed", None) or (lambda event: candidate.channel.send(json.dumps(event)))
+            for event in events:
+                send(event)
+                if not guest:
+                    context_sent(self.trace, event, 0)
+
+        def seed_fresh():
+            """Voice swap: give the warming candidate the recap/ledger lines it does not have yet."""
+            nonlocal seeded_at
+            fresh = [line for line in self.swap_seed_lines(protocol) if line not in seeded]
+            if fresh or not seeded:
+                header = self.SWAP_RECAP_HEADER if not seeded else "Call update (recap, not a new request):\n"
+                seeded.extend(fresh or [""])
+                seed(self.brief_events(owner_identity.fill(header) + "\n".join(fresh)))
+                seeded_at = time.monotonic()
+
+        def settled():
+            return getattr(candidate, "settled", lambda: True)()
+
         try:
             candidate.attach(self.subscribe_mic())
             await start_subscription(self.manager.http, candidate.peer, guest.persona if guest else self.voice_persona(),
                                      guest.config.voice if guest else voice or self.primary_voice, trace, leg=source)
             await candidate.ready.wait()
             if voice:
+                # Make before break: the candidate takes in the persona, environment and recap while the old voice
+                # still owns the phone. GPT-Live acknowledges each item and may answer the context itself ("Mm-h
+                # Live environment note:", real endpoint 11-28); both happen off the air, before the cutover.
+                opening = list(self.opening_context)
+                if env := Call.environment_text(self):
+                    opening += self.brief_events("Live environment update. " + env)
+                seed(opening)
+                seed_fresh()
+                self.trace("voice.swap_seeded", voice=voice, items=len(opening) + 1,
+                           since_final_ms=round(1000 * (time.monotonic() - self.swap_final_at)))
                 await candidate.media_ready.wait()
             # Prefer a quiet boundary. A job that outlasts the deadline can still enqueue its answer.
             def busy():
                 now = time.monotonic()
                 if voice:
-                    return (protocol.user_open or protocol.assistant_open or self.approvals
+                    seed_fresh()
+                    return (protocol.user_open or self.approvals
+                            or (protocol.assistant_open and not (self.hushed_reply and self.swap_hushed()))
                             or now - max(self.handed_at, self.input_loud_at, self.output_loud_at) < .35
-                            or mic[1].level.on is not None)
+                            or mic[1].level.on is not None
+                            or (not settled() and now - seeded_at < SWAP_SETTLE_CAP_S))
                 return (mic[1].level.on is not None or now - self.output_loud_at < .75
                         or (guest.floor.guest_jobs if guest else self.pending_delegations)
                         or (duplex and duplex.ledger.pending(source)))
@@ -4280,22 +4386,17 @@ class Call:
                        "speaks again; do not repeat prior actions or answers.\n") + recent)
             if grok:
                 summary = self.guest_context()
-            if voice:
-                items = list(self.item_of.items())[-12:]
-                summary += "\nRequest ledger pointers (reference only; never read aloud or restart):\n" + "\n".join(
-                    f"{item}: {self.hermes_path.get(did, 'call request')}; "
-                    f"{'already delivered a line' if self.spoken_for.get(did) else 'no line delivered yet'}"
-                    for did, item in items if item)
-            opening = self.brief_events(guest.persona) if guest else self.opening_context
-            if not guest and duplex and duplex.floor.available:
-                opening = opening + self.brief_events(duplex.config.primary_note)
-            env = Call.environment_text(self)
-            if env:  # the opening's block is as old as the call: the renewed session gets the newest one
-                opening = opening + self.brief_events("Live environment update. " + env)
-            for event in opening + self.brief_events(summary):
-                candidate.channel.send(json.dumps(event))
-                if not guest:
-                    context_sent(self.trace, event, 0)
+            if not voice:  # a voice swap seeded the candidate during prewarm (seed_fresh above)
+                opening = self.brief_events(guest.persona) if guest else self.opening_context
+                if not guest and duplex and duplex.floor.available:
+                    opening = opening + self.brief_events(duplex.config.primary_note)
+                env = Call.environment_text(self)
+                if env:  # the opening's block is as old as the call: the renewed session gets the newest one
+                    opening = opening + self.brief_events("Live environment update. " + env)
+                for event in opening + self.brief_events(summary):
+                    candidate.channel.send(json.dumps(event))
+                    if not guest:
+                        context_sent(self.trace, event, 0)
 
             # The provider's turn IDs and clocks belong to this transport, not to the call.
             old.active = False
@@ -4313,12 +4414,16 @@ class Call:
                 guest.audio.clear()
                 guest.on_track(candidate.output)
             else:
+                if voice:
+                    self.lift_swap_hush("cutover")
                 self.primary_audio.source = candidate.output
                 self.flush(self.provider_dc, self.to_provider)
                 if voice:
                     self.primary_voice = voice
-                    self.trace("voice.swapped", voice=voice, recap_turns=len(protocol.exchanges))
-                    self.speak_for(None, "This is the new voice.")
+                    self.trace("voice.swapped", voice=voice, recap_turns=len(protocol.exchanges),
+                               since_final_ms=round(1000 * (time.monotonic() - self.swap_final_at)),
+                               settled=settled())
+                    self.speak_for(None, SWAP_CONFIRMATION)
             if duplex:
                 duplex.transport_replaced(source)
             if grok:

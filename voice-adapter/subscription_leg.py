@@ -9,6 +9,17 @@ from aiortc.mediastreams import MediaStreamError
 import av
 
 
+LOUD = 500  # int16 peak: a candidate's unrouted output above this is speech, not codec noise
+
+
+def loud(frame) -> bool:
+    try:
+        pcm = memoryview(bytes(frame.planes[0])).cast("h")
+        return max(pcm, default=0) >= LOUD or -min(pcm, default=0) >= LOUD
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
 class Microphone(MediaStreamTrack):
     kind = "audio"
 
@@ -67,6 +78,12 @@ class SubscriptionLeg:
         self.ready = asyncio.Event()
         self.media_ready = asyncio.Event()
         self.input = self.output = self.drain = None
+        # A prewarmed candidate is seeded before it speaks. GPT-Live acknowledges every context item
+        # (session.context.appended) and sometimes starts an unprompted reply ("Mm-h", a context echo) once
+        # context lands; settled() says both are over, so a cutover never routes that to the phone.
+        self.context_pending = 0
+        self.reply_open = False
+        self.acked_at = self.reply_done_at = self.loud_at = float("-inf")
 
         @self.peer.on("track")
         def track_received(track):
@@ -86,6 +103,7 @@ class SubscriptionLeg:
                 return
             if not isinstance(event, dict):
                 return
+            self.observe(event)
             if event.get("type") == "session.started":
                 session = event.get("session")
                 expiry = session.get("expires_at") if isinstance(session, dict) else None
@@ -111,11 +129,36 @@ class SubscriptionLeg:
         self.input = Microphone(source, self)
         self.peer.addTrack(self.input)
 
+    def observe(self, event):
+        kind = event.get("type")
+        turn = event.get("turn") if isinstance(event.get("turn"), dict) else {}
+        if kind == "session.context.appended":
+            self.context_pending = max(0, self.context_pending - 1)
+            self.acked_at = time.monotonic()
+        elif kind == "turn.created" and turn.get("role") == "assistant":
+            self.reply_open = True
+        elif kind == "turn.done" and turn.get("role") == "assistant":
+            self.reply_open = False
+            self.reply_done_at = time.monotonic()
+
+    def seed(self, event):
+        """Send one context item to this transport and count it until the provider acknowledges it."""
+        self.channel.send(json.dumps(event))
+        if event.get("type") == "session.context.append":
+            self.context_pending += 1
+
+    def settled(self, quiet=.3):
+        now = time.monotonic()
+        return (not self.context_pending and not self.reply_open
+                and now - max(self.acked_at, self.reply_done_at, self.loud_at) >= quiet)
+
     async def drain_candidate(self, track):
         try:
             while True:
-                await track.recv()
+                frame = await track.recv()
                 self.media_ready.set()
+                if loud(frame):
+                    self.loud_at = time.monotonic()
         except MediaStreamError:
             pass
 
