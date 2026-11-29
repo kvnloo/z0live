@@ -124,6 +124,10 @@ class Handler(BaseHTTPRequestHandler):
                 result = {"ok": True, "version": VERSION}
             elif method == "POST" and path == "/v1/realtime/session":
                 result = store.new_session(device, body)
+            elif method == "POST" and path == "/v1/realtime/swap":
+                result = store.voice_swap(device, body)
+            elif method == "POST" and path == "/v1/realtime/swap/commit":
+                result = store.voice_swap_commit(device, body)
             elif method == "POST" and path == "/v1/live/calls":
                 result = store.live.open(device, body)
             elif method == "GET" and path == "/v1/live/trace":

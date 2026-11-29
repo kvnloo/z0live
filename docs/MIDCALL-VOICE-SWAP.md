@@ -13,6 +13,30 @@ With `Z0LIVE_MIDCALL_VOICE_SWAP=1`, a finalized standalone `Switch to Ember` on 
 
 Not covered: Grok actor/engine changes, public OpenAI Realtime desktop, guest/duplex or meeting calls, or production speech/latency. Disabled by default. This candidate is based on the conflict-resolved preference integration and includes the current main status refresh. Qualify with an isolated real-provider test and an output recording; the normal input-only trace WAV cannot prove what the listener heard. The replacement's first media frame may be silence; it is not evidence the confirmation has been spoken. Apply only with `/api/now` reporting `call.live == false` and no voice trace newer than 120 seconds, preserving the prior release for rollback.
 
+## Desktop direct OpenAI Realtime candidate
+
+Same flag (`Z0LIVE_MIDCALL_VOICE_SWAP=1`, read by the desktop broker). With it unset the broker never advertises the swap and `gesture-client.mjs` behaves as before; the only client difference is the extra `voice_swap` capability string in its mint context.
+
+Flow (`desktop/z0live_desktop/voice_swap.py`, `desktop/realtime-voice-swap.mjs`, `desktop/gesture-client.mjs`):
+
+1. The model calls `set_voice_preference`. The broker reads the owner's **finalized** transcript for the response's input item (the existing `realtime-final:<item>` binding), never the model's arguments. A standalone "switch to / use <voice>" (named or described, no other changes, no "next call") on an eligible call returns a single-use swap grant instead of saving. One grant per input item and one open switch per call.
+2. The page answers the old model with a silent `switching` receipt (no continuation, so the old voice says nothing) and posts `POST /v1/realtime/swap`. The broker mints a second credential for the **same broker session id** whose instructions carry the persona, the last 12 transcript lines (≤300 chars each, ≤3000 total) and the last 12 tool-call ledger pointers (name, call id, result recorded or not; no arguments), plus an instruction not to greet, restate or redo them.
+3. The candidate connects with a silent audio sender (`addTransceiver`, no track) and a muted output element. It cannot hear, answer or barge in.
+4. Cutover happens only once the candidate has its data channel, remote media and a connected peer, **and** the floor is a turn boundary: no response active or being created, no tool call pending, the owner not speaking, no model or preview audio playing, no queued receipts, and 350 ms of quiet. The page then moves the same microphone track onto the candidate sender (`replaceTrack`, so capture and mute state carry over and the mic is never reopened), checks the floor again, unmutes the candidate, mutes and detaches the old output and closes the old provider. Exactly one output element is ever unmuted.
+5. The new peer speaks one confirmation (`This is <Voice>.`, `tool_choice: none`). After that response finishes (or after 10 s), the page commits `cutover` and the broker writes the original utterance through the existing backup-first `voice_prefs.apply` store. A replayed commit returns the same receipt and does not write again.
+
+Failure and replay controls: a rejected SDP, no media within 15 s, a provider `error` while staged, no boundary within 15 s, barge-in before the grant arrives, the call ending, a mint failure or an expired grant (30 s to mint, 45 s staged) all close the candidate, keep the old voice and commit `failed`, which never writes a preference. When the switch fails, the old voice says once that it couldn't switch, waiting for a free floor. Events from a retired or staged peer never change call state. In-flight tool results go to the peer that asked for them, and cutover waits for them. Inbox results relay through whichever peer owns the call, once. A tool call from the new peer before the owner has spoken on it is refused as `voice_handoff_replay` without executing. Worker operations, lanes, call ids and the event log stay keyed to the one broker session.
+
+Scope: owner-paired `web` (gesture-client) realtime sessions only. Voice-scoped `z0bridge:` identities cannot reach the swap routes, and Dash/Bidi, attached Hermes calls, the voice-adapter phone path, and guest or duplex calls are out of scope.
+
+Latency definition: t0 = the page receives the broker's grant for the finalized command. `command_to_cutover_ms` = t0 → the candidate owns mic and output. `command_to_confirm_audio_ms` = t0 → the candidate's first `output_audio_buffer.started`. The page reports both in the commit, and the broker stores them in the `voice-swap:<id>` receipt event. Replay numbers are synthetic (faked provider, no network). With an idle floor they mostly reflect the 350 ms quiet hold, so they are not a production or audible-gap measurement.
+
+Desktop replay (real broker in-process, real page callback in a vm, OpenAI transports faked):
+
+```sh
+cd desktop && python3 -B -m unittest tests.test_voice_swap
+```
+
 ## Replay
 
 In `voice-adapter`, use the existing adapter venv and run:

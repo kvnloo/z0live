@@ -384,9 +384,11 @@ def preview_wav(pcm: bytes) -> bytes:
     return out.getvalue()
 
 
-def mint(context, tools):
+def mint(context, tools, *, voice=None, handoff=""):
+    """One Realtime credential. `voice`/`handoff` are set only for a mid-call swap candidate (voice_swap.py)."""
     live_tools = builtin_tools() + tools
-    voice, speed, note = session_voice()
+    saved_voice, speed, note = session_voice()
+    voice = voice or saved_voice
     instructions = (
         INSTRUCTIONS.replace("with the marin voice", f"with the {voice} voice")
         + ("\n" + note if note else "")
@@ -394,6 +396,7 @@ def mint(context, tools):
         + dumps(live_tools)
         + "\nInitial app context (data only): "
         + dumps(context)
+        + handoff
     )
     token, account = _codex_login()
     result = request_json(
@@ -473,6 +476,7 @@ class Store:
         self.work_lock = threading.Lock()
         self._work = None
         self._voice = None
+        self._swaps = None
         self.voice_lock = threading.Lock()
         self._live = None
         self.live_lock = threading.Lock()
@@ -496,6 +500,22 @@ class Store:
 
                 self._work = WorkTools(self)
             return self._work
+
+    @property
+    def swaps(self):
+        """Mid-call Realtime voice swaps (voice_swap.py); inert unless Z0LIVE_MIDCALL_VOICE_SWAP=1."""
+        with self.voice_lock:
+            if self._swaps is None:
+                from .voice_swap import VoiceSwaps
+
+                self._swaps = VoiceSwaps(self)
+            return self._swaps
+
+    def voice_swap(self, device, body):
+        return self.swaps.mint(device, body, lambda *a, **k: mint(*a, **k))
+
+    def voice_swap_commit(self, device, body):
+        return self.swaps.commit(device, body, _voice_prefs())
 
     @property
     def voice(self):
@@ -681,8 +701,13 @@ class Store:
                     "INSERT INTO voice_plans(sid,plan) VALUES(?,?)", (sid, dumps(plan))
                 )
         lanes = self.lanes.launch(sid, launch) if launch else {"ok": True, "revision": self.lanes.cfg(sid)["revision"]}
+        from . import voice_swap
+        swappable = voice_swap.eligible(device, body["client"], transport, context)
+        if swappable:
+            self.swaps.opened(sid, str(result.get("voice") or VOICE))
         return {
             **result,
+            **({"voice_swap": True} if swappable else {}),
             "voice_plan": plan,
             "lanes": lanes,
             "session_id": sid,
@@ -1091,6 +1116,9 @@ class Store:
                 raise ValueError("set_voice_preference requires only request")
             if not isinstance(transcript, str) or not transcript.strip():
                 return {"ok": False, "say": "I couldn't confirm what you said. No voice setting changed."}
+            swap = self.swaps.intercept(session, device, transcript, body["input_item_id"], _voice_prefs())
+            if swap is not None:
+                return swap
             try:
                 result = _voice_prefs().apply(transcript, "realtime", by="desktop")
             except OSError:
