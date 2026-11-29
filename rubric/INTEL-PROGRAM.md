@@ -12,7 +12,7 @@ Call-start gates: `call_start_signaling_p90_s <= 0.5` and `call_start_unmute_p90
 signaling request and first input-audio unmute from call.start, not the first reply. Startup includes attempts with no
 user turn. Each p90 uses nearest rank and has its own sample count; a missing endpoint is unmeasured, not zero or a pass.
 A KEEP needs: pre-registered hypothesis, one change, a harness number beyond its noise band, tests green, and (for
-claims about Kevin's experience) a later rubric window that moves. Offline bench wins alone are "KEEP(bench)", never "improved".
+claims about user experience) a later rubric window that moves. Offline bench wins alone are "KEEP(bench)", never "improved".
 
 ## Every wake (ONE iteration, then stop)
 1. Gates: no open call (lsof -nP -iTCP:9168 -sTCP:ESTABLISHED empty; newest voice-traces file older than 2 min) for anything touching
@@ -28,9 +28,9 @@ claims about Kevin's experience) a later rubric window that moves. Offline bench
    known failure: test_smol_answer_is_plain_and_driver_only_if_it_adds). Score on a replay of production traces when the lever is replayable (bench/call_scorecard.py
    or replay-fixtures), else on bench/suite. Push exp/intel-<id> and open a PR into fix/chat-skip-subagent. NEVER push main. Deploy ONLY per "Auto-deploy" below.
 5. Append one row to intel-ledger.tsv: id, at, lever, rubric metric, before, after, noise band, outcome (KEEP(bench)|REVERT|NULL|BLOCKED), pr, receipts.
-   Write heartbeat to intel-heartbeat.md (what changed, why, what failed, next move, 5 lines max). Report to Kevin ONLY if a KEEP shipped to prod, a gate is stuck > 24 h, or step A calls for a regression notice.
-6. Commit identity: Kevin Rajan <7121943+kvnloo@users.noreply.github.com> (git -c user.name/user.email). The ledger module (voice-adapter/ledger.py, branch feat/ledger) may be used to open an item for each lever once it is on fix/chat-skip-subagent.
-7. Privacy: kvnloo/z0live is PUBLIC and research/ is mirrored. No call transcripts or Kevin's words in git, PRs, ledger or heartbeat: counts and made-up text only.
+   Write heartbeat to intel-heartbeat.md (what changed, why, what failed, next move, 5 lines max). Report to the owner ONLY if a KEEP shipped to prod, a gate is stuck > 24 h, or step A calls for a regression notice.
+6. Use the configured commit identity. The ledger module (voice-adapter/ledger.py, branch feat/ledger) may be used to open an item for each lever once it is on fix/chat-skip-subagent.
+7. Privacy: the repository is public and research/ is mirrored. Keep call transcripts and user quotes out of Git, PRs, the ledger, and the heartbeat. Use counts and synthetic text only.
 
 ## Auto-deploy with rollback
 These are the existing Studio conductor rules, not authorization to enable deployments on other hosts.
@@ -75,7 +75,7 @@ B. DEPLOY a lever only if ALL hold: no active intel deploy is still waiting for 
    the main checkout, whose script is stale). release.sh runs voice-adapter/.venv/bin/python OF THE WORKTREE: re-create the .venv symlink
    after committing (it stays untracked) or the roll exits 1 silently. Verify: route.json steady, the active slot links to releases/<sha>, and
    the active profile's `plugins/z0live` points to the same release. Log "deployed" with prev_sha = the release active before.
-   Comment on the PR that it shipped. One line to Kevin: what shipped, the replay number, and that step A gates startup from the first measured call and turn metrics after 2 scored calls.
+   Comment on the PR that it shipped. Send the owner one line with what shipped, the replay number, and the evidence thresholds for step A.
 C. At most one deploy per wake and per 24 h. Never touch atlas-engine-tv, the conductor, or another workstream's release.
 
 ## Ranked backlog (from the 11-27 baseline; see S3-REPORT.md for evidence)
@@ -86,6 +86,6 @@ C. At most one deploy per wake and per 24 h. Never touch atlas-engine-tv, the co
 4. `turns_no_audible_reply_pct`: use replay to distinguish intended silence from missing audio.
 5. `ttfw_p90_s`: replay the slowest turns to find which leg causes the delay.
 6. Prediction and pre-warm: with a cached brief, try speculative pre-fetch of the likely next topic into the voice
-   context while he talks (idea-interrupt), scored on replay: does the pre-fetched fact appear in the answer Kevin accepted? Needs a prediction-hit metric first.
+   context while the user talks. Use replay to check whether the prefetched fact appears in the accepted answer. Define a prediction-hit metric first.
 7. Instrument: the realtime provider usage event has no cached-token field, so voice-leg prompt-cache hit is unobservable; add a proxy (instructions_sha256 stable + TTFW by turn
    index) before claiming caching wins on the voice leg.

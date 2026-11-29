@@ -1,4 +1,4 @@
-"""Cheap complaint/correction/repeat detector for Kevin-style messages (stdlib). Calibrated against HRE phone labels."""
+"""Detect likely complaints, corrections, and repeated requests with a regex."""
 import re
 RX = re.compile(r"""(?ix)
  \b(i\s+(already|just)\s+(said|told|asked|mentioned)|as\s+i\s+said|i\s+said|i\s+asked|i\s+told\s+you|again\b|still\s+(not|no|isn|doesn|didn|hasn|nothing)|
