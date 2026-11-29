@@ -30,6 +30,8 @@ def jwt(seconds):
 
 class OpenAILoginTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        live._LOGIN_CACHE.clear()
+        self.addCleanup(live._LOGIN_CACHE.clear)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.cli = self.root / "legacy"
         self.cli.mkdir()
@@ -86,6 +88,35 @@ def resolve_codex_runtime_credentials(*, refresh_if_expiring):
         fresh = jwt(3600)
         os.environ["FIXTURE_LOGIN"] = json.dumps({"token": jwt(10), "refreshed": fresh})
         self.assertEqual(live.codex_headers()["Authorization"], "Bearer " + fresh)
+
+    def test_login_helper_runs_once_while_the_token_is_fresh(self):
+        """The helper imports Hermes (5-15 s on 11-29): /status and the call must share one spawn."""
+        os.environ["FIXTURE_LOGIN"] = json.dumps({"token": jwt(3600)})
+        with patch.object(live, "_spawn_hermes_openai_login", wraps=live._spawn_hermes_openai_login) as spawn:
+            first = live.codex_headers()
+            os.environ["FIXTURE_LOGIN"] = "{}"  # a second spawn would now fail
+            second = live.codex_headers()
+        self.assertEqual(spawn.call_count, 1)
+        self.assertEqual(first["Authorization"], second["Authorization"])
+
+    def test_login_helper_runs_again_inside_the_expiry_margin(self):
+        os.environ["FIXTURE_LOGIN"] = json.dumps({"token": jwt(120)})  # exp inside LOGIN_REUSE_MARGIN
+        fresh = jwt(3600)
+        with patch.object(live, "_spawn_hermes_openai_login", wraps=live._spawn_hermes_openai_login) as spawn:
+            live.codex_headers()
+            os.environ["FIXTURE_LOGIN"] = json.dumps({"token": fresh})
+            self.assertEqual(live.codex_headers()["Authorization"], "Bearer " + fresh)
+        self.assertEqual(spawn.call_count, 2)
+
+    async def test_concurrent_status_and_call_share_one_spawn(self):
+        os.environ["FIXTURE_LOGIN"] = json.dumps({"token": jwt(3600)})
+        with patch.object(live, "_spawn_hermes_openai_login", wraps=live._spawn_hermes_openai_login) as spawn:
+            await asyncio.gather(*(live.asyncio.to_thread(live.codex_headers) for _ in range(3)))
+        self.assertEqual(spawn.call_count, 1)
+
+    def test_sdp_candidates_lists_addresses_only(self):
+        sdp = "v=0\r\na=ice-pwd:secret\r\na=candidate:1 1 UDP 2122252543 192.168.1.11 60504 typ host\r\n"
+        self.assertEqual(live.sdp_candidates(sdp), ["host 192.168.1.11:60504/udp"])
 
     def test_unset_override_uses_signed_in_primary_profile(self):
         del os.environ["Z0LIVE_OPENAI_HERMES_PROFILE"]
