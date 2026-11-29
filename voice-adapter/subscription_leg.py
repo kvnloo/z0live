@@ -19,6 +19,8 @@ class Microphone(MediaStreamTrack):
     async def recv(self):
         frame = await self.source.recv()
         if self.leg.active:
+            if self.leg.uplink_tap:
+                self.leg.uplink_tap(frame)
             return frame
         silence = av.AudioFrame(format=frame.format.name, layout=frame.layout.name, samples=frame.samples)
         silence.pts, silence.time_base, silence.sample_rate = frame.pts, frame.time_base, frame.sample_rate
@@ -34,9 +36,10 @@ class Microphone(MediaStreamTrack):
 class Speaker(MediaStreamTrack):
     kind = "audio"
 
-    def __init__(self, source):
+    def __init__(self, source, tap=None):
         super().__init__()
         self.source = source
+        self.tap = tap
         self.next_at = Fraction(0)
 
     async def recv(self):
@@ -54,12 +57,15 @@ class Speaker(MediaStreamTrack):
         frame.time_base = Fraction(1, frame.sample_rate)
         frame.pts = int(self.next_at * frame.sample_rate)
         self.next_at += Fraction(frame.samples, frame.sample_rate)
+        if self.tap:
+            self.tap(frame)
         return frame
 
 
 class SubscriptionLeg:
-    def __init__(self, trace, received_event, failed, output, *, active=False):
+    def __init__(self, trace, received_event, failed, output, *, active=False, uplink_tap=None):
         self.active = active
+        self.uplink_tap = uplink_tap
         self.created = time.monotonic()
         self.expires = None
         self.peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))

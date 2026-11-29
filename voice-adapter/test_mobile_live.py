@@ -720,7 +720,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await manager.close()
 
-    async def test_renewal_replays_brief_and_recap_without_renegotiating_phone(self):
+    async def test_start_and_renewal_keep_brief_off_wire_and_phone_connected(self):
         phone = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         self.peers.append(phone)
         phone.addTrack(AudioStreamTrack())
@@ -738,6 +738,15 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
             while dc.readyState != 'open' or not self.provider_channels:
                 await asyncio.sleep(.01)
             old = self.provider_channels[0]
+            opening = await self.received.get()
+            self.assertEqual(opening['type'], 'session.context.append')
+            opened = ''.join(c['text'] for c in opening['content'])
+            self.assertIn('Delegate lookups', opened)
+            self.assertIn('approvals', opened)
+            self.assertLessEqual(len(opened.encode()), 500)
+            await asyncio.sleep(.1)  # let the initial environment watch and provider channel drain
+            self.assertTrue(self.received.empty(), 'startup must not send the environment or full brief')
+            self.assertIn('The call brief fixture is purple', call.host_context())
             old.send(json.dumps({'type': 'turn.done', 'turn': {'role': 'user', 'transcript': 'Remember violet'}}))
             while (await incoming.get()).get('delta') != 'Remember violet':
                 pass
@@ -752,8 +761,10 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 context += ' '.join(c.get('text', '') for c in event.get('content', []))
             self.assertEqual(new.readyState, 'open')
             self.assertIn('Remember violet', context)
-            self.assertIn('The call brief fixture is purple', context)
-            self.assertIn('Continuing the same call', context)
+            self.assertNotIn('The call brief fixture is purple', context)
+            self.assertIn('silent recap', context)
+            self.assertEqual(context.count('You are Hermes'), 1)
+            self.assertLessEqual(len(context.encode()), 1030)
             self.assertEqual(phone.connectionState, 'connected')
             self.assertEqual(dc.readyState, 'open')
             self.assertFalse(call.closed)
@@ -862,9 +873,8 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         context = [row for row in map(json.loads, trace.read_text().splitlines()) if row['ev'] == 'context.sent']
         setup, = [row for row in context if row['type'] == 'signaling.session']
         self.assertEqual(setup['turn_id'], 0)
-        # The persona plus the call's live environment block (live_env), read at setup: more than the persona alone.
-        self.assertNotEqual(setup['instructions_sha256'], hashlib.sha256(live.PERSONA.encode()).hexdigest())
-        self.assertGreater(setup['instructions_bytes'], len(live.PERSONA.encode()))
+        self.assertEqual(setup['instructions_sha256'], hashlib.sha256(live.GPT_OPENING.encode()).hexdigest())
+        self.assertLessEqual(setup['instructions_bytes'], 500)
         self.assertTrue(any(row['type'] == 'session.context.append' and row['turn_id'] == 0 for row in context))
         reply, = [row for row in context if row.get('did') == 'd1']
         self.assertEqual(reply['turn_id'], 1)
