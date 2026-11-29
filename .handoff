@@ -1,0 +1,4 @@
+who: @pc (Studio runtime maintenance and scheduled-wake verification, t_94e64171)
+why kept: This is the live `main` checkout for the Studio `tek` cron jobs `z0live-intel-climb` and `z0live-rubric-snapshot`. Their file symlinks under `~/.local/share/z0live/rubric/` point here. Do not remove or switch this checkout until those links have been migrated and verified.
+state: `main` is at `ed20144a02e9b8b1a788ca2db8f01a1739e77836` (merged PR #213) and matches GitHub. `chore/version-rubric` also matches its GitHub ref. There are no unpublished commits or tracked edits. This note is local only.
+next: Verify the next scheduled wake on t_94e64171. The migration receipt and rollback command are on t_d90683b2. Runtime data stays outside Git.
