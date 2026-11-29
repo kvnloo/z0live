@@ -140,7 +140,8 @@ CLIMB = re.compile(r"hill\s*-?\s*climb|\bclimb\b", re.I)
 # says "lanes", "running" or "cards" ("give me the OSS repo rundown" is about repos, not a lane count).
 SUBJECT = re.compile(r"\b(?:repos?|repositor(?:y|ies)|oss|open[- ]source|github|pull requests?|prs?|branch(?:es)?|"
                      r"commits?|code|files?|rundown|run-down|overview|summar(?:y|ize|ise)|explain|describe|compare|"
-                     r"review|walk me through|breakdown|details? (?:on|of|about)|why|history|logs?)\b", re.I)
+                     r"review|walk me through|breakdown|details? (?:on|of|about)|why|history|logs?|"
+                     r"how far did we get|how many models did we try)\b", re.I)
 
 
 def exact_topics(request: str) -> list[str]:

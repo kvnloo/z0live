@@ -2098,7 +2098,7 @@ class Call:
                     self.protocol.asked.clear()
                     self.protocol.last_request = final_action
             if not handled and live_status.topics(final_action):
-                self.spawn(self.status_answer(did, final_action))
+                self.spawn(self.status_answer(did, final_action, turn=self.card_turn))
         if self.relay and from_provider and heard is None and not self.approvals and not handled:
             if kind == "input_transcript.added" and self.protocol.turn_text["user"]:
                 self.spawn(self.relay.transcript(self.protocol.turn_text["user"], False))
@@ -3187,7 +3187,7 @@ class Call:
     async def status_read(self, topics, request=""):
         return await asyncio.to_thread(live_status.read, topics, self.status_reader(), self.status_clock(), request)
 
-    async def status_answer(self, did, request) -> bool:
+    async def status_answer(self, did, request, *, turn=None) -> bool:
         """N216: a status question (lanes running, hill climbs, blockers, a card or job, latency) is answered from the
         live records read now, with the read time, never by a model or a cached snapshot. Before delegation.start, so
         asking "how many lanes" never starts lanes. The answer is the request's ledger result; the voice is told to say
@@ -3198,11 +3198,15 @@ class Call:
         if self.background_owns(did, request):  # F2: one voice per ask; the delegation's answer is the answer
             self.trace("status.yield", did=did, topics=topics, why="background_owns")
             return False
-        # One utterance is one answer: the owner's turn.done answers it at once, and the voice's delegation of the same
-        # question (if it sends one) within 20 s is swallowed. Probe 11-28 03:16: the voice said "Let me check.", sent
-        # no delegation, and 70 s later said "Three lanes are active right now." (0 TV lanes, 1 card were running).
-        now, key = time.monotonic(), " ".join(sorted(topics)) + "\0" + " ".join(live_status.CARD_ID.findall(request))
+        # Deduplicate a provider's sidecar for this utterance, not a caller's next status check. The same records
+        # can change between consecutive turns, even when the question is identical.
+        now = time.monotonic()
+        key = (self.card_turn if turn is None else turn, tuple(sorted(topics)),
+               tuple(sorted(live_status.CARD_ID.findall(request))))
         recent = self.__dict__.setdefault("status_done", {})
+        for k, checked_at in list(recent.items()):
+            if now - checked_at >= 20:
+                del recent[k]
         if now - recent.get(key, -99) < 20:
             self.trace("status.repeat", did=did, topics=topics)
             return True
