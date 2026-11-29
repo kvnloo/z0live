@@ -51,12 +51,12 @@ def get(port, path):
         conn.close()
 
 
-def ready(jobs, port):
+def ready(jobs, port, *, path="/_z0live/ready"):
     pid = jobs.pid(port)
     if pid is None:
         return False
     try:
-        status, _, body = get(port, "/_z0live/ready")
+        status, _, body = get(port, path)
         return status == 200 and json.loads(body) == {"ready": True, "pid": pid}
     except (OSError, ValueError, http.client.HTTPException):
         return False
@@ -103,8 +103,8 @@ def roll(slots, jobs, release, proxy_port=9165):
             print(f"Slot {other} retired; slot {active} is active", flush=True)
             return
 
-        if not ready(jobs, active):
-            raise RuntimeError(f"Active slot {active} is not ready")
+        if not ready(jobs, active, path="/health"):
+            raise RuntimeError(f"Active slot {active} is not serving")
         if release is None:
             raise RuntimeError("Pass a prepared release directory to start a rollout")
         release = release.resolve(strict=True)
@@ -123,7 +123,8 @@ def roll(slots, jobs, release, proxy_port=9165):
             slots.write(Route(active, "staging"))
         if pid is None:
             jobs.start(other)
-        wait_for(lambda: ready(jobs, other), 45, f"Slot {other} is not ready; route unchanged")
+        # The Hermes launcher and login helper can take up to 5s + 40s.
+        wait_for(lambda: ready(jobs, other), 60, f"Slot {other} is not ready; route unchanged")
         slots.write(Route(other, "draining"))
         print(f"New calls: slot {other}. Draining slot {active}.", flush=True)
         proxy_routes_to(proxy_port, other)
