@@ -1,0 +1,8 @@
+Owner: tek
+Task: t_d56d3440
+Why retained: the attended core-broker cutover runbook on the card references this checkout for staging the reviewed commit. Keep it until tek finishes or updates that runbook.
+Branch: feat/core-release
+Commit: 1a2e19d69d5140a5c1421d12b7f5348eeb3793eb
+PR: https://github.com/kvnloo/z0live/pull/208
+Publication: git ls-remote verified that origin's refs/heads/feat/core-release matches this commit exactly. The local branch has no upstream tracking ref; no new push is needed. No source edits are pending here.
+Scope: this is the release checkout, not the live checkout or the private rescue branch. Do not switch the service unattended.
