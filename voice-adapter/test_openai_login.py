@@ -115,8 +115,8 @@ def resolve_codex_runtime_credentials(*, refresh_if_expiring):
         self.assertEqual(spawn.call_count, 1)
 
     def test_sdp_candidates_lists_addresses_only(self):
-        sdp = "v=0\r\na=ice-pwd:secret\r\na=candidate:1 1 UDP 2122252543 192.168.1.11 60504 typ host\r\n"
-        self.assertEqual(live.sdp_candidates(sdp), ["host 192.168.1.11:60504/udp"])
+        sdp = "v=0\r\na=ice-pwd:secret\r\na=candidate:1 1 UDP 2122252543 192.0.2.11 60504 typ host\r\n"
+        self.assertEqual(live.sdp_candidates(sdp), ["host 192.0.2.11:60504/udp"])
 
     def test_unset_override_uses_signed_in_primary_profile(self):
         del os.environ["Z0LIVE_OPENAI_HERMES_PROFILE"]
