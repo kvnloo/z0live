@@ -31,6 +31,7 @@ DEFAULTS = {
     "z0live_repo": "",  # empty = this plugin's own tree
     "lanes_file": "~/.z0int/config/z0live-lanes.json",
     "tiers_file": "~/.config/z0live/tiers.json",
+    "layout_file": "~/.config/z0live/layout.json",
     "voices_file": "~/.config/z0live/voices.json",
     "traces_dir": "~/.local/share/z0live/voice-traces",
     "lane_url": "http://127.0.0.1:8646",
@@ -105,7 +106,9 @@ def latest_call(traces: Path) -> Dict[str, Any]:
 def make_status(cfg):
     def handle(args: Dict[str, Any], **_kw: Any) -> str:
         try:
-            tiers = _read_json(_path(cfg("tiers_file"))) or "defaults in voice-adapter/tiers.py"
+            layout = _layout_module().load(_path(cfg("layout_file")))
+            tiers = (_layout_module().tiers(layout) if layout else _read_json(_path(cfg("tiers_file")))) \
+                or "defaults in voice-adapter/tiers.py"
             guest = (_read_json(_path(cfg("voices_file"))) or {}).get("guest") or "off"
             return json.dumps({"engine": _engine(_path(cfg("lanes_file"))), "guest": guest, "tiers": tiers,
                                "lane_server": _lane_server(cfg("lane_url")),
@@ -155,7 +158,17 @@ def make_configure(cfg):
             if guest:
                 _write_json(_path(cfg("voices_file")), {"guest": "" if guest == "off" else guest})
                 done["guest"] = guest
-            if reset:
+            layout_file = _path(cfg("layout_file"))
+            if (reset or "tiers" in args) and layout_file.is_file():
+                # The layout wins over tiers.json once it exists, so tier edits go into it (one source of truth).
+                mod = _layout_module()
+                try:
+                    voice = mod.VOICE_DEFAULT if reset else mod.from_tiers(args["tiers"])
+                    mod.change(lambda lay: {**lay, "voice": voice}, by="z0live_configure", path=layout_file)
+                except ValueError as exc:
+                    return json.dumps({"error": str(exc)})
+                done["tiers"] = "defaults" if reset else args["tiers"]
+            elif reset:
                 _path(cfg("tiers_file")).unlink(missing_ok=True)
                 done["tiers"] = "defaults"
             elif "tiers" in args:
@@ -183,12 +196,51 @@ def _desktop_module(name):
     return importlib.import_module(f"{package}.{name}")
 
 
+def _layout_module():
+    """voice-adapter/lane_layout.py by path (stdlib only): the same store the call and the TV conductor read."""
+    name = "_z0live_plugin_lane_layout"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, ROOT / "voice-adapter/lane_layout.py")
+        if spec is None or spec.loader is None:
+            raise ImportError("z0live lane_layout is missing")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+    return sys.modules[name]
+
+
+LAYOUT_ACTIONS = ("list", "add", "remove", "set")
+
+
 def make_lanes(cfg, installed):
+    def layout(args, request):
+        mod, path = _layout_module(), _path(cfg("layout_file"))
+        began = time.monotonic()
+        if args.get("action"):
+            out = mod.act(args["action"], args.get("model") or "", args.get("count"), args.get("role") or "",
+                          by="hermes", path=path)
+        else:
+            out = mod.run(request, by="hermes", path=path) if request else mod.act("list", path=path)
+            if out is None:
+                return None
+        out["ms"] = round((time.monotonic() - began) * 1000, 1)
+        out["file"] = str(path)
+        return out
+
     def handle(args: Dict[str, Any], **_kw: Any) -> str:
+        args = args or {}
         try:
+            request = (args.get("request") or "").strip()
+            if args.get("action") or request.lower() != "board" and not request.lower().startswith("board "):
+                try:
+                    out = layout(args, request)
+                except ValueError as exc:  # LayoutError: unknown model, caps
+                    return json.dumps({"ok": False, "error": str(exc)})
+                if out is not None:
+                    return json.dumps(out, ensure_ascii=False)
+            request = request[6:].strip() if request.lower().startswith("board") else request
             if not installed():
                 return json.dumps({"ok": False, "error": "z0live stack not configured"})
-            request = (args.get("request") or "").strip()
             path = _path(cfg("lanes_file"))
             intent = _desktop_module("lanes_intent")
             if not request or request == "status":
@@ -199,6 +251,112 @@ def make_lanes(cfg, installed):
             return json.dumps({"ok": False, "error": str(exc)})
         except Exception as exc:  # a tool handler never raises
             return json.dumps({"ok": False, "error": f"z0live_lanes failed: {type(exc).__name__}"})
+    return handle
+
+
+def _jobs_module(root):
+    """voice-adapter/jobs.py loaded by path (stdlib only), so the tool and `z0live job` share one runner."""
+    key = "_z0live_plugin_jobs"
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, Path(root) / "voice-adapter/jobs.py")
+        if spec is None or spec.loader is None:
+            raise ImportError("z0live jobs runner is missing")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
+def make_job(cfg):
+    def handle(args: Dict[str, Any], **_kw: Any) -> str:
+        try:
+            jobs = _jobs_module(_path(cfg("z0live_repo") or ROOT))
+            action = (args.get("action") or "list").strip()
+            if action == "start":
+                return json.dumps(jobs.start(
+                    args.get("brief") or "", title=args.get("title") or "", engine=args.get("engine") or "kanban",
+                    model=args.get("model") or "", provider=args.get("provider") or "", item=args.get("item") or "",
+                    call=args.get("call") or "", cmd=args.get("cmd") or "", workspace=args.get("workspace") or "",
+                    goal=args.get("goal") is not False, by="agent", bot=args.get("bot") or ""))
+            if action in ("status", "stop"):
+                if not args.get("id"):
+                    return json.dumps({"ok": False, "error": f"{action} needs id"})
+                return json.dumps(getattr(jobs, action)(args["id"]))
+            if action == "list":
+                return json.dumps({"ok": True, "jobs": jobs.list_jobs(bool(args.get("open_only")))})
+            return json.dumps({"ok": False, "error": "action is start, status, list or stop"})
+        except Exception as exc:  # a tool handler never raises
+            return json.dumps({"ok": False, "error": f"z0live_job failed: {type(exc).__name__}"})
+    return handle
+
+
+def _ask_module(root):
+    """voice-adapter/ask_bot.py loaded by path (stdlib only): the tool, `z0live ask` and the voice share one sender."""
+    key = "_z0live_plugin_ask"
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, Path(root) / "voice-adapter/ask_bot.py")
+        if spec is None or spec.loader is None:
+            raise ImportError("z0live ask_bot is missing")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
+def _profile_name() -> str:
+    home = os.environ.get("HERMES_HOME") or ""
+    return Path(home).name if "/profiles/" in home else "default"
+
+
+def _active_profile() -> str:
+    """The profile of the turn being built: Hermes' context-local home (one dashboard process serves every
+    profile), else HERMES_HOME."""
+    try:
+        from hermes_constants import get_hermes_home  # Hermes' own; absent when the plugin runs outside Hermes
+        home = Path(get_hermes_home())
+        return home.name if home.parent.name == "profiles" else "default"
+    except Exception:  # noqa: BLE001
+        return _profile_name()
+
+
+def _chat_notes_module(root):
+    """voice-adapter/chat_notes.py loaded by path (stdlib only): the adapter writes the call record, this reads it."""
+    key = "_z0live_plugin_chat_notes"
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, Path(root) / "voice-adapter/chat_notes.py")
+        if spec is None or spec.loader is None:
+            raise ImportError("z0live chat_notes is missing")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
+def make_chat_note_hook(cfg):
+    """pre_llm_call: the chat a voice call is bound to hears, once, that the call started, and once that it ended
+    (with its summary path), as labelled turn context. Any other chat or profile gets nothing; never raises."""
+    def hook(session_id: str = "", parent_session_id: str = "", **_kw: Any):
+        try:
+            notes = _chat_notes_module(_path(cfg("z0live_repo") or ROOT))
+            base = _path(os.environ.get("Z0LIVE_CHAT_NOTES_DIR") or notes.DEFAULT_ROOT)
+            text = notes.take(_active_profile(), str(session_id or ""), str(parent_session_id or ""), base=base)
+        except Exception as exc:  # noqa: BLE001 - a hook never breaks a turn
+            logger.debug("z0live chat note skipped: %s", type(exc).__name__)
+            return None
+        return {"context": text} if text else None
+    return hook
+
+
+def make_ask(cfg):
+    def handle(args: Dict[str, Any], **_kw: Any) -> str:
+        try:
+            if _profile_name() == "guest":  # never: also gated by check_fn, this is the second lock
+                return json.dumps({"ok": False, "error": "the guest profile cannot message other bots"})
+            ask = _ask_module(_path(cfg("z0live_repo") or ROOT))
+            return json.dumps(ask.ask(args.get("profile") or "", args.get("message") or "", call=args.get("call") or "",
+                                      item=args.get("item") or "", by="agent", via="chat"))
+        except Exception as exc:  # a tool handler never raises
+            return json.dumps({"ok": False, "error": f"z0live_ask failed: {type(exc).__name__}"})
     return handle
 
 
@@ -264,10 +422,63 @@ CONFIGURE_SCHEMA = {
 }
 LANES_SCHEMA = {
     "name": "z0live_lanes",
-    "description": ("Show or change the desktop broker's helper-lane board, separate from the adapter's model tiers. "
-                    "Pass the owner's words, e.g. 'gimme 2 fast lanes, 2 small, 2 large, one council'. "
-                    "Leave request empty for board status."),
-    "parameters": {"type": "object", "properties": {"request": {"type": "string"}}, "additionalProperties": False},
+    "description": ("The model lanes attached to the owner's conversation, one instant call; the voice call and the TV "
+                    "conductor both read this layout. action=list shows it. add/remove/set change it: 'add 3 sol "
+                    "lanes' -> action=add, model=sol, count=3. Models: haiku, sonnet, opus, sol (GPT 6.2 Sol), sr "
+                    "(semantic router, free hosts), fable (worker only). Caps: 6 answer lanes per tier, 18 worker lanes per model, 30 in all; an error lists the valid choices. role: research (default; worker lanes, the "
+                    "TV agents that work an ask for minutes), voice (answer lanes that race on every spoken request, "
+                    "in the model's home tier: haiku fast, sonnet/sol medium, opus slow), or fast/medium/slow. "
+                    "Without a count, remove drops all of that model from that role. Returns the new layout and a "
+                    "one-line 'say' to repeat. Or pass the owner's words as request. request='board ...' edits the "
+                    "desktop broker's helper board instead."),
+    "parameters": {"type": "object", "additionalProperties": False, "properties": {
+        "action": {"type": "string", "enum": list(LAYOUT_ACTIONS)},
+        "model": {"type": "string", "enum": ["haiku", "sonnet", "opus", "sol", "astra", "terra", "luna", "sr", "fable"]},
+        "count": {"type": "integer", "minimum": 0, "maximum": 18},
+        "role": {"type": "string", "enum": ["research", "voice", "fast", "medium", "slow"]},
+        "request": {"type": "string"},
+    }},
+}
+JOB_SCHEMA = {
+    "name": "z0live_job",
+    "description": ("Start and track a LONG job that must keep running after this call or turn (a hill climb, a sweep, a "
+                    "build). action=start queues it on the Hermes kanban board (a worker agent runs it unattended) and "
+                    "returns the receipt (task id); only say a job started if start returned ok with a receipt. "
+                    "status/list fold the board into the request ledger and return the state (waiting, running, "
+                    "done, blocked) and the result text. stop ends a job. Use for work, not for quick answers."),
+    "parameters": {"type": "object", "additionalProperties": False, "required": ["action"], "properties": {
+        "action": {"type": "string", "enum": ["start", "status", "list", "stop"]},
+        "brief": {"type": "string", "description": "start: the full self-contained brief for the worker"},
+        "title": {"type": "string"},
+        "item": {"type": "string", "description": "start: the ledger item id this job answers, so a repeat is one job"},
+        "call": {"type": "string", "description": "start: the call id, when no item exists yet"},
+        "model": {"type": "string", "description": "start: pin the worker model (newest only; never ultrafast)"},
+        "provider": {"type": "string"},
+        "engine": {"type": "string", "enum": ["kanban", "pid"]},
+        "cmd": {"type": "string", "description": "start with engine=pid: the shell command to run"},
+        "workspace": {"type": "string", "description": "start: scratch | worktree | dir:<path>"},
+        "goal": {"type": "boolean", "description": "start: keep the worker going until a judge agrees it is done (default true)"},
+        "bot": {"type": "string", "description": ("start: hand the job to ANOTHER Hermes bot profile (\"@pc check the drive\" -> "
+                                                  "bot=pc). That bot's gateway runs it with its own tools, outside this "
+                                                  "sandbox, and the result comes back on status. Default: this profile.")},
+        "id": {"type": "string", "description": "status/stop: the job id from start"},
+        "open_only": {"type": "boolean"},
+    }},
+}
+ASK_SCHEMA = {
+    "name": "z0live_ask",
+    "description": ("Message another of the owner's bot profiles and get its answer back, when he says \"ask @pc ...\", "
+                    "\"ask the PC bot to ...\" or \"tell pc to ...\". The other bot runs the request with its own tools in "
+                    "its own Hermes host (outside this sandbox) and replies; this returns {ok, answer, say, delivery, item}. "
+                    "Only say the other bot answered if ok is true; repeat its answer as `say`. Write the message as a "
+                    "self-contained request in the owner's words. Never put secrets in the message (it is refused). Waits up to "
+                    "15 min for the reply."),
+    "parameters": {"type": "object", "additionalProperties": False, "required": ["profile", "message"], "properties": {
+        "profile": {"type": "string", "description": "the bot profile to ask, e.g. pc (an error lists the ones that can be asked)"},
+        "message": {"type": "string", "description": "the request for that bot, self-contained"},
+        "call": {"type": "string", "description": "the voice call id, when asked on a call"},
+        "item": {"type": "string", "description": "an existing ledger item this ask answers"},
+    }},
 }
 
 
@@ -282,6 +493,10 @@ def register(ctx) -> None:
     def can_configure() -> bool:
         return installed() and (_path(cfg("z0live_repo") or ROOT) / "bin/z0live").is_file()
 
+    def not_worker() -> bool:
+        # TV conductor workers run `hermes chat` in this profile; they must not edit the pool they run in.
+        return os.environ.get("Z0LIVE_LANE_WORKER") != "1"
+
     lanes_tool = make_lanes(cfg, installed)
 
     def lanes_command(raw_args: str = "", invocation: Any = None) -> str:
@@ -291,10 +506,17 @@ def register(ctx) -> None:
     ctx.register_tool(name="z0live_status", toolset=TOOLSET, schema=STATUS_SCHEMA, handler=make_status(cfg),
                       check_fn=installed, description="z0live voice stack status (read only)", emoji="🎙️")
     ctx.register_tool(name="z0live_configure", toolset=TOOLSET, schema=CONFIGURE_SCHEMA, handler=make_configure(cfg),
-                      check_fn=can_configure, description="Pick the z0live engine, second voice and model tiers",
+                      check_fn=lambda: can_configure() and not_worker(), description="Pick the z0live engine, second voice and model tiers",
                       emoji="🎛️")
     ctx.register_tool(name="z0live_lanes", toolset=TOOLSET, schema=LANES_SCHEMA, handler=lanes_tool,
-                      check_fn=installed, description="Show or set the desktop helper-lane board", emoji="🎚️")
+                      check_fn=lambda: installed() and not_worker(), description="Show or change the lanes attached to the conversation", emoji="🎚️")
+    ctx.register_tool(name="z0live_job", toolset=TOOLSET, schema=JOB_SCHEMA, handler=make_job(cfg),
+                      check_fn=lambda: installed() and (_path(cfg("z0live_repo") or ROOT) / "voice-adapter/jobs.py").is_file(),
+                      description="Start, track and stop long z0live jobs on the Hermes kanban board", emoji="🧗")
+    ctx.register_tool(name="z0live_ask", toolset=TOOLSET, schema=ASK_SCHEMA, handler=make_ask(cfg),
+                      check_fn=lambda: installed() and _profile_name() != "guest" and not_worker()
+                      and (_path(cfg("z0live_repo") or ROOT) / "voice-adapter/ask_bot.py").is_file(),
+                      description="Ask another bot profile (ask @pc ...) and bring its answer back", emoji="📨")
     lines = _read_json(ROOT / "voice-adapter/progress_lines.json") or []
     ctx.register_tool(name="z0live_say", toolset=TOOLSET, handler=make_say(lines),
                       check_fn=lambda: bool(lines and _secret(PROGRESS_TOKEN_ENV)),
@@ -305,5 +527,8 @@ def register(ctx) -> None:
                                              "properties": {"text": {"type": "string", "enum": lines}}}},
                       description="Speak a progress line in the linked live call", emoji="🎙️")
     ctx.register_command("z0live-lanes", handler=lanes_command,
-                         description="Show or set the desktop helper-lane board (fast/small/large/council)",
-                         args_hint="[gimme 2 fast lanes, 2 small, 2 large, one council]")
+                         description="Show or change the conversation's lanes ('add 2 sol lanes'); 'board ...' for the "
+                                     "desktop helper board",
+                         args_hint="[add 2 sol lanes | drop the opus lanes | board gimme 2 fast lanes]")
+    if hasattr(ctx, "register_hook"):
+        ctx.register_hook("pre_llm_call", make_chat_note_hook(cfg))

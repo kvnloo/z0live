@@ -209,10 +209,41 @@ the rolling-restart slots are installed (it runs `install.sh` only if they are n
 and checks one local answer through the lane server. If that check fails, it restores the old tiers file.
 `deploy/macos/apply-when-idle.sh --check` only reports open calls: exit 0 when idle, 3 when a call is open.
 
+## Hearing lane results away from the TV
+
+The voice adapter uses the TV server's `/api/needs` presence verdict, which includes
+TV app heartbeat age. Missing or stale presence defaults to spoken results. Saying
+you're away from the TV, that it's off, or asking to hear results keeps that mode on
+for the rest of the call, even if a fresh heartbeat arrives.
+
+“Just tell me the results” reads the existing results for the current call, without
+starting another lane or chat run. Results from older requests start with “On your
+earlier request”; the adapter reads up to two of those per caller turn and keeps the
+rest for later. The `lanes.readback` and `lanes.card_earlier_spoken` trace events list
+the card IDs handed to the voice.
+
 ## Two voices on one call
 
 When the primary is GPT-Live, choose a guest in `~/.config/z0live/voices.json`. The adapter reads it at the start
 of each call. Changing it does not restart or affect an open call.
+
+`{"guest":"grok"}` keeps the regular Grok guest. To make Grok the intent manager and GPT-Live the chief of staff:
+
+```json
+{"guest": {"engine": "grok", "role": "intent-manager"}}
+```
+
+The intent manager can recommend or redirect priorities, not authorize actions as the caller. The optional
+`guest.template` path loads a short, explicitly selected text brief into Grok's instructions; only point it at
+material approved for the Grok provider. The adapter does not read or send a whole repo automatically.
+
+Both voices receive the same bounded call snapshot (opening brief, recent turns, current live facts and request
+ledger) at startup, at periodic recap refreshes, and when GPT-Live's session is renewed. Grok's instructions take
+the latest snapshot in place of the previous one. Silent notes carry the voices' replies, and GPT-Live is told
+whether Grok's audio actually made it onto the call output. Check `guest.context`, `guest.done` and `guest.played`
+in the call trace; a transcript alone does not prove audio played.
+
+For a GPT-Live guest instead:
 
 ```json
 {"guest": {"engine": "gpt-live", "profile": "tek", "name": "tek", "voice": "ember"}}
@@ -248,13 +279,26 @@ Run the guest's API-only Hermes host separately from the primary host on `:8644`
 ```sh
 Z0LIVE_HERMES_SOURCE="$HOME/.hermes/hermes-agent" \
 Z0LIVE_HERMES_BIN="$HOME/.hermes/hermes-agent/.hermes/bin/hermes" \
-python3 desktop/hermes_host.py --profile tek
+python3 desktop/hermes_host.py --profile guest
 ```
 
-This binds `127.0.0.1:18644` and `HERMES_HOME=~/.hermes/profiles/tek` without starting messaging or
-schedulers. The host creates a private profile-specific API key. The guest uses a fresh Hermes voice session
+This binds `127.0.0.1:18644` and `HERMES_HOME=~/.hermes/profiles/guest` without starting messaging or
+schedulers. Use a sandboxed profile made for guests, never the owner's: no memory, skills, MCP, credentials
+or host tools (on the Studio, the `guest` profile: `platform_toolsets.api_server: []`, `memory_enabled: false`).
+Set `voices.json` `profile` to the same name; the adapter reads `~/.config/z0live/guest-hosts/<profile>.key`. The host creates a private profile-specific API key. The guest uses a fresh Hermes voice session
 per call. It never falls back to the primary's chat if its host is unavailable. If you change the host's
 `--port`, match it with `Z0LIVE_GUEST_HOST_PORT` in the voice adapter.
+
+**Adding a guest by voice, for one call** (`voice-adapter/guest_join.py`): with `voices.json` at `{}`, say
+"add Tek to the call" (also "bring PC in" or "get Tek on the call"). the owner's turn and the voice's delegation of it both
+run the same join, at most once in 20 s. Hermes says only "One sec.", the guest's session starts, and the guest
+answers in its own voice: "Hi, Tek here." Tek speaks as `ember`, PC as `cove`, and Hermes stays on
+`sol`. "Remove Tek from the call" (or "Tek, you can go") ends the guest. Hermes says "Tek is off the call
+now." and drops anything Tek had not said yet. `voices.json` is never written. A profile can join only when
+it has `guest-hosts/<profile>.key` and a host port: `Z0LIVE_JOIN_HOSTS` (JSON `{name: port}`), else
+`~/.config/z0live/join-hosts.json`, else tek on `Z0LIVE_GUEST_HOST_PORT` (18644) plus `ask_bot.hosts()` (pc 18645).
+Only one guest can be on a call. Real-session check: `.venv/bin/python live_join_probe.py OUT [tek|pc]` (writes
+report.json and phone.wav).
 
 `{"guest": "grok"}` still selects Grok (requires `hermes auth add xai-oauth`; no guest Hermes tools).
 `{"guest": ""}` disables the guest. `Z0LIVE_VOICES_FILE` selects an alternate file for a probe without touching
@@ -288,6 +332,34 @@ turn the call didn't start still joins that turn (receipt `steered` or `redirect
 by its one final message. The adapter does not resubmit a failed turn because Hermes may
 already have acted. The API-only host on 8644 serves the core's lanes, not call hand-offs: a
 per-call API conversation ran hand-offs one at a time with no one to approve tools (11-20 night).
+
+### One chat per project group (`topic_sessions.py`)
+
+A background agent is a new `bg_*` session every time: 86 of them on 11-28, most of them cold
+repeats of the same few projects. Now each hand-off is sorted into a project group first (z0live
+calls, Grok and xAI, TV dashboard, Dash and S Pen, Meetings, Phones and cameras, GPU workstation, Tokens and
+routing, Hermes, else `general`). It then runs as a turn of that group's chat, titled
+`z0live · <group>`. The chat is found by exact title (`session.list {title}`, which follows a compacted
+chat to its newest part) or created once with the group's repo as its folder. Follow-ups see the
+group's earlier turns, and the chat shows in the app under its project. A request with no project
+word stays in the call's last group for 5 minutes (`Z0LIVE_TOPIC_STICKY_SECONDS`).
+
+A new group chat's first turn gets the anchored chat's memory. Its first turn on each call gets the
+call brief. Later turns get only the call's last few lines and the ledger. A turn that lands while
+the group chat is busy is queued behind the running turn (`queued: true`); it never steers into it.
+Past `Z0LIVE_TOPIC_DEPTH` (2) requests in one group, or when the dashboard refuses before the submit,
+the request runs beside the chat as a background agent, as it did before. Traces:
+`delegation.topic` (group, why, chat, created, status), `delegation.topic_overflow` and
+`delegation.topic_refused`. Groups can be replaced with `~/.config/z0live/topic-groups.json`.
+`Z0LIVE_TOPIC_SESSIONS=0` turns the whole feature off.
+
+The guest leg and `ask @bot` key their API-server session by group and day
+(`z0live-guest-<group>-<YYYYMMDD>`, `z0live-ask-<caller>-<group>-<YYYYMMDD>`), not by call. If that
+session answers 409 (busy), the request falls back to the call's own session.
+
+Check it with `voice-adapter/topic_replay.py <day>`, which counts sessions before and after from the
+day's traces and `state.db`, and with `voice-adapter/live_topic_probe.py`, which runs two turns on
+the real dashboard in a probe group chat and then archives it.
 
 `HERMES_VOICE_MAX_CALL_SECONDS` defaults to 14400. Each GPT-Live leg uses its own advertised expiry.
 The adapter prepares a silent replacement and swaps it in at a quiet boundary if time allows.

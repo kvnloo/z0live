@@ -45,8 +45,8 @@ class RaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(errors), {"haiku", "luna"})
 
     def test_every_lane_sees_the_brief_and_the_call_so_far(self):
-        ctx = tiers.snapshot("The user approved adb.", [("user", "hey"), ("assistant", "Hi there.")])
-        self.assertIn("The user approved adb.", ctx)
+        ctx = tiers.snapshot("The owner approved adb.", [("user", "hey"), ("assistant", "Hi there.")])
+        self.assertIn("The owner approved adb.", ctx)
         self.assertIn("User: hey\nYou: Hi there.", ctx)
 
 
@@ -54,8 +54,14 @@ class Call:
     """Just what Call.tier_lanes touches."""
     tier_lanes = live.Call.tier_lanes
     say_first = live.Call.say_first
+    ledger_brief = live.Call.ledger_brief
+    ledger_item = live.Call.ledger_item
+    tier_claims_work = live.Call.tier_claims_work
+    ledger_call = live.Call.ledger_call
+    claims_work = live.Call.claims_work
 
     def __init__(self):
+        self.id, self.item_of = "call-x", {}
         self.closed, self.context_text, self.counts, self.spoke, self.events = False, "", Counter(), [], []
         self.protocol = type("P", (), {"exchanges": deque()})()
         self.manager = type("M", (), {"http": None})()
@@ -77,14 +83,15 @@ class SpeakTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(tiers, "ask", fake_ask(answers, delays)), mock.patch.object(tiers, "load", lambda: CFG):
             await call.tier_lanes("d1", "boiling point on Everest?")
 
-    async def test_only_the_first_tier_answer_is_spoken(self):
+    async def test_no_tier_guess_is_spoken(self):
         # Later tiers phrase the same answer differently; speaking them made the voice merge versions (11-20).
         call = Call()
         await self.run_lanes(call, {"haiku": "Water boils at about 70 C on Everest.",
                                     "sonnet": "On Everest water boils at about 70 C.",
                                     "opus": "About 70 C; pressure there is a third of sea level."},
                              {"haiku": 0, "sonnet": 0.02, "opus": 0.04})
-        self.assertEqual(call.spoke, ["Water boils at about 70 C on Everest."])
+        self.assertEqual(call.spoke, [])
+        self.assertEqual(call.events.count("lanes.tier_claim_held"), 3)
 
     async def test_quiet_once_hermes_answered(self):
         call = Call()

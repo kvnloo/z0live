@@ -9,7 +9,7 @@ import unittest
 
 # Unit tests never spawn a real lane or driver: tests patch live.run_hermes and use fake relays.
 os.environ.setdefault('HERMES_MOBILE_VOICE_LIAISON', '0')
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from aiohttp import web, ClientSession
 from aiohttp.test_utils import TestServer
@@ -139,7 +139,7 @@ class HostDelegationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('It is 72 degrees.', sent[0][0]['content'][0]['text'])
         await call.close('test')
 
-    async def test_lane_answer_is_spoken_first_and_hermes_only_if_it_changes_it(self):
+    async def test_relay_answer_cannot_override_the_hermes_answer(self):
         if live.LaneRelay is None:
             self.skipTest("z0live checkout without mobile_relay (set Z0LIVE_DESKTOP)")
 
@@ -152,18 +152,17 @@ class HostDelegationTests(unittest.IsolatedAsyncioTestCase):
             async def close(self):
                 pass
 
-        for hermes, sends in (("The capital of Australia is Canberra.", 1), ("It is Sydney, actually.", 2)):
+        for hermes in ("Canberra is the capital of Australia.", "The capital city is Canberra."):
             call = live.Call(live.Manager(None), profile='')
             call.relay = Relay()
             call.protocol.seen.append('d1')
             sent = []
             call.send = lambda event, to_provider=False: sent.append((event, to_provider))
-            with patch.object(live, 'run_hermes', return_value=hermes):
+            with patch.object(live, 'TIERS_ON', False), patch.object(live, 'run_hermes', return_value=hermes):
                 await call.host_delegate('d1', 'what is the capital of australia')
-            self.assertEqual(len(sent), sends, hermes)
-            self.assertIn('Canberra.', sent[0][0]['content'][0]['text'])
+            self.assertEqual(len(sent), 1, hermes)
+            self.assertIn(hermes, sent[0][0]['content'][0]['text'])
             self.assertEqual(sent[0][0]['delegation_item_id'], 'd1')
-            self.assertEqual(call.counts['lane_answer_spoken'], 1)
             call.relay = None
             await call.close('test')
 
@@ -210,7 +209,7 @@ class SpeakFirstGateTests(unittest.IsolatedAsyncioTestCase):
             await live.AudioBridge(Source(0), call, "input").recv()
             self.assertEqual(peak(await voice.recv()), 0)  # phone silence does not open it
             await live.AudioBridge(Source(5000), call, "input").recv()
-            self.assertGreater(peak(await voice.recv()), 0)  # the user spoke: the voice is heard from now on
+            self.assertGreater(peak(await voice.recv()), 0)  # the owner spoke: the voice is heard from now on
             call.message(said, True)
             self.assertTrue(any("output_transcript" in str(m.get("type")) for m in call.to_mobile))
         finally:
@@ -260,7 +259,7 @@ class VoiceSessionContinuityTests(unittest.TestCase):
 
 
 class ConcurrentHostTurnTests(unittest.IsolatedAsyncioTestCase):
-    """Take 7 of the 11-22 film call: The user's long-run ask never reached Hermes during the call. It waited behind the
+    """Take 7 of the 11-22 film call: The owner's long-run ask never reached Hermes during the call. It waited behind the
     call's running request (one turn at a time per call), while the voice said "Got it, I'll handle that"."""
 
     def setUp(self):
@@ -322,6 +321,135 @@ class ConcurrentHostTurnTests(unittest.IsolatedAsyncioTestCase):
             self.release.set()
             await asyncio.wait_for(asyncio.gather(*jobs), 5)
         self.assertEqual(len(self.runs), live.HOST_MAX + 1)
+
+
+class NoLinkedChatTests(unittest.IsolatedAsyncioTestCase):
+    """112025 (11-27 11:20): chat.resolved "" sent all three requests to cold Hermes CLI runs; none answered in the
+    61 s left. A call with the app's bearer but no matched chat runs them as background agents beside the profile's
+    newest chat; the CLI is only for when the dashboard cannot be reached."""
+
+    async def call(self):
+        call = live.Call(live.Manager(None), profile='tek')
+        call.token = 'tok'
+        sent = []
+        call.send = lambda event, to_provider=False, **kw: sent.append(event)
+        self.addAsyncCleanup(call.close, 'test')
+        call.protocol.seen.append('d1')
+        return call, sent
+
+    async def test_no_matched_chat_runs_a_background_agent_not_the_cli(self):
+        call, sent = await self.call()
+        asked = []
+
+        async def background(http, token, profile, sid, request, on_receipt=None):
+            asked.append((sid, request))
+            return 'The garden is sunny and twenty degrees.'
+
+        cli = MagicMock(side_effect=AssertionError("a cold CLI run on a call"))
+        with patch.object(live.chat_continuity, 'anchor_chat', return_value=('gui9', 'recent_user')), \
+                patch.object(live.chat_continuity, 'ask_background', background), \
+                patch.object(live, 'run_hermes', cli), patch.object(live, 'RECEIPT_SECONDS', 30):
+            await asyncio.wait_for(call.host_delegate('d1', 'what is the weather in the garden'), 5)
+        cli.assert_not_called()
+        self.assertEqual([sid for sid, _ in asked], ['gui9'])
+        self.assertIn('what is the weather in the garden', asked[0][1])
+        self.assertTrue(any('sunny and twenty degrees' in str(e) for e in sent))
+
+    async def test_an_unreachable_dashboard_falls_back_to_the_cli(self):
+        call, sent = await self.call()
+
+        async def background(*a, **k):
+            raise OSError("connection refused")
+
+        with patch.object(live.chat_continuity, 'anchor_chat', return_value=('gui9', 'recent_user')), \
+                patch.object(live.chat_continuity, 'ask_background', background), \
+                patch.object(live, 'run_hermes', return_value='cli answer'), patch.object(live, 'RECEIPT_SECONDS', 30):
+            await asyncio.wait_for(call.host_delegate('d1', 'what is the weather in the garden'), 5)
+        self.assertTrue(any('cli answer' in str(e) for e in sent))
+
+
+    async def test_a_background_agent_that_times_out_is_not_run_again_on_the_cli(self):
+        call, sent = await self.call()
+
+        async def background(*a, **k):
+            raise asyncio.TimeoutError()  # TimeoutError is an OSError: it must not look like an unreachable dashboard
+
+        cli = MagicMock(return_value='second run')
+        with patch.object(live.chat_continuity, 'anchor_chat', return_value=('gui9', 'recent_user')), \
+                patch.object(live.chat_continuity, 'ask_background', background), \
+                patch.object(live, 'run_hermes', cli), patch.object(live, 'RECEIPT_SECONDS', 30):
+            await asyncio.wait_for(call.host_delegate('d1', 'what is the weather in the garden'), 5)
+        cli.assert_not_called()
+        self.assertTrue(any("couldn" in str(e) and "finish" in str(e) for e in sent), sent)
+
+
+    async def test_a_refused_background_run_falls_back_to_the_idle_chat_turn_then_the_cli(self):
+        call, sent = await self.call()
+        call.chat = 'chat1'
+        turns = []
+
+        async def refused(*a, **k):
+            raise live.chat_continuity.NotStarted("prompt.background: agent still starting")
+
+        async def ask_chat(http, token, profile, sid, request, timeout, only_if_idle=False):
+            turns.append((sid, only_if_idle))
+            return 'chat turn answer'
+
+        with patch.object(live.chat_continuity, 'ask_background', refused), \
+                patch.object(live.chat_continuity, 'ask_chat', ask_chat), \
+                patch.object(live, 'run_hermes', MagicMock(side_effect=AssertionError("CLI"))), \
+                patch.object(live, 'RECEIPT_SECONDS', 30):
+            await asyncio.wait_for(call.host_delegate('d1', 'what is on the TV'), 5)
+        self.assertEqual(turns, [('chat1', True)], "only an idle-checked chat turn")
+        self.assertTrue(any('chat turn answer' in str(e) for e in sent))
+
+        call2, sent2 = await self.call()  # no linked chat: the anchor refused -> the CLI, never a silent failure
+        with patch.object(live.chat_continuity, 'anchor_chat', return_value=('gui9', 'recent_user')), \
+                patch.object(live.chat_continuity, 'ask_background', refused), \
+                patch.object(live, 'run_hermes', return_value='cli answer'), patch.object(live, 'RECEIPT_SECONDS', 30):
+            await asyncio.wait_for(call2.host_delegate('d1', 'what is on the TV'), 5)
+        self.assertTrue(any('cli answer' in str(e) for e in sent2))
+
+
+class CrossBriefTests(unittest.IsolatedAsyncioTestCase):
+    """The call opens with a short brief of the owner's other threads (call_brief.cross_thread); background
+    agents get it too. A slow store never holds the call up."""
+
+    async def test_the_brief_reaches_background_agents_and_a_slow_store_is_skipped(self):
+        call = live.Call(live.Manager(None), profile='tek')
+        self.addAsyncCleanup(call.close, 'test')
+        traced, trace = [], call.trace
+
+        class Recorder:  # the call's Trace, recording what it is handed
+            def __call__(self, kind, **kw):
+                traced.append((kind, kw))
+
+            def __getattr__(self, name):
+                return getattr(trace, name)
+
+        call.trace = Recorder()
+        loop = asyncio.get_running_loop()
+        call.cross_lookup = loop.create_future()
+        call.cross_lookup.set_result("Across the owner's threads (read-only snapshot taken at call start):\nCards running: x")
+        call.cross_brief = await call.read_cross_brief()
+        self.assertIn("Cards running: x", call.host_context(None, ledger=False))
+        self.assertIn(("call.cross_brief", {"chars": len(call.cross_brief)}), traced)
+
+        call.cross_lookup = loop.create_future()  # never resolves
+        with patch.object(live, 'CROSS_BRIEF_WAIT', 0.05):
+            self.assertEqual(await asyncio.wait_for(call.read_cross_brief(), 2), "")
+        self.assertEqual(traced[-1], ("call.cross_brief", {"chars": 0, "error": "TimeoutError"}))
+
+
+class StatusLineTests(unittest.TestCase):
+    def test_status_lines_are_recognised_and_promise_nothing(self):
+        lines = [live.RECEIPT, live.PROGRESS.format(seconds=30), live.CAP.format(seconds=90, where=live.WHERE["chat"]),
+                 live.CAP.format(seconds=90, where=live.WHERE["background"])]
+        for line in lines:
+            self.assertTrue(live.status_line(line), line)
+            self.assertFalse(live.promises_new_work(line), line)
+        self.assertFalse(live.status_line("The dentist is at nine thirty."))
+        self.assertTrue(live.status_line("seconds so far.", part=True))
 
 
 class BoundedHostQueueTests(unittest.IsolatedAsyncioTestCase):
@@ -469,11 +597,15 @@ class BoundedHostQueueTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_queued_request_gets_no_still_working_receipt(self):
         call = await self.call()
         running = [f"r{i}" for i in range(live.HOST_MAX)]
-        with patch.object(live, 'run_hermes', self.fake), patch.object(live, 'RECEIPT_SECONDS', 0.2):
+        # The queued notice is a line handed to the voice: status lines wait HANDED_SECONDS after it (lane cards' gate).
+        # STATUS_GAP 0: the queued notice is itself a status line in the call's budget (task I).
+        with patch.object(live, 'run_hermes', self.fake), patch.object(live, 'RECEIPT_SECONDS', 0.2), \
+                patch.object(live.lane_cards, 'HANDED_SECONDS', 0.1), patch.object(live, 'STATUS_GAP', 0):
             jobs = await self.start(call, running + ["w1"])
-            await asyncio.sleep(0.5)
-            self.assertFalse(any(live.RECEIPT in s for s in self.said("w1")), "the receipt claims a queued run works")
-            self.assertTrue(any(live.RECEIPT in s for s in self.said("r0")), "a running request keeps its receipt")
+            await asyncio.sleep(0.8)
+            self.assertFalse(any(live.status_line(s) for s in self.said("w1")), "the receipt claims a queued run works")
+            self.assertFalse(any(live.status_line(s) for d in running for s in self.said(d)),
+                             "a running request without a finding also gives no stock receipt")
             for did in running + ["w1"]:
                 self.release(did)
             await asyncio.wait_for(asyncio.gather(*jobs.values()), 5)
@@ -641,7 +773,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         async def hermes(did, request):
             await release.wait()
-            return 'The deploy finished cleanly.'
+            return 'The deploy log shows a clean exit.'
 
         async def no_lanes(did, request):
             return None
@@ -669,7 +801,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                     spoken.append(json.dumps(await self.received.get()))
         except TimeoutError:
             pass
-        self.assertTrue(any('The deploy finished cleanly.' in s for s in spoken), 'dropped after the renewal swap')
+        self.assertTrue(any('The deploy log shows a clean exit.' in s for s in spoken), 'dropped after the renewal swap')
 
     @patch.object(live, 'HOST_DELEGATION', False)
     async def test_real_webrtc_audio_and_bidirectional_protocol_translation(self):
@@ -710,7 +842,8 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 pass
             dc.send(json.dumps({'type': 'session.commentary.append', 'delegation_id': 'd1', 'content': 'Fixture passed'}))
             event = await self.received.get()
-            while event['type'] == 'session.context.append':  # the call brief arrives first (11-16)
+            # the call brief arrives first (11-16), and a live-environment refresh may (session.update + its note)
+            while event['type'] in ('session.context.append', 'session.update'):
                 event = await self.received.get()
             self.assertEqual(event['type'], 'delegation.context.append')
             self.assertEqual(event['channel'], 'speakable')
@@ -729,7 +862,9 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         context = [row for row in map(json.loads, trace.read_text().splitlines()) if row['ev'] == 'context.sent']
         setup, = [row for row in context if row['type'] == 'signaling.session']
         self.assertEqual(setup['turn_id'], 0)
-        self.assertEqual(setup['instructions_sha256'], hashlib.sha256(live.PERSONA.encode()).hexdigest())
+        # The persona plus the call's live environment block (live_env), read at setup: more than the persona alone.
+        self.assertNotEqual(setup['instructions_sha256'], hashlib.sha256(live.PERSONA.encode()).hexdigest())
+        self.assertGreater(setup['instructions_bytes'], len(live.PERSONA.encode()))
         self.assertTrue(any(row['type'] == 'session.context.append' and row['turn_id'] == 0 for row in context))
         reply, = [row for row in context if row.get('did') == 'd1']
         self.assertEqual(reply['turn_id'], 1)
@@ -775,11 +910,11 @@ class OneFastLaneTests(unittest.IsolatedAsyncioTestCase):
         await call.close('test')
         return call, flags, sent, live.time.monotonic() - began
 
-    async def test_gather_answer_is_framed_and_spoken_while_the_driver_runs(self):
+    async def test_gather_answer_does_not_race_the_driver(self):
         relay = self.Relay("You're on a detached HEAD at 2dd8589.", 0.1, source="gather")
         call, flags, sent, took = await self.delegate(relay, 0.6)
         self.assertEqual(flags, [True])  # FAST_LANE_OFF: the profile plugin starts no second lane
-        self.assertEqual(sent[0], "You're on a detached HEAD at 2dd8589.")  # no plumbing framing (11-16)
+        self.assertEqual(len(sent), 1)
         self.assertIn('detached HEAD (2dd8589)', sent[-1])
         self.assertLess(took, 1.2)  # the lane wait never runs before the driver (it used to add up to 9.5 s)
 
@@ -798,11 +933,11 @@ class OneFastLaneTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sent), 1)
         self.assertIn('detached HEAD', sent[0])
 
-    async def test_smol_answer_is_plain_and_driver_only_if_it_adds(self):
+    async def test_smol_answer_does_not_preempt_the_driver(self):
         relay = self.Relay("Canberra.", 0.05)
         call, _, sent, _ = await self.delegate(relay, 0.2, answer="The capital of Australia is Canberra.")
-        self.assertEqual(sent, ["Canberra."])
-        self.assertEqual(call.counts['host_delegation_covered'], 1)
+        self.assertEqual(sent, ["The capital of Australia is Canberra."])
+        self.assertEqual(call.counts['host_delegation_covered'], 0)
 
     async def test_lane_layout_line_is_answered_without_the_driver(self):
         relay = self.Relay(None, 0)
@@ -867,6 +1002,51 @@ class DrainTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(live, "DRAIN_SECONDS", 0.2):
             await asyncio.wait_for(manager.close(), 3)
         self.assertEqual(closed, ["service_shutdown"])
+
+
+class RequestLedgerHelpers(unittest.TestCase):
+    """The ledger's classifier and claim detection, with made-up requests."""
+
+    def test_actions_and_questions(self):
+        for text in ("Kick off the garden hill climb", "Can you start the sensor sweep", "please eject the blue drive",
+                     "approve the first three and reject the rest", "go ahead and deploy it", "Set up a nightly watering job",
+                     "and install the new driver", "Fix the greenhouse dashboard"):
+            self.assertEqual(live.request_kind(text), "action", text)
+        for text in ("What's running right now", "how is the sweep going", "Is the watering job running",
+                     "what did the last run find", "Why did the deploy fail", "tell me about the ferns",
+                     "how many lanes are running", "did it start", "Tell me what the last run found"):
+            self.assertEqual(live.request_kind(text), "question", text)
+
+    def test_proof_lines_are_split_off_the_spoken_answer(self):
+        text, proofs = live.split_proof("Started the sweep.\nPROOF: kanban t_77 sweep\nproof: pid 4242")
+        self.assertEqual(text, "Started the sweep.")
+        self.assertEqual(proofs, [("kanban", "t_77", "sweep"), ("pid", "4242", "")])
+        self.assertEqual(live.split_proof("Nothing started, the drive is read-only.")[1], [])
+
+    def test_claim_words_and_the_caveat(self):
+        for claim in ("Kicked it off.", "It's running now.", "Done, the drive is ejected.", "I started the sweep.", "Started it, no problems."):
+            self.assertTrue(live.CLAIMS_WORK.search(claim), claim)
+        for plain in ("I can't do that without sudo.", "The sweep needs your decision on the drive."):
+            self.assertFalse(live.CLAIMS_WORK.search(plain), plain)
+        self.assertEqual(live.unproven_claim("Kicked it off."), "Kicked it off. I haven't confirmed it started.")
+        self.assertTrue(live.unproven_claim("x " * 100 + "started").endswith("I haven't confirmed it started."))
+        for honest in ("Nothing started, the drive is read-only.", "I couldn't start it without sudo.",
+                       "It has not started yet; it needs your decision."):
+            self.assertFalse(live.Call.claims_work(honest), honest)
+        self.assertTrue(live.Call.claims_work("Started it, no problems."))
+
+    def test_proof_exists_checks_the_thing(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile() as f:
+            self.assertTrue(live.proof_exists("file", f.name))
+        self.assertFalse(live.proof_exists("file", "/nonexistent/z0live-proof"))
+        self.assertTrue(live.proof_exists("pid", str(os.getpid())))
+        self.assertFalse(live.proof_exists("pid", "999999999"))
+        self.assertFalse(live.proof_exists("commit", "not-a-sha"))
+
+    def test_the_unproven_line_is_a_status_line_and_promises_nothing(self):
+        self.assertTrue(live.status_line(live.UNPROVEN))
+        self.assertFalse(live.promises_new_work(live.UNPROVEN))
 
 
 if __name__ == '__main__':

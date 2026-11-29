@@ -59,8 +59,6 @@ async function dismiss() {  // first-run tips ("Got it", "Dismiss") cover the co
 }
 
 async function create() {
-  // A meeting tab left over from an aborted run would still be "in the call"; close those first.
-  for (const p of ctx.pages()) if (/meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}/.test(p.url())) await p.close().catch(() => {});
   page = await ctx.newPage();
   await page.addInitScript({ content: TAP });
   await page.goto('https://meet.google.com/new', { waitUntil: 'domcontentloaded', timeout: 60000 });
@@ -77,8 +75,7 @@ async function create() {
   say('created', { link });
 }
 
-// z0 is in when its name shows, or (signed in as the host's own account, same display name) the
-// participant counter reads 2 or more.
+// The harness runs in a dedicated two-participant meeting.
 async function present(name) {
   const txt = await page.innerText('body').catch(() => '');
   if (name && txt.includes(name)) return true;
@@ -86,19 +83,15 @@ async function present(name) {
   return btns.some(b => /^\d+$/.test(b.trim()) && Number(b.trim()) >= 2);
 }
 
-// A signed-in identity for z0: this browser's Google cookies as a Playwright storageState (0600).
-async function state(path) {
-  const cookies = (await ctx.cookies()).filter(c => c.domain.replace(/^\./, '').endsWith('google.com'));
-  writeFileSync(path, JSON.stringify({ cookies, origins: [] }), { mode: 0o600 });
-  say('state', { cookies: cookies.length });
-}
 
 async function admit(secs = 90, name = 'z0') {
   const end = Date.now() + secs * 1000; let clicks = 0;
   while (Date.now() < end) {
-    for (const n of [/^Admit( all| \d+ guests?)?$/, /^Admit$/]) {
-      const b = page.getByRole('button', { name: n }).first();
-      if (await b.isVisible().catch(() => false)) { await b.click({ timeout: 3000 }).catch(() => {}); clicks++; say('admit.click', { clicks }); }
+    // Do not use the host's bulk-admit controls. Only admit a named request row.
+    const row = page.getByRole('listitem').filter({ has: page.getByText(name, { exact: true }) });
+    const b = row.getByRole('button', { name: 'Admit', exact: true });
+    if (await b.count() === 1 && await b.isVisible().catch(() => false)) {
+      if (await b.click({ timeout: 3000 }).then(() => true, () => false)) { clicks++; say('admit.click', { clicks }); }
     }
     // A collapsed request shows "View" first; open it so the Admit button appears.
     const v = page.getByRole('button', { name: /^View( all)?$/ }).first();
@@ -151,7 +144,6 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
   try {
     if (m.cmd === 'create') await create();
     else if (m.cmd === 'admit') await admit(m.secs, m.name);
-    else if (m.cmd === 'state') await state(m.path);
     else if (m.cmd === 'rtp') say('rtp', { audio: await page.evaluate(RTP_STATS) });
     else if (m.cmd === 'record') await record(m.secs, m.path);
     else if (m.cmd === 'shot') { await page.screenshot({ path: m.path }); say('shot', { path: m.path }); }

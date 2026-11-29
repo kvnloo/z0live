@@ -22,7 +22,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 import time
 import wave
 from pathlib import Path
@@ -157,12 +156,11 @@ async def main() -> int:
     ap.add_argument("--phrase", default="Hello from z zero. The orange kite lands at seven.")
     ap.add_argument("--host-phrase", default="blue heron flies at noon", help="words the host's fake mic says")
     ap.add_argument("--cdp", default=os.environ.get("Z0_MEET_HOST_CDP", "http://127.0.0.1:19377"))
-    ap.add_argument("--identity", choices=["host", "guest", "env"], default="host",
-                    help="z0's Google identity: host = the host browser's own account (joins with 'Join here too'), "
-                         "guest = anonymous 'Ask to join' (Meet refuses automated guests as of Nov 2026), "
-                         "env = Z0LIVE_PASSTHRU_STATE as already set")
+    ap.add_argument("--identity", choices=["guest", "env"], default="guest",
+                    help="guest = normal anonymous admission; env = a separately provisioned, invited test account")
     args = ap.parse_args()
-    state: Path | None = None
+    if args.identity == "env" and not os.environ.get("Z0LIVE_PASSTHRU_STATE"):
+        ap.error("--identity env requires a separately provisioned Z0LIVE_PASSTHRU_STATE")
     os.environ["Z0LIVE_PASSTHRU_DEBUG"] = "1"   # lets z0_rtp() read the meeting page's WebRTC stats
     out = Path(args.out).resolve(); out.mkdir(parents=True, exist_ok=True)
     logf = (out / "events.jsonl").open("w")
@@ -186,11 +184,7 @@ async def main() -> int:
         assert link, f"host could not create a meeting: {ev}"
         res["created_at"] = ev["t"]
         res["identity"] = args.identity
-        if args.identity == "host":
-            state = Path(tempfile.mkdtemp(prefix="z0meet-")) / "state.json"
-            ev = await host.cmd("state", "state", 30, path=str(state))
-            os.environ["Z0LIVE_PASSTHRU_STATE"] = str(state)
-        elif args.identity == "guest":
+        if args.identity == "guest":
             os.environ.pop("Z0LIVE_PASSTHRU_STATE", None)
         await p.start(link)
         ev = await host.cmd("admit", "admitted", 120, secs=100, name="z0")
@@ -260,8 +254,7 @@ async def main() -> int:
             except Exception:  # noqa: BLE001
                 host.proc.kill()
         res["room_frames_total"], res["room_dropped"] = p.room.received, p.room.dropped
-        if state is not None:  # the cookie file never outlives the run
-            state.unlink(missing_ok=True); state.parent.rmdir()
+
     stt = bool(os.environ.get("Z0_MEET_STT_PY"))
     phrase_hit = words(args.phrase) & words(res.get("host_transcript", ""))
     res["phrase_words_heard"] = sorted(phrase_hit)
