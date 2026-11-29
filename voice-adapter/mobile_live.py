@@ -39,6 +39,7 @@ import numpy as np
 
 LOG = logging.getLogger("hermes.mobile.subscription_voice")
 import call_recall  # noqa: E402 - sibling module (the records' cited block for a spoken request)
+import record_route  # noqa: E402 - sibling module (record questions go to the Hermes turn, not a lane or the status shortcut)
 import chat_continuity  # noqa: E402 - sibling module (voice turns land in the owner's open chat)
 import call_brief  # noqa: E402 - sibling module (context packet in the session instructions)
 import grok_leg  # noqa: E402 - sibling module (Grok Voice as the voice model)
@@ -1816,7 +1817,7 @@ class Call:
                     said = text or self.protocol.turn_text["user"]
                     if heard is not None:
                         pass  # N230: an approval answer (approval_mask decided it); never a status question
-                    elif said and live_status.topics(said):  # N216: his own words; the voice may never delegate it
+                    elif said and live_status.topics(said) and not self.record_words(said):  # N216: his own words; the voice may never delegate it
                         self.spawn(self.status_answer(f"turn-{turn.get('id') or uuid.uuid4().hex[:8]}", said))
                 elif turn.get("role") == "assistant" and self.ack_due:  # the voice acked a request: the gap starts
                     self.ack_due = False
@@ -2083,7 +2084,8 @@ class Call:
             return
         if self.bot_ask(did, request):  # "ask @pc to list the drive": pc answers, tek's agent never runs
             return
-        if await self.status_answer(did, request):  # "how many lanes are running": the records answer, no model
+        routed = self.record_routed(did, request)  # "did I already approve X": the Hermes turn looks it up
+        if not routed and await self.status_answer(did, request):  # "how many lanes are running": the records answer, no model
             return
         # passthru=True marks a delegation made while z0 sat in a meeting (this leg still hears the phone alone).
         self.trace("delegation.start", did=did, request=(request or "")[:4000],
@@ -2106,14 +2108,16 @@ class Call:
             self.spawn(self.receipt(did, job))
             self.latest_did = did  # an older question's lanes go quiet once this one starts
             self.watch_lane_cards(did, request)
-            if TIERS_ON:
+            if routed:  # no lane has tools: one holding line, then Hermes's answer is the one spoken
+                self.say_first(did, record_route.HOLDING)
+            elif TIERS_ON:
                 self.spawn(self.tier_lanes(did, request))
             else:
                 lanes = asyncio.ensure_future(self.fable_lanes(did, time.time(), request))
                 self.spawn(self.run_fable_lanes(did, request))
                 self.spawn(self.ttft_lane(did, request))
                 job.add_done_callback(lambda _: asyncio.get_running_loop().call_later(150, lanes.cancel))
-            if not TIERS_ON and self.relay and await self.relay_turn_for(request):
+            if not TIERS_ON and not routed and self.relay and await self.relay_turn_for(request):
                 turn = self.relay.turn
                 lane_job = asyncio.ensure_future(self.relay.answer(request))
                 await asyncio.wait({lane_job, job}, return_when=asyncio.FIRST_COMPLETED)
@@ -2559,6 +2563,26 @@ class Call:
         """The one line for finished lane cards, through the proof gate; '' when nothing in it can be confirmed."""
         text = await self.gate_claims(None, lane_cards.line(lanes), "card")
         return "" if text.strip() in ("", live_status.CANT_CONFIRM) else text
+
+    def record_words(self, said) -> bool:
+        """True when Kevin's words are a record question on his own call (record_route); never a guest's."""
+        recent = list(getattr(getattr(self, "protocol", None), "exchanges", ()))[-6:]
+        return record_route.routed(said, recent, guest=getattr(self, "profile", "") == "guest")
+
+    def record_routed(self, did, request) -> bool:
+        """The delegated request, or the words Kevin spoke, is a record question: a lane would guess and the status
+        shortcut would answer a different question, so the Hermes turn answers it (side_request adds the look-it-up note)."""
+        ids = self.__dict__.setdefault("record_dids", set())
+        if did in ids:
+            return True
+        user = str((getattr(self.protocol, "turn_text", None) or {}).get("user") or "")
+        hit = next((w for w in (request, user) if w and self.record_words(w)), None)
+        if hit is None:
+            return False
+        ids.add(did)
+        self.counts["record_routed"] += 1
+        self.trace("record.route", did=did, rule=record_route.why(hit), request=(request or "")[:300])
+        return True
 
     def recall_start(self, did, request):
         """One records lookup per request (call_recall), started when its lanes start; None when recall is off."""
@@ -3053,7 +3077,8 @@ class Call:
         request (host_context), or at least the call's recent words. The call's request ledger (earlier answers,
         promises, proof) comes last, next to the request: the call's memory of its own work."""
         context = self.host_context(did, ledger=False)
-        led = "\n\n".join(x for x in (recall, self.ledger_brief(did)) if x)
+        note = record_route.PROMPT_NOTE if did in self.__dict__.get("record_dids", ()) else ""
+        led = "\n\n".join(x for x in (recall, self.ledger_brief(did), note) if x)
         if memory:
             look = (f" For anything older or not covered here, search that chat first (session_search with "
                     f"session_id={sid}) before answering; never say you lack context." if sid else "")
