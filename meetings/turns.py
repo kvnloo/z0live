@@ -35,10 +35,51 @@ def addressed(text):
                 or re.search(r'\bplease answer me[.!?]*$', text.strip(), re.I))
 
 
+# Every word sequence mode_command() accepts, and the words that mark a command even when ASR garbles the rest.
+COMMANDS = [f'{hey}{name}{verb}{phrase}'.split()
+            for hey in ('', 'hey ') for name in ('', 'z0 ', 'z zero ', 'zero ')
+            for verb in ('', 'switch to ', 'start ', 'enable ', 'back to ', 'return to ')
+            for phrase in ('paired brainstorming mode', 'owner only mode', 'turn off paired mode',
+                           'disable paired mode')]
+HOLD_WORDS = {'approve', 'approved', 'approval', 'paired', 'mode'}
+EARLY_STEP = 48000  # bytes (0.5 s of 48 kHz s16 mono) between early-release looks at one utterance
+EARLY_LOOKS = 3
+
+
+def early_verdict(text):
+    """Judge the transcript of the START of an owner utterance: 'stream' when it can no longer grow into a voice
+    command (approve / mode switch), so its audio may go to the voice leg before the utterance ends; 'more' when
+    it is too short to tell; 'hold' when it has a command word or still fits the start of a command."""
+    words = re.sub(r'[^a-z0-9]+', ' ', text.lower()).split()
+    if HOLD_WORDS & set(words):
+        return 'hold'
+    if len(words) < 3:
+        return 'more'
+    n = len(words) - 1  # the last word may be cut mid-syllable: only its first letter is trusted
+    fits = any(len(seq) > n and seq[:n] == words[:n] and seq[n][:1] == words[n][:1] for seq in COMMANDS)
+    return 'hold' if fits else 'stream'
+
+
+def streamable(text):
+    return early_verdict(text) == 'stream'
+
+
+class Early:
+    """An owner utterance that is released to the voice leg while it is still being spoken."""
+
+    def __init__(self):
+        self.live = False           # some of its audio has reached the voice leg
+        self.end = asyncio.Event()  # the pump has finished the clip
+        self.task = None
+
+
 class Turns:
     def __init__(self, recognize, note, owner_voice, announce, counts, *, journal=None, meeting_id=None,
-                 owner_ident=None, clock=time.time, fresh=APPROVE_FRESH_S):
+                 owner_ident=None, clock=time.time, fresh=APPROVE_FRESH_S, owner_stream=None, timing=None):
         self.recognize, self.note, self.owner_voice, self.announce = recognize, note, owner_voice, announce
+        # owner_stream(ident, sid, pcm) -> bool queues audio on the voice leg without waiting for it to play.
+        # Without it every owner utterance is held to its end (the pre-M5 behaviour).
+        self.owner_stream, self.timing = owner_stream, timing or (lambda **kw: None)
         self.counts = counts
         self.journal, self.meeting_id, self.owner_ident = journal, meeting_id, owner_ident
         self.clock, self.fresh = clock, fresh
@@ -64,19 +105,79 @@ class Turns:
             self.mode = mode
             self.epoch += 1
 
-    def submit(self, ident, owner, sid, pcm, start, end, epoch, wall_start=None):
+    def submit(self, ident, owner, sid, pcm, start, end, epoch, wall_start=None, early=None):
         if len(self.pending) >= 16:
             self.counts['local_turn_dropped'] += 1
             return
-        task = asyncio.create_task(self.complete(ident, owner, sid, pcm, start, end, epoch, wall_start))
+        task = asyncio.create_task(self.complete(ident, owner, sid, pcm, start, end, epoch, wall_start, early))
         self.pending.add(task)
         task.add_done_callback(self.pending.discard)
 
-    async def complete(self, ident, owner, sid, pcm, start, end, epoch, wall_start=None):
+    def early(self, ident, sid, clip):
+        """Start deciding, from the audio so far, whether this owner utterance may be streamed. `clip` is the
+        pump's growing buffer; the pump sets .end on the returned handle when the clip is complete."""
+        if self.owner_stream is None or sid not in self.owner_tracks:
+            return None
+        e = Early()
+        e.task = asyncio.create_task(self.release(e, ident, sid, clip, len(clip)))
+        self.pending.add(e.task)
+        e.task.add_done_callback(self.pending.discard)
+        return e
+
+    async def release(self, e, ident, sid, clip, n):
+        t0 = time.monotonic()
+        first = n
+        for look in range(EARLY_LOOKS):
+            while len(clip) < n:  # a later look waits for more speech
+                if e.end.is_set() or sid not in self.owner_tracks:
+                    return
+                await asyncio.sleep(0.02)
+            q0 = time.monotonic()
+            async with self.asr:
+                if e.end.is_set():  # ended while queued for ASR: the final pass decides alone
+                    return
+                t1 = time.monotonic()
+                try:
+                    text = await self.recognize(bytes(clip[:n]))
+                except Exception:
+                    self.counts['local_turn_errors'] += 1
+                    return
+                t2 = time.monotonic()
+            verdict = early_verdict(text) if sid in self.owner_tracks else 'hold'
+            self.timing(stage='prefix', early=verdict == 'stream', decided=verdict, attempt=look + 1,
+                        prefix_ms=round(n / 96), queue_ms=round((t1 - q0) * 1000), asr_ms=round((t2 - t1) * 1000))
+            if verdict != 'more':
+                break
+            n += EARLY_STEP
+        if verdict != 'stream':
+            return
+        async with self.voice:  # after any earlier owner utterance, in order
+            sent = 0
+            while sid in self.owner_tracks:
+                ended = e.end.is_set()
+                chunk = bytes(clip[sent:])
+                sent += len(chunk)
+                if chunk:
+                    if not self.owner_stream(ident, sid, chunk):
+                        return
+                    if not e.live:
+                        e.live = True
+                        self.counts['owner_early'] += 1
+                        self.timing(stage='release', held_ms=round((time.monotonic() - t0) * 1000) + round(first / 96))
+                if ended:
+                    return
+                await asyncio.sleep(0.02)
+
+    async def complete(self, ident, owner, sid, pcm, start, end, epoch, wall_start=None, early=None):
         approve = False
+        t0 = time.monotonic()
         async with self.asr:
             try:
+                t1 = time.monotonic()
                 text = await self.recognize(pcm)
+                if owner:
+                    self.timing(stage='final', clip_ms=round(len(pcm) / 96), queue_ms=round((t1 - t0) * 1000),
+                                asr_ms=round((time.monotonic() - t1) * 1000))
                 if not text:
                     return
                 await self.note(ident, text, start, end)
@@ -99,6 +200,12 @@ class Turns:
             elif (self.allowed(epoch) and (not self.guest_task or self.guest_task.done())
                   and addressed(text)):
                 self.guest_task = asyncio.create_task(self.reply(text, epoch))
+        if early is not None and early.task is not None:
+            await asyncio.wait({early.task})
+            if early.live:  # already heard by the voice leg: never send it twice, never also act on it
+                if approve:
+                    self.counts['approval_voice_rejected:streamed'] += 1
+                return
         if approve:
             await self.approve_voice(ident, sid, wall_start)
             return

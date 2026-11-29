@@ -1,4 +1,4 @@
-"""Private browser meeting gateway. LiveKit remains the media/auth authority."""
+"""Private owner gateway and separate public guest entrypoint for LiveKit Cloud."""
 from __future__ import annotations
 
 import argparse
@@ -46,6 +46,23 @@ def _upstream(state):
     return f'http://{ip}:{port}'
 
 
+def _cloud_url(state):
+    url = state.get('url', '')
+    if (state.get('mode') != 'cloud' or not isinstance(url, str)
+            or not re.fullmatch(r'wss://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.livekit\.cloud', url)
+            or not all(isinstance(state.get(k), str) and state[k].strip() for k in ('room', 'owner'))):
+        raise ValueError('expected a LiveKit Cloud project URL, room and owner identity')
+    return url
+
+
+def _guest_origin(value):
+    label = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+    m = re.fullmatch(rf'https://((?:{label}\.)+[a-z]{{2,63}})/?', value)
+    if not m or m[1].endswith(('.ts.net', '.local', '.localhost', '.internal')):
+        raise ValueError('expected a public HTTPS guest origin on port 443')
+    return f'https://{m[1]}'
+
+
 def _decode(segment):
     if not re.fullmatch(r'[A-Za-z0-9_-]+', segment):
         raise ValueError('invalid JWT encoding')
@@ -85,20 +102,28 @@ def verify_token(token, keys, state, *, now=None):
 def issue_invite(meeting, origin, name='', role='view', ttl_minutes=120):
     """Trusted local controller only. Issue a distinct guest identity; never mint an owner link."""
     origin = _origin(origin)
-    if role not in ('view', 'full'):
-        raise ValueError('only view/full guest links can be issued')
-    if type(ttl_minutes) is not int or not 1 <= ttl_minutes <= 360:
-        raise ValueError('ttl_minutes must be an integer from 1 to 360')
     state = meeting.state()
     if not state or not meeting.owns(state, 'server_pid'):
         raise ValueError('no meeting owned by this controller')
     _upstream(state)
+    return _invite(state, meeting.keys(), origin, name, role, ttl_minutes)
+
+
+def issue_cloud_invite(state, keys, origin, name='', role='full', ttl_minutes=30):
+    _cloud_url(state)
+    return _invite(state, keys, _guest_origin(origin), name, role, ttl_minutes)
+
+
+def _invite(state, keys, origin, name, role, ttl_minutes):
+    if role not in ('view', 'full'):
+        raise ValueError('only view/full guest links can be issued')
+    if type(ttl_minutes) is not int or not 1 <= ttl_minutes <= 360:
+        raise ValueError('ttl_minutes must be an integer from 1 to 360')
     if not isinstance(name, str) or len(name) > 80 or any(ord(char) < 32 for char in name):
         raise ValueError('invalid guest name')
     identity = 'guest-' + secrets.token_hex(12)
     if identity == state['owner']:
         raise ValueError('reserved owner identity')
-    keys = meeting.keys()
     token = mint(keys['key'], keys['secret'], identity, state['room'], role,
                  name=name.strip() or ('Viewer' if role == 'view' else 'Guest'), ttl_s=ttl_minutes * 60)
     return {'ok': True, 'identity': identity, 'role': role, 'room': state['room'],
@@ -122,7 +147,7 @@ def _bind_key():
 
 
 def create_app(*, state, keys, origin, notes: Callable[[dict], Any] | None = None, notes_store=None,
-               current_meeting=None, destinations=None):
+               current_meeting=None, destinations=None, public_guest=False):
     """Build one dedicated aiohttp app. Optional notes(claims) returns owner-only JSON."""
     import aiohttp
     from aiohttp import web
@@ -131,10 +156,15 @@ def create_app(*, state, keys, origin, notes: Callable[[dict], Any] | None = Non
     from .notes.approvals import ApprovalConflict, Journal
 
     state, keys = dict(state), dict(keys)
+    if public_guest and any(x is not None for x in (notes, notes_store, current_meeting, destinations)):
+        raise ValueError('owner resources cannot be configured on the guest service')
     journal = Journal(notes_store) if notes_store and current_meeting and destinations else None
-    origin = _origin(origin)
+    origin = _guest_origin(origin) if public_guest else _origin(origin)
     host = urlsplit(origin).netloc
-    upstream = _upstream(state)
+    cloud = _cloud_url(state) if public_guest or state.get('mode') == 'cloud' else None
+    upstream = None if cloud else _upstream(state)
+    # Cloud SDK discovery/failover can use regional endpoints under the Cloud domain.
+    connect = 'https://*.livekit.cloud wss://*.livekit.cloud' if cloud else origin.replace('https:', 'wss:', 1)
     sdk = (ASSETS / SDK).read_bytes()
     if hashlib.sha256(sdk).hexdigest() != SDK_SHA256:
         raise ValueError('LiveKit SDK integrity mismatch')
@@ -146,7 +176,7 @@ def create_app(*, state, keys, origin, notes: Callable[[dict], Any] | None = Non
     }
     headers = {
         'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; "
-        f"connect-src 'self' {origin.replace('https:', 'wss:', 1)}; media-src 'self' blob:; "
+        f"connect-src 'self' {connect}; media-src 'self' blob:; "
         "base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
         'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff',
         'Cache-Control': 'no-store', 'Permissions-Policy': 'camera=(self), microphone=(self), display-capture=(self)',
@@ -154,7 +184,7 @@ def create_app(*, state, keys, origin, notes: Callable[[dict], Any] | None = Non
 
     @web.middleware
     async def boundary(request, handler):
-        if (not _tailnet_request(request) or request.headers.get('Host') != host
+        if ((not public_guest and not _tailnet_request(request)) or request.headers.get('Host') != host
                 or request.headers.get('Origin', origin) != origin):
             raise web.HTTPForbidden()
         return await handler(request)
@@ -181,7 +211,8 @@ def create_app(*, state, keys, origin, notes: Callable[[dict], Any] | None = Non
             app[client] = session
             yield
 
-    app.cleanup_ctx.append(resources_context)
+    if upstream is not None:
+        app.cleanup_ctx.append(resources_context)
 
     async def approval_worker(_app):
         assert journal is not None and current_meeting is not None
@@ -231,11 +262,15 @@ def create_app(*, state, keys, origin, notes: Callable[[dict], Any] | None = Non
     async def session_info(request):
         claims, _ = authorize(request)
         role = claims['attributes']['hermes.role']
+        if public_guest and role == 'owner':
+            raise web.HTTPForbidden()
         result = {'room': state['room'], 'identity': claims['sub'], 'role': role,
                                   'canPublish': role != 'view' and claims['video'].get('canPublish') is True,
                                   'notes': notes is not None and role == 'owner'}
         if journal is not None and role == 'owner':
             result['approvals'] = True
+        if cloud:
+            result['livekitUrl'] = cloud
         return web.json_response(result)
 
     async def approvals(request):
@@ -297,6 +332,7 @@ def create_app(*, state, keys, origin, notes: Callable[[dict], Any] | None = Non
                 break
 
     async def signal_route(request):
+        assert upstream is not None
         _, token = authorize(request, signal_token=True)
         query = [(key, val) for key, val in request.query.items() if key != 'access_token']
         url = URL(upstream + request.path).with_query(query)
@@ -346,9 +382,11 @@ def create_app(*, state, keys, origin, notes: Callable[[dict], Any] | None = Non
         from .notes.web import OWNER_ROUTE
         app.router.add_get(OWNER_ROUTE + '{meeting_id}', archive, allow_head=False)
         app.router.add_get(OWNER_ROUTE + '{meeting_id}/record.json', archive, allow_head=False)
-    for path in ('/rtc', '/rtc/validate', '/rtc/v1', '/rtc/v1/validate'):
-        app.router.add_get(path, signal_route, allow_head=False)
-    app[_bind_key()] = (state['ip'], urlsplit(origin).port or 443)
+    if upstream is not None:
+        for path in ('/rtc', '/rtc/validate', '/rtc/v1', '/rtc/v1/validate'):
+            app.router.add_get(path, signal_route, allow_head=False)
+    if not public_guest:
+        app[_bind_key()] = (state['ip'], urlsplit(origin).port or 443)
     return app
 
 
@@ -375,13 +413,32 @@ async def start_web(app, *, cert_file, key_file):
 
 async def _run(args):
     meeting = Meetings(args.state_dir)
-    state = meeting.state()
-    _upstream(state)
-    if state['ip'] != tailnet_ip():
-        raise ValueError('not this machine’s tailnet meeting')
+    if args.cloud_room:
+        state = json.loads(Path(args.cloud_room).read_text())
+        _cloud_url(state)
+    else:
+        state = meeting.state()
+        _upstream(state)
+    if args.public_guest and (not args.cloud_room or args.notes_dir or args.cert_file or args.key_file
+                              or any((args.kanban_board, args.kanban_assignee, args.kanban_home,
+                                      args.calendar_id, args.gws_credentials_file))):
+        raise ValueError('public guest service requires Cloud and cannot configure owner resources')
     # Never generate new keys in an independent web process.
     keys = json.loads((meeting.dir / 'keys.json').read_text())
-    origin = f'https://{args.hostname}:{args.port}' if args.port != 443 else f'https://{args.hostname}'
+    origin = f'https://{args.hostname}'
+    if args.public_guest:
+        from aiohttp import web
+        app = create_app(state=state, keys=keys, origin=origin, public_guest=True)
+        runner = web.AppRunner(app, access_log=None, shutdown_timeout=5)
+    else:
+        ip = tailnet_ip()
+        if args.cloud_room:
+            state = {**state, 'ip': ip, 'started': time.time()}
+        if state['ip'] != ip or not args.cert_file or not args.key_file:
+            raise ValueError('owner gateway requires this machine’s tailnet and TLS certificate')
+        if args.port != 443:
+            origin += f':{args.port}'
+        runner = None
     from .notes.store import NotesStore
     store = NotesStore(args.notes_dir) if args.notes_dir else None
     configured = (args.kanban_board, args.kanban_assignee, args.calendar_id, args.gws_credentials_file)
@@ -399,6 +456,8 @@ async def _run(args):
             status_file = meeting.dir / 'bot-status.json'
             stamp = status_file.stat().st_mtime
             status = json.loads(status_file.read_text())
+            if args.cloud_room and (status.get('room') != state['room'] or status['t'] - status['uptime_s'] < state['started'] - 1):
+                return None
             if stamp >= state['started'] and 0 <= time.time() - status['t'] <= 5 and status['owner'] == state['owner']:
                 return status['meeting_id']
         except (OSError, ValueError, KeyError, TypeError):
@@ -406,20 +465,29 @@ async def _run(args):
         return None
 
     def current_notes(_claims):
+        assert store is not None
         try:
+            if args.cloud_room:
+                mid = current_meeting()
+                return store.record(mid) if mid else {'transcript': [], 'notes': [], 'action_items': []}
             status = json.loads((meeting.dir / 'bot-status.json').read_text())
             return store.record(status['meeting_id'])
         except (OSError, ValueError, KeyError):
             return {'transcript': [], 'notes': [], 'action_items': []}
 
-    app = create_app(state=state, keys=keys, origin=origin, notes=current_notes if store else None,
-                     notes_store=store, current_meeting=current_meeting, destinations=destinations)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
-    runner = await start_web(app, cert_file=args.cert_file, key_file=args.key_file)
+    if runner is None:
+        app = create_app(state=state, keys=keys, origin=origin, notes=current_notes if store else None,
+                         notes_store=store, current_meeting=current_meeting, destinations=destinations)
+        runner = await start_web(app, cert_file=args.cert_file, key_file=args.key_file)
     try:
+        if args.public_guest:
+            from aiohttp import web
+            await runner.setup()
+            await web.TCPSite(runner, '127.0.0.1', args.port).start()
         print(f'Meeting HTTPS listening at {origin}', flush=True)
         await stop.wait()
     finally:
@@ -431,8 +499,13 @@ def main():
     parser.add_argument('--state-dir', required=True)
     parser.add_argument('--hostname', required=True)
     parser.add_argument('--port', type=int, default=9443)
-    parser.add_argument('--cert-file', required=True)
-    parser.add_argument('--key-file', required=True)
+    parser.add_argument('--cert-file')
+    parser.add_argument('--key-file')
+    parser.add_argument('--cloud-room', help='Trusted JSON with mode=cloud, url, room and owner')
+    parser.add_argument('--public-guest', action='store_true', help='Serve guests on loopback behind an HTTPS proxy')
+    parser.add_argument('--issue-guest', choices=('full', 'view'), help='Print a private Cloud invite; do not start a server')
+    parser.add_argument('--guest-name', default='')
+    parser.add_argument('--ttl-minutes', type=int, default=30)
     parser.add_argument('--notes-dir')
     parser.add_argument('--kanban-board')
     parser.add_argument('--kanban-assignee')
@@ -441,7 +514,16 @@ def main():
     parser.add_argument('--gws-credentials-file')
     parser.add_argument('--gws-bin', default='gws')
     parser.add_argument('--hermes-bin', default='hermes')
-    asyncio.run(_run(parser.parse_args()))
+    args = parser.parse_args()
+    if args.issue_guest:
+        if not args.cloud_room or args.public_guest:
+            parser.error('--issue-guest requires --cloud-room and no server mode')
+        state = json.loads(Path(args.cloud_room).read_text())
+        keys = json.loads((Meetings(args.state_dir).dir / 'keys.json').read_text())
+        print(issue_cloud_invite(state, keys, f'https://{args.hostname}', args.guest_name,
+                                 args.issue_guest, args.ttl_minutes)['link'])
+    else:
+        asyncio.run(_run(args))
 
 
 if __name__ == '__main__':

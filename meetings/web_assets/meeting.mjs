@@ -333,7 +333,14 @@ function run() {
     }
     invite = '';
     try {
-      await room.connect(`wss://${location.host}`, bearer, { autoSubscribe: true, rtcConfig: { iceServers: [] } });
+      const cloudUrl = session.info.livekitUrl;
+      if (cloudUrl !== undefined && (typeof cloudUrl !== 'string' ||
+          !/^wss:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.livekit\.cloud$/.test(cloudUrl))) {
+        throw new Error('Invalid meeting media endpoint.');
+      }
+      // Cloud uses the SDK's negotiated ICE servers, including TURN for restricted networks.
+      await room.connect(cloudUrl ?? `wss://${location.host}`, bearer,
+        cloudUrl ? { autoSubscribe: true } : { autoSubscribe: true, rtcConfig: { iceServers: [] } });
       if (active !== session) return;
       form.hidden = true;
       controls.hidden = false;
@@ -344,7 +351,7 @@ function run() {
         void refreshApprovals(session);
       }
     } catch {
-      reset(session, 'Could not connect to the meeting. Check tailnet connectivity and reopen your invite.');
+      reset(session, 'Could not connect to the meeting. Check your connection and reopen your invite.');
       await room.disconnect().catch(() => {});
     }
   });

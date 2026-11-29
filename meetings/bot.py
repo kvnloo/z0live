@@ -86,19 +86,32 @@ async def transcribe(http, url, pcm):
 
 class OwnerMic(MediaStreamTrack):
     """The owner's room audio as the 'phone mic' track: 20 ms mono s16 frames at real-time pace, silence when the
-    owner is quiet or gone (the phone sends continuous audio too)."""
+    owner is quiet or gone (the phone sends continuous audio too).
+
+    The track plays out at exactly real time, so whatever sits in the buffer is delay that never drains by itself:
+    push_live() keeps that under LIVE_MAX; push() queues a whole utterance to be played in order."""
     kind = "audio"
+    LIVE_MAX = SR * 2 * 200 // 1000   # live pass-through: more than 200 ms behind ...
+    LIVE_KEEP = SR * 2 * 60 // 1000   # ... skips ahead to 60 ms (startup backlog, a stalled loop, clock drift)
+    QUEUE_MAX = SR * 2 * 30
 
     def __init__(self):
         super().__init__()
         self.buf = bytearray()
         self.pts = 0
         self.t0 = None
+        self.skipped = 0
 
     def push(self, pcm: bytes):
         self.buf += pcm
-        if len(self.buf) > SR * 2 * 2:  # >2 s behind: drop the oldest, latency beats completeness
-            del self.buf[:len(self.buf) - SR * 2]
+        if len(self.buf) > self.QUEUE_MAX:
+            del self.buf[:len(self.buf) - self.QUEUE_MAX]
+
+    def push_live(self, pcm: bytes):
+        self.buf += pcm
+        if len(self.buf) > self.LIVE_MAX:  # latency beats completeness
+            del self.buf[:len(self.buf) - self.LIVE_KEEP]
+            self.skipped += 1
 
     async def recv(self):
         if self.readyState != "live":
@@ -233,7 +246,9 @@ class Bot:
         # Approvals exist only with notes. The web process writes the journal; the bot only reads it and sends nudges.
         self.journal = Journal(self.notes) if self.notes and Journal else None
         self.turns = Turns(self.recognize, self.note, self.owner_audio, self.say_in_chat, self.counts,
-                           journal=self.journal, meeting_id=self.meeting_id, owner_ident=self.owner)
+                           journal=self.journal, meeting_id=self.meeting_id, owner_ident=self.owner,
+                           owner_stream=self.owner_stream, timing=lambda **kw: log("turn.timing", **kw))
+        self.hold = int(max(0.0, getattr(a, "owner_hold_s", 0.0)) * SR) * 2  # bytes; 0 = never release early
         self.notices = (ApprovalNotices(self.journal, self.meeting_id, self.owner, self.publish_private, self.counts)
                         if self.journal else None)
         self.jobs = set()
@@ -301,13 +316,23 @@ class Bot:
                                     start_ms=start, end_ms=end)
 
     async def owner_audio(self, ident, sid, pcm):
+        """A held owner utterance: queue it whole (the mic track paces it), then wait until it has played."""
         leg = self.voice
-        for i in range(0, len(pcm), FRAME * 2):
-            if not leg or leg.closed or leg is not self.voice or sid not in self.turns.owner_tracks:
+        if not self.owner_stream(ident, sid, pcm):
+            return
+        while leg.mic.buf:
+            if leg.closed or leg is not self.voice or sid not in self.turns.owner_tracks:
+                leg.mic.buf.clear()  # revoked mid-utterance: the rest is never sent
                 return
-            leg.mic.push(pcm[i:i + FRAME * 2])
-            self.forwarded[ident] += 1
             await asyncio.sleep(FRAME / SR)
+
+    def owner_stream(self, ident, sid, pcm):
+        leg = self.voice
+        if not leg or leg.closed or sid not in self.turns.owner_tracks:
+            return False
+        leg.mic.push(pcm)
+        self.forwarded[ident] += len(pcm) // (FRAME * 2)
+        return True
 
     async def pump(self, track, participant):
         ident = participant.identity
@@ -328,6 +353,7 @@ class Bot:
         opened = 0.0
         wall = None  # wall time of the first loud frame of this clip
         epoch = -1
+        early = None  # this clip is being released to the voice leg before it ends
         async for ev in stream:
             f = ev.frame
             pcm = np.frombuffer(f.data, dtype=np.int16)
@@ -350,19 +376,24 @@ class Bot:
                 spurt["on"] = None
             if owner and not self.asr_url:
                 if self.voice and not self.voice.closed:
-                    self.voice.mic.push(bytes(pcm))
+                    self.voice.mic.push_live(bytes(pcm))
                     self.forwarded[ident] += 1
             elif self.asr_url:
                 if spurt["on"] is not None:
                     clip.extend(bytes(pcm))
+                    if owner and early is None and 0 < self.hold <= len(clip) and self.voice and self.voice.session:
+                        early = self.turns.early(ident, sid, clip)
                 if clip and (spurt["on"] is None or len(clip) >= 12 * SR * 2):
                     if len(clip) >= SR // 2:
                         start = int((opened - self.clock) * 1000)
                         end = max(start, int((spurt["last"] - self.clock) * 1000))
-                        self.turns.submit(ident, owner, sid, bytes(clip), start, end, epoch, wall)
+                        self.turns.submit(ident, owner, sid, bytes(clip), start, end, epoch, wall, early)
+                    if early:
+                        early.end.set()
+                    early = None
                     opened = now
                     wall = time.time()
-                    clip.clear()
+                    clip = bytearray()  # the released clip may still be read by its Early task
 
     async def open_voice(self):
         bearer = Path(self.a.voice_bearer_file).read_text().strip() if self.a.voice_bearer_file else ""
@@ -476,6 +507,7 @@ class Bot:
         if not self.a.status_file:
             return
         st = {"t": time.time(), "uptime_s": round(time.time() - self.started, 1), "owner": self.owner,
+              "room": self.room.name,
               "voice": {"session": self.voice.session if self.voice else "", "error": self.voice_err,
                         "url": self.a.voice_url},
               "frames_in": dict(self.frames_in), "forwarded_to_voice": dict(self.forwarded),
@@ -495,6 +527,9 @@ def main():
     p.add_argument("--voice-bearer-file", default=os.environ.get("MEETINGS_VOICE_BEARER_FILE", ""))
     p.add_argument("--profile", default=os.environ.get("MEETINGS_PROFILE", ""))
     p.add_argument("--asr-url", "--guest-asr-url", default="")
+    p.add_argument("--owner-hold-s", type=float, default=float(os.environ.get("MEETINGS_OWNER_HOLD_S", "0")),
+                   help="experimental with local ASR: seconds of an owner utterance checked for a voice command before the rest "
+                        "streams to z0live; 0 holds every utterance to its end")
     p.add_argument("--notes-dir", default="")
     p.add_argument("--meeting-id", default="")
     p.add_argument("--guest-config", default="")
