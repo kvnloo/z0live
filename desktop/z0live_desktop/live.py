@@ -1,7 +1,7 @@
 """Broker-owned Codex Frameless Bidi calls (the OMP /live architecture).
 
 The phone keeps direct WebRTC media with OpenAI. The broker performs signaling with the
-host's Codex OAuth login, owns the call's sideband WebSocket, and answers the model's
+host's Hermes OpenAI login, owns the call's sideband WebSocket, and answers the model's
 native client delegations through Hermes (see delegation.py). No audio is proxied.
 """
 
@@ -20,6 +20,7 @@ import urllib.request
 import uuid
 
 from . import bidi_protocol as bp
+from . import openai_login
 
 LOG = logging.getLogger("z0live.live")
 PERSONA_VERSION = "z0live.bidi.v3"
@@ -66,17 +67,8 @@ def voice() -> str:
     return value if value in bp.VOICES else bp.DEFAULT_VOICE
 
 
-def codex_access(path: str | Path | None = None) -> str:
-    path = Path(
-        path or os.environ.get("Z0LIVE_CODEX_AUTH", str(Path.home() / ".codex/auth.json"))
-    )
-    try:
-        token = json.loads(path.read_text())["tokens"]["access_token"]
-    except (OSError, KeyError, TypeError, ValueError):
-        raise RuntimeError("ChatGPT OAuth unavailable; refresh host Codex login") from None
-    if not isinstance(token, str) or not bp.account_id(token):
-        raise RuntimeError("ChatGPT OAuth unavailable; refresh host Codex login")
-    return token
+def codex_access() -> str:
+    return openai_login.credentials()[0]
 
 
 # Standing context for the voice model. Without it the model answered "tell me about Hermes"
