@@ -18,6 +18,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+import weakref
 
 from . import openai_login
 from .work_schema import TOOLS as WORK_TOOLS
@@ -352,6 +353,10 @@ class Store:
                     "ALTER TABLE sessions ADD COLUMN transport TEXT NOT NULL DEFAULT 'realtime'"
                 )
         self.path.chmod(0o600)
+        # Keep a connection idle so inbox polling does not recreate WAL/SHM on every request.
+        self._keeper = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
+        self._keeper.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        self._release_keeper = weakref.finalize(self, self._keeper.close)
         self.export_lock = threading.Lock()
         self.work_lock = threading.Lock()
         self._work = None
@@ -432,6 +437,10 @@ class Store:
         db = sqlite3.connect(self.path, timeout=30)
         db.row_factory = sqlite3.Row
         return Connection(db)
+
+    def close(self):
+        """Release the WAL keeper; idempotent."""
+        self._release_keeper()
 
     def pair(self, name):
         name = text(name, 100)
