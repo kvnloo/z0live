@@ -168,8 +168,11 @@ def create_app(*, state, keys, origin, notes: Callable[[dict], Any] | None = Non
     sdk = (ASSETS / SDK).read_bytes()
     if hashlib.sha256(sdk).hexdigest() != SDK_SHA256:
         raise ValueError('LiveKit SDK integrity mismatch')
+    index = (ASSETS / 'index.html').read_bytes()
+    if public_guest:
+        index = index.replace(b'TAILNET ONLY', b'GUEST INVITE', 1)
     static = {
-        '/': ('text/html', (ASSETS / 'index.html').read_bytes()),
+        '/': ('text/html', index),
         '/meeting.mjs': ('text/javascript', (ASSETS / 'meeting.mjs').read_bytes()),
         '/meeting.css': ('text/css', (ASSETS / 'meeting.css').read_bytes()),
         '/' + SDK: ('text/javascript', sdk),

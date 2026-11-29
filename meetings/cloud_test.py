@@ -31,6 +31,7 @@ class CloudWebTests(unittest.IsolatedAsyncioTestCase):
         async with guest.get('/', headers=headers) as r:
             self.assertEqual(r.status, 200)
             self.assertIn('wss://*.livekit.cloud', r.headers['Content-Security-Policy'])
+            self.assertIn('GUEST INVITE', await r.text())
         async with guest.get('/api/session', headers=headers) as r:
             self.assertEqual(r.status, 200)
             info = await r.json()
