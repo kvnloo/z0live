@@ -89,6 +89,10 @@ class GrokOutput(MediaStreamTrack):
         self.pts = 0
         self.started = None
         self.resampler = av.AudioResampler(format="s16", layout="mono", rate=RATE_OUT)
+        # Frame accounting: `speech` frames carried provider audio bytes; `padding` frames are locally made silence
+        # (nothing queued). A padding frame proves the track is running, never that the listener heard the voice.
+        self.frames = {"speech": 0, "padding": 0}
+        self.first_speech_at = None
 
     def feed(self, pcm24: bytes):
         frame = av.AudioFrame(format="s16", layout="mono", samples=len(pcm24) // 2)
@@ -106,8 +110,15 @@ class GrokOutput(MediaStreamTrack):
         wait = self.started + self.pts / RATE_OUT - time.monotonic()
         if wait > 0:
             await asyncio.sleep(wait)
+        queued = len(self.buf)
         chunk = bytes(self.buf[: FRAME * 2]).ljust(FRAME * 2, b"\0")
         del self.buf[: FRAME * 2]
+        if queued:
+            self.frames["speech"] += 1
+            if self.first_speech_at is None:
+                self.first_speech_at = time.monotonic()
+        else:
+            self.frames["padding"] += 1
         frame = av.AudioFrame(format="s16", layout="mono", samples=FRAME)
         frame.planes[0].update(chunk)
         frame.sample_rate, frame.pts, frame.time_base = RATE_OUT, self.pts, Fraction(1, RATE_OUT)
@@ -118,7 +129,7 @@ class GrokOutput(MediaStreamTrack):
 class GrokLeg:
     trace_leg = "primary"
 
-    def __init__(self, call, persona: str):
+    def __init__(self, call, persona: str, *, voice_name: str | None = None, active: bool = True):
         self.call, self.persona = call, persona
         self.ws = None
         self.output = GrokOutput()
@@ -127,17 +138,33 @@ class GrokLeg:
         self.pending: dict[str, list[str]] = {}  # delegation id -> speakable chunks of one answer
         self.ready = False
         self.voiced: set[str | None] = set()  # response ids whose first audio delta is already traced
+        # Mid-call actor handoff (actor_switch): a candidate leg is prewarmed inactive. While inactive it sends no
+        # phone audio, its output is not routed to the phone, and none of its events reach the Call. A retired leg
+        # is inactive again, so its late callbacks (including its socket's session.closed) never touch the call.
+        self.voice_name = voice_name
+        self.active = active
+        self.ready_event = asyncio.Event()
+        self.ended = asyncio.Event()
+        self.failure = ""
 
     def emit(self, event: dict):
         """Hand a subscription-dialect event to the Call as if the provider sent it."""
+        if not self.active:
+            self.call.trace("grok.inactive_event", type=event.get("type"))
+            return
         self.call.message(json.dumps(event), True)
+
+    def activate(self):
+        """Make a prewarmed candidate the call's voice: drop anything it queued while muted, then route."""
+        self.output.clear()
+        self.active = True
 
     async def start(self):
         secret = await asyncio.to_thread(mint_secret)
         self.ws = await self.call.manager.http.ws_connect(URL, headers={"Authorization": f"Bearer {secret}"},
                                                           max_msg_size=4 * 1024 * 1024, heartbeat=20)
         await self.raw({"type": "session.update", "session": {
-            "voice": voice(), "instructions": self.persona, "turn_detection": {"type": "server_vad"}, "tools": [TOOL],
+            "voice": self.voice_name or voice(), "instructions": self.persona, "turn_detection": {"type": "server_vad"}, "tools": [TOOL],
             "audio": {"input": {"format": {"type": "audio/pcm", "rate": RATE_IN}},
                       "output": {"format": {"type": "audio/pcm", "rate": RATE_IN}}}}})
         self.tasks.append(asyncio.create_task(self.reader()))
@@ -148,7 +175,7 @@ class GrokLeg:
 
     @property
     def voice(self) -> str:
-        return VOICE
+        return self.voice_name or VOICE
 
     def refresh(self, persona: str) -> bool:
         """New instructions for the live session (the call's environment changed): one session.update carrying only
@@ -179,7 +206,8 @@ class GrokLeg:
         try:
             while True:
                 frame = await track.recv()
-                if self.call.muted:
+                if self.call.muted or not self.active:
+                    buf.clear()
                     continue
                 for out in resampler.resample(frame):
                     buf += bytes(out.planes[0])[: out.samples * 2]
@@ -205,8 +233,9 @@ class GrokLeg:
                     break
         except Exception as exc:  # noqa: BLE001
             LOG.warning("grok socket ended: %s", type(exc).__name__)
+        self.ended.set()
         if not self.call.closed:
-            self.emit({"type": "session.closed"})
+            self.emit({"type": "session.closed"})  # dropped by emit() for a candidate or a retired leg
 
     def on_event(self, ev: dict):
         ty = ev.get("type", "")
@@ -219,6 +248,7 @@ class GrokLeg:
                             audio_end_ms=ev.get("audio_end_ms"))
         if ty == "session.updated" and not self.ready:
             self.ready = True
+            self.ready_event.set()
             self.emit({"type": "session.started"})
         elif ty == "input_audio_buffer.speech_started":
             self.output.clear()  # barge-in: stop speaking over the owner
@@ -243,6 +273,8 @@ class GrokLeg:
                                                               "content": [{"type": "text", "text": request}]}})
         elif ty == "error":
             err = ev.get("error") if isinstance(ev.get("error"), dict) else {"message": str(ev.get("message"))}
+            if not self.ready:
+                self.failure = str(err.get("message", "Grok Voice error"))[:200]
             self.emit({"type": "error", "error": {"message": str(err.get("message", "Grok Voice error"))[:500]}})
 
     def outbound(self, event: dict, turn_id=0):
