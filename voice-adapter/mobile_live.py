@@ -18,6 +18,8 @@ import logging
 import os
 import signal
 from pathlib import Path
+
+from claude_env import child_env
 import selectors
 import shutil
 import sqlite3
@@ -34,11 +36,12 @@ from aiortc import RTCPeerConnection, RTCSessionDescription, RTCConfiguration
 from aiortc.mediastreams import MediaStreamError
 from aiortc import MediaStreamTrack
 from call_trace import Trace, context_sent
-from guest_floor import Address, Addressing, Answer, Floor, IDLE_SECONDS, Leg, substantive
+from guest_floor import Address, Addressing, Answer, Floor, GREETING, IDLE_SECONDS, Leg, substantive
 import numpy as np
 
 LOG = logging.getLogger("hermes.mobile.subscription_voice")
 import chat_continuity  # noqa: E402 - sibling module (voice turns land in the owner's open chat)
+import chat_notes  # noqa: E402 - sibling module (the bound chat is told when a call starts and ends)
 import call_brief  # noqa: E402 - sibling module (context packet in the session instructions)
 import grok_leg  # noqa: E402 - sibling module (Grok Voice as the voice model)
 import tiers  # noqa: E402 - sibling module (fast/medium/slow model lanes)
@@ -49,7 +52,9 @@ import ask_bot  # noqa: E402 - sibling module ("ask @pc to ...": another bot pro
 import live_status  # noqa: E402 - sibling module (status answers and the proof gate, from the live records)
 import voice_approvals  # noqa: E402 - sibling module (N230: Hermes approval prompts spoken on the call, pass-phrase answers)
 import guest_voice  # noqa: E402
+import guest_join  # noqa: E402 - sibling module ("add Tek to the call": a second agent for this call only)
 import answer_delivery  # noqa: E402 - sibling module (what each voice has actually said)
+import live_env  # noqa: E402 - sibling module (the call's live environment: engine, model, plugin, time, TV, lanes)
 from subscription_leg import Speaker, SubscriptionLeg  # noqa: E402
 import av  # noqa: E402
 from aiortc.contrib.media import MediaRelay  # noqa: E402
@@ -57,9 +62,13 @@ from aiortc.contrib.media import MediaRelay  # noqa: E402
 # Z0LIVE_TIERS=on: a delegated request runs the tiers.py lanes (via lane_server.py) beside Hermes, instead of
 # the warm-Haiku/Groq instant lane, the Fable lanes and the core lanes relay.
 TIERS_ON = os.environ.get("Z0LIVE_TIERS", "off") == "on"
-import handoff  # noqa: E402 - sibling module (call continues on z0live when Kevin leaves the screen)
-import passthru  # noqa: E402 - sibling module (z0 joins Kevin's other video call)
+import needs_voice  # noqa: E402 - sibling module (blockers spoken when the TV is away)
+import handoff  # noqa: E402 - sibling module (call continues on z0live when the owner leaves the screen)
+import owner as owner_identity  # noqa: E402 - sibling module (who the prompts name: Z0LIVE_OWNER_NAME, default "the owner")
+import passthru  # noqa: E402 - sibling module (z0 joins the owner's other video call)
 import turn_slots  # noqa: E402 - sibling module (a call's bounded line of Hermes runs)
+import voice_fragments  # noqa: E402 - sibling module (F5/F7: fragments never start a run; segments coalesce)
+import topic_sessions  # noqa: E402 - sibling module (one warm Hermes chat per project group, not one per request)
 CHAT_CONTINUITY = os.environ.get("HERMES_MOBILE_VOICE_CHAT", "1") != "0"
 TTFT_MODEL = os.environ.get("VOICE_TTFT_MODEL", "qwen/qwen3.8-27b")  # Groq: ~0.2 s whole answer (11-15 probe)
 # Children (claude, hermes, lanes) get their own transient scope. Inside this unit's 768M cap they pushed it
@@ -98,24 +107,15 @@ def live_sessions(hours: float = 3.0, limit: int = 12) -> str:
 
 
 def _ttft_key():
-    """GROQ_API_KEY from the process env (a bws-synced env file on hosts without the ttft bot), else the ttft
-    bot's env (bws-deployed on groot); never logged."""
-    if os.environ.get("GROQ_API_KEY"):
-        return os.environ["GROQ_API_KEY"].strip()
-    try:
-        for line in (Path.home() / ".hermes/profiles/ttft/.env").read_text().splitlines():
-            if line.startswith("GROQ_API_KEY="):
-                return line.split("=", 1)[1].strip().strip("'\"")
-    except OSError:
-        pass
-    return ""
+    """Read the key only from the adapter's service environment; never log it."""
+    return os.environ.get("GROQ_API_KEY", "").strip()
 
 
-FAST_SYSTEM = ("You are the instant fast lane ({who}) on Kevin's live voice call; this very answer is the fast lane he "
+FAST_SYSTEM = ("You are the instant fast lane ({who}) on the owner's live voice call; this very answer is the fast lane he "
                "hears first. Answer in one or two short spoken sentences from the context. Never guess whether something "
                "worked or what he heard. If the context can't answer it, reply with exactly SKIP (slower lanes are already "
                "checking; never say so yourself). Most important fact first. Never invent numbers. "
-               "Kevin's Hermes chat runs on his PC with adb to his phone: it can screenshot and read his screen, watch logs and run commands. Never say you can't see his screen or aren't connected to the call. Screen, phone and action requests: reply SKIP so the chat does them. "
+               "The owner's Hermes chat runs on his PC with adb to his phone: it can screenshot and read his screen, watch logs and run commands. Never say you can't see his screen or aren't connected to the call. Screen, phone and action requests: reply SKIP so the chat does them. "
                "His TV runs z0 lanes, the dashboard these calls drive; each question comes with what the TV shows now and "
                "what was said on the call so far: use them, and answer questions about the TV from them.")
 
@@ -124,7 +124,7 @@ TV_URL = os.environ.get("Z0LIVE_TV_URL", "http://127.0.0.1:8793")
 
 
 def tv_screen(timeout=0.8) -> str:
-    """What Kevin's TV (z0 lanes) shows right now, as plain lines: the view and its words. '' when it is down."""
+    """What the owner's TV (z0 lanes) shows right now, as plain lines: the view and its words. '' when it is down."""
     import urllib.parse
     import urllib.request
     try:
@@ -138,7 +138,7 @@ def tv_screen(timeout=0.8) -> str:
         return ""
     words = [" ".join(str(i.get("s", "")).split()) for i in dl.get("items", []) if i.get("k") == "text" and i.get("s")]
     text = " | ".join(w for w in words if w)[:1500]
-    return (f"Kevin's 85-inch TV is showing the z0 lanes '{view}' view right now. Its words, top to bottom: {text}"
+    return (owner_identity.fill("The owner's 85-inch TV") + f" is showing the z0 lanes '{view}' view right now. Its words, top to bottom: {text}"
             if text else "")
 
 
@@ -169,13 +169,12 @@ class WarmHaiku:
         self.stale = 0  # results still owed to asks that timed out; the next ask must skip them
 
     async def start(self):
-        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(Path.home() / ".claude-sub2"), "FAST_LANE_CHILD": "1"}
         self.proc = await asyncio.create_subprocess_exec(
             *SCOPE, "claude", "-p", "--model", "haiku", "--input-format", "stream-json", "--output-format", "stream-json",
             "--verbose", "--tools", "", "--strict-mcp-config", "--append-system-prompt", self.system,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-            env=env, cwd=str(Path.home()), limit=1 << 22)
-        await self.ask("Reply with just: ready", 30)  # pays the cold start before Kevin's first question
+            env=child_env(), cwd=str(Path.home()), limit=1 << 22)
+        await self.ask("Reply with just: ready", 30)  # pays the cold start before the owner's first question
 
     async def ask(self, text, timeout=8):
         async with self.lock:
@@ -210,11 +209,18 @@ class WarmHaiku:
 LANE_MERGE_WAIT = 20  # seconds after the first lane lands before speaking the merge without the stragglers
 LANE_POLL = 1.0
 FABLE_SCRIPT = os.environ.get("FAST_LANE_FABLE_SCRIPT", str(Path(__file__).with_name("fable_lanes.py")))
-# The dashboard that validates the phone's bearer. groot binds it to loopback; the Studio binds its tailnet IP.
+# The dashboard that validates the phone's bearer. The desktop host binds it to loopback; the Studio binds its tailnet IP.
 UPSTREAM_HOST = os.environ.get("HERMES_DASHBOARD_UPSTREAM", "127.0.0.1:9119")
 UPSTREAM = f"http://{UPSTREAM_HOST}"
 SIGNALING = "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas"
 MODEL = "gpt-live-1-codex"
+GPT_VOICE = "sol"
+# A live-environment change goes to GPT-Live as a session.update (new instructions) beside a developer context note.
+# The subscription endpoint is not documented to honour session.update (11-16: it ignored signaling instructions),
+# so the context note is the delivery that is known to land; a provider error answering the update turns it off for
+# the call and never reaches the phone. Z0LIVE_GPT_SESSION_UPDATE=0 sends the note alone.
+GPT_SESSION_UPDATE = os.environ.get("Z0LIVE_GPT_SESSION_UPDATE", "1") != "0"
+ENV_UPDATE_ERROR_WINDOW = 5.0  # seconds after a session.update in which a provider error is attributed to it
 MAX_CALL_SECONDS = max(1, int(os.environ.get("HERMES_VOICE_MAX_CALL_SECONDS", "14400")))
 PROVIDER_CAP_SECONDS = max(10, int(os.environ.get("HERMES_VOICE_PROVIDER_CAP_SECONDS", "7200")))
 MAX_CALLS = 2
@@ -241,6 +247,8 @@ def promises_new_work(text: str) -> bool:
 
 # How a voice's own hand-off line starts a promise (PROMISE): its transcript runs with its audio, so the floor mutes the
 # line at these words, before the rest is heard (takes 15 and 16: "Mm-hm. I'll take that", "Okay, I'll take that").
+# The resume cue as a voice says it ("To finish what I was saying, ..."), at the start of what it said.
+RESUME_CUE = re.compile(r"^\W*" + re.escape(answer_delivery.RESUME_PREFIX.rstrip(": ")) + r"\W*", re.I)
 PROMISE_OPENER = re.compile(r"\b(i'?ll|i will|i'?m (taking|handling|on)|on it)\b", re.I)
 
 
@@ -249,13 +257,17 @@ def opens_promise(text: str) -> bool:
     return bool(PROMISE_OPENER.search(text) or PROMISE.search(text))
 
 
-PERSONA = """You are Hermes, speaking with the user in the official Hermes mobile app.
+PERSONA = owner_identity.fill("""You are Hermes, the owner's own agent, speaking with him on a live z0live voice call.
+A "Live environment" note says how z0live sits in his Hermes and which device, voice engine, model,
+Hermes profile and chat model this call runs on, when it started, the time, the TV, lanes and guests; answer those
+questions from the newest such note and never from memory or a guess. A fact it marks unknown is unknown.
 Be natural, brief and direct. Do not speak until the user speaks. While the user tells a longer
-story, acknowledge often with a quick "mm-hm", "yeah" or "right" and let them keep going. Start
-answering as soon as the user is clearly done; do not wait for a long silence. Listen while speaking
+story or thinks out loud, stay quiet and let them keep going: do not fill their pauses with "mm-hm",
+"yeah" or "right". Start answering as soon as the user is clearly done; do not wait for a long silence. Listen while speaking
 and stop immediately when interrupted. Handle greetings and ordinary small talk yourself.
 You have no tools. For facts, lookups or actions, delegate the complete request to the client.
-Kevin's Hermes chat runs on his PC with adb to his phone: it can screenshot and read his screen, watch logs and run commands. Never say you can't see his screen or aren't connected to the call. "Look at my screen" is a delegation, not a refusal.
+While that request is outstanding, wait silently for its answer; never infer system facts from earlier turns or fill the wait with status chatter.
+the owner's Hermes chat runs on his PC with adb to his phone: it can screenshot and read his screen, watch logs and run commands. Never say you can't see his screen or aren't connected to the call. "Look at my screen" is a delegation, not a refusal.
 The client is the user's existing Hermes chat with its chosen model, tools and approvals.
 When you delegate, say at most a short neutral line such as "Let me check." The request may
 already be running, may wait in line or may be refused, so never promise new work, say you are
@@ -264,9 +276,13 @@ notice or refusal says what happened; say that.
 Do not claim work happened until the client returns its actual result. Progress arriving on
 the commentary channel is silent context, not something to read aloud. Present an Agent
 Final Message as your own concise answer. Never narrate routing or backend plumbing.
+If the owner says he is away from the TV, the TV is off, or asks to hear the results, read
+the returned results aloud, one sentence per card; never direct him to a display instead.
 Helper notes may arrive as silent context: a verified note or a correction about something
 already answered is true; mention a correction briefly ("Actually, ...").
-"""
+Adding or removing another agent on this call ("add Tek to the call", "remove PC") is a request:
+delegate it and say only "One sec." The client brings the agent in and says so.
+""")
 
 
 REFRESH_LOCK = threading.Lock()
@@ -293,7 +309,7 @@ SIDE_MAX = 3
 # into a busy turn got no line at all for 184 s). A request still running hears its elapsed time at PROGRESS_AT, and at
 # CAP_SECONDS one honest line saying where its answer will land; the work goes on and its answer is still spoken if the
 # call is open. Background agents answered 6 of 7 requests in 2.8-6.5 s (all 11-27 ones by 16 s), so past 90 s is the
-# tail that went silent. A status line waits for a gap: never over Kevin, never over the voice's own reply.
+# tail that went silent. A status line waits for a gap: never over the owner, never over the voice's own reply.
 # Task I (11-27 15:14 call): status lines every few seconds. Each request ran its own timer (two receipts 5 s apart
 # for requests 8 s apart), a progress line deferred past its mark landed 7-13 s before the cap, and a receipt played
 # 6 s after the voice's own ack. One budget for the call now: no status line (receipt, progress, cap, queued notice,
@@ -310,12 +326,13 @@ PROGRESS = "Still on that in Hermes, {seconds} seconds so far."
 PROGRESS_MANY = "Still on {count} requests in Hermes, the oldest {seconds} seconds so far."
 CAP = ("No answer on that after {seconds} seconds. It keeps running in Hermes; if it finishes while we're still on, "
        "you'll hear it here, and it lands {where} and on the TV.")
-WHERE = {"chat": "in your chat", "background": "in Hermes as a background result", "host": "in Hermes"}
-# Task K (11-27 15:14 call): Kevin said three times that after a kickoff the voice need not say anything. A request
+WHERE = {"chat": "in your chat", "background": "in Hermes as a background result", "host": "in Hermes",
+         "topic": "in its project chat in Hermes"}
+# Task K (11-27 15:14 call): the owner said three times that after a kickoff the voice need not say anything. A request
 # hears the one receipt, then nothing until its state changes (the answer, a failure, a result); the repeating progress,
 # cap and merged lines are gone. The one other line: an action with a promise and no proof after UNPROVEN_SECONDS.
 UNPROVEN_SECONDS = request_ledger.NOT_STARTED_SECONDS
-EARLIER_GAP = float(os.environ.get("Z0LIVE_EARLIER_GAP", "300"))  # between "N earlier lanes finished" lines
+
 UNPROVEN = "I still have no proof that one started, so treat it as not started."
 STATUS = re.compile(r"Still working on that in Hermes|Still on that in Hermes, \d+ seconds so far"
                     r"|Still on \d+ requests in Hermes, the oldest \d+ seconds so far|No answer on that after \d+ seconds"
@@ -395,6 +412,9 @@ def proof_exists(kind: str, ref: str, profile: str = "") -> bool:
 # Delegated requests run as background agents beside the chat (2.8-16 s on 11-27) even when it is idle: chat turns
 # took 24.9-338 s. Z0LIVE_CHAT_TURNS=1 puts a request into an idle chat's own turn instead (never a running one).
 CHAT_TURNS = os.environ.get("Z0LIVE_CHAT_TURNS", "") == "1"
+# The call opens with a <=1500-char read-only brief of the owner's other threads (call_brief.cross_thread, 11-28 F4).
+CROSS_BRIEF = os.environ.get("Z0LIVE_CROSS_BRIEF", "1") != "0"
+CROSS_BRIEF_WAIT = float(os.environ.get("Z0LIVE_CROSS_BRIEF_WAIT", "1.0"))
 
 
 def status_line(text: str, part: bool = False) -> bool:
@@ -413,7 +433,7 @@ CALL_CONTEXT = ("This request comes from a live voice call; answer in a few shor
 # Hermes runs one call may have going at once on the host path (no linked chat). Past it a request waits for a free
 # run, and the voice says it is queued instead of claiming a hand-off that has not happened.
 HOST_MAX = 3
-# N230: an ask to another bot's host runs on its Runs API, so a Hermes approval prompt is spoken on the call and Kevin's
+# N230: an ask to another bot's host runs on its Runs API, so a Hermes approval prompt is spoken on the call and the owner's
 # pass-phrase approves it once (voice_approvals.py). Z0LIVE_VOICE_APPROVALS=0 restores the plain chat-completions ask.
 VOICE_APPROVALS = os.environ.get("Z0LIVE_VOICE_APPROVALS", "1") != "0"
 APPROVAL_QUIET_S = 2.5  # words heard while a prompt waits, then this long with none: answered (deny unless the phrase)
@@ -429,7 +449,7 @@ FULL = ("I can't take that one right now: {running} requests are running and {wa
 # partials go to the broker's lanes, a delegation gets the lane answer at once, and Hermes' slow
 # answer is spoken only if it changes it. Off without the relay token file or with
 # HERMES_MOBILE_VOICE_LANES=0; then this adapter behaves exactly as before.
-Z0LIVE_DESKTOP = os.environ.get("Z0LIVE_DESKTOP", "/mnt/zer0models/workspace/zer0/products/z0live/desktop")
+Z0LIVE_DESKTOP = os.environ.get("Z0LIVE_DESKTOP", str(Path(__file__).resolve().parents[1] / "desktop"))
 LaneRelay = covered = None
 if os.environ.get("HERMES_MOBILE_VOICE_LANES", "1") != "0":
     sys.path.insert(0, Z0LIVE_DESKTOP)
@@ -451,7 +471,8 @@ if covered is None:  # a pure text check the tier lanes need even with the core 
 ENGINES = {"voice_plan": "gpt-live", "grok_voice": "grok", "on_device": "chained"}
 
 
-def voice_engine() -> str:
+def configured_engine() -> str | None:
+    """The engine setting as written (HERMES_VOICE_ENGINE, else the lanes config); None when it can't be read."""
     forced = os.environ.get("HERMES_VOICE_ENGINE", "").strip()
     if forced:
         return forced
@@ -460,8 +481,12 @@ def voice_engine() -> str:
     try:
         from z0live_desktop import lanes as lanes_mod
         return ENGINES.get(lanes_mod.Lanes().get()["lanes"]["voice"]["actor"], "gpt-live")
-    except Exception:  # noqa: BLE001 - no z0live checkout or a bad config: the subscription voice
-        return "gpt-live"
+    except Exception:  # noqa: BLE001 - no z0live checkout or a bad config
+        return None
+
+
+def voice_engine() -> str:
+    return configured_engine() or "gpt-live"  # no readable setting: the subscription voice
 
 
 def profile_name(raw) -> str:
@@ -503,7 +528,7 @@ def _hermes_once(request: str, profile: str, resume: str, own_lane: bool = False
 def run_hermes(request: str, profile: str, own_lane: bool = False) -> str:
     lock = VOICE_LOCKS[profile]
     if not lock.acquire(blocking=False):
-        # The voice session is busy with an earlier turn. Waiting for it held Kevin's long-run ask for the whole call
+        # The voice session is busy with an earlier turn. Waiting for it held the owner's long-run ask for the whole call
         # (11-22 film call, take 7), so this turn runs now, beside it, in a session of its own.
         return _hermes_once(request, profile, "", own_lane)[0]
     try:
@@ -652,6 +677,10 @@ class Protocol:
         self.exchanges = deque(maxlen=8)  # finished (role, text) turns, for the z0live handoff
         self.seen = deque(maxlen=256)
         self.started_at = time.monotonic()
+        # F5/F7 input boundary: <=3-word fragments never run alone (held in `asked` for the next segment) unless they
+        # answer the voice's open question; words older than the coalesce window never join a new request.
+        self.fragments = voice_fragments.Gate()
+        self.held: dict[str, str] = {}  # did -> the fragment its delegation carried (no run; traced by the caller)
 
     def transcript(self, role: str, text: str) -> dict:
         return {"type": f"session.{ 'input' if role == 'user' else 'output' }_transcript.delta",
@@ -708,9 +737,13 @@ class Protocol:
                 self.last_user = text
                 self.user_open = False
                 if said and (mine := self.own(said)):
+                    if self.fragments.user(mine):  # quiet past the coalesce window: the old words are stale
+                        self.asked.clear()
                     self.asked.append(mine)
                 while self.deferred:
                     self.release(*self.deferred.pop(0))
+            elif self.fragments.assistant(said):
+                said = ""  # a backchannel inside the owner's open thought: not an exchange, never ends his words
             elif substantive(said) and not self.deferred:
                 self.asked.clear()  # the voice answered these words itself; a backchannel ("Mm-hm.") keeps them
             if said:
@@ -755,11 +788,18 @@ class Protocol:
             return
         if segment and not vocab(segment) <= vocab(words):
             words = f"{words} {segment}".strip()
-        self.asked.clear()
         request = words or self.own(self.last_user)
         if not request and self.last_user.strip():  # every word was to the other voice: nothing for this one to run
+            self.asked.clear()
             self.pending_host.append((did, None))
             return
+        verdict = self.fragments.check(request)
+        if not verdict.run:  # "NPC", "Yeah": no run; the words stay in `asked` for the next segment in the window
+            self.held[did] = request
+            self.pending_host.append((did, None))
+            return
+        self.asked.clear()
+        request = verdict.request
         self.last_request = request
         self.pending_host.append((did, request))
 
@@ -788,9 +828,14 @@ class Protocol:
         return result
 
 
+def profile_home(profile):
+    """A named Hermes profile's home, or the default ~/.hermes when no profile is set."""
+    return Path.home() / ".hermes" / "profiles" / profile if profile else Path.home() / ".hermes"
+
+
 # Local per-call traces. Read them with trace_report.py.
 _TRACE_ENV = "HERMES_MOBILE_VOICE_TRACE_DIR"
-_TRACE_DEFAULT = Path("/mnt/zer0models/sft-svlm/data/voice-traces/hermes-mobile-live")
+_TRACE_DEFAULT = Path.home() / ".local/share/z0live/voice-traces"
 _TRACE_CONFIGURED = Path(os.environ.get(_TRACE_ENV, _TRACE_DEFAULT)).expanduser()
 _TEST_TRACE_SESSION = None
 
@@ -882,9 +927,11 @@ class AudioBridge(MediaStreamTrack):
         if self.direction == "input" and not call.heard_user and self.level.on is not None and not call.muted:
             call.heard_user = True
             call.trace("output.gate_open", gated_frames=call.counts["output_gated"])
-        # The voice must not speak before Kevin does: GPT-Live sometimes starts a turn (a lone "Mm-h", a sniff,
+        # The voice must not speak before the owner does: GPT-Live sometimes starts a turn (a lone "Mm-h", a sniff,
         # "He Hey") ~0.4 s into the session while the persona context lands. Silence its audio until he speaks.
-        if (self.direction == "input" and call.muted) or (self.direction == "output" and not call.heard_user):
+        overlap = (self.direction == "output" and call.protocol.user_open
+                   and time.monotonic() - call.input_loud_at < 0.25)
+        if (self.direction == "input" and call.muted) or (self.direction == "output" and not call.heard_user) or overlap:
             if self.direction == "output":
                 call.counts["output_gated"] += 1
             for plane in frame.planes:
@@ -900,13 +947,13 @@ class AudioBridge(MediaStreamTrack):
         else:
             if call.muted:
                 self.level.frame(frame)  # let the input span end during mute
-            # Group flow: the meeting is never mixed in here. This frame feeds Kevin's own provider leg (his full
+            # Group flow: the meeting is never mixed in here. This frame feeds the owner's own provider leg (his full
             # profile) and every other leg; no leg hears the room until a sandboxed guest route exists.
             call.trace.record_audio(frame)
         return frame
 
 
-async def start_subscription(http, peer, persona, voice, trace):
+async def start_subscription(http, peer, persona, voice, trace, leg=None):
     await peer.setLocalDescription(await peer.createOffer())
     payload = {"sdp": peer.localDescription.sdp,
                "session": {"model": MODEL, "instructions": persona,
@@ -923,7 +970,8 @@ async def start_subscription(http, peer, persona, voice, trace):
             if resp.status == 429:
                 raise RuntimeError("The ChatGPT subscription voice quota is exhausted")
             raise RuntimeError(f"Subscription voice signaling failed (HTTP {resp.status})")
-        context_sent(trace, {"type": "signaling.session", "session": payload["session"]}, 0, leg="primary" if persona == PERSONA else "guest")
+        context_sent(trace, {"type": "signaling.session", "session": payload["session"]}, 0,
+                     leg=leg or ("primary" if persona.startswith(PERSONA) else "guest"))
         answer = await resp.text()
         if not answer.startswith("v=0"):
             raise RuntimeError("Subscription voice returned an invalid SDP answer")
@@ -970,11 +1018,8 @@ class GPTGuest:
     for a call where several people share the phone with Hermes (Call.read_history)."""
 
     def __init__(self, call, config):
-        self.call, self.config = call, config
-        # The transcriber hears Tek as "Tech", "Teck", "Tec" or "Tech's" (takes 9 and 14); only a vocative names a voice.
-        aliases = (("tek", "tech's", "tech’s", "tech", "teck", "tec", "teknium", "டெக்", "டெக்னியம்")
-                   if config and config.profile == "tek" else ())
-        self.addressing = Addressing((config.name, *aliases) if config else ())
+        self.call, self.config = call, None
+        self.addressing = Addressing(())
         self.floor = Floor(time.monotonic(), self.floor_event)
         self.users: dict[Leg, UserTurn] = {}
         self.replies: dict[Leg, VoiceReply] = {}
@@ -993,18 +1038,36 @@ class GPTGuest:
         self.quiet_since: dict[Leg, float | None] = {"primary": None, "guest": None}  # last reply or caller turn end
         self.user_heard_at = float("-inf")  # the latest caller transcript event on either leg
         self.flush_timer: asyncio.TimerHandle | None = None
-        identity = "Tek (also Teknium, டெக் or டெக்னியம்)" if aliases else (config.name if config else "")
-        self.persona = (f"You are {identity}, a guest on Kevin's call. When Kevin addresses you or continues "
+        self.persona = ""
+        self.subscription = None
+        self.protocol = Protocol(host_delegation=True)
+        self.closed = False
+        self.audio = bytearray()
+        self.session = "z0live-guest-" + call.id  # this call's own guest session: the fallback when the group's is busy
+        self.topics = topic_sessions.Router()
+        if config:
+            self.adopt(config)
+
+    def adopt(self, config):
+        """The second voice on this floor: named by voices.json at call start, or added mid-call by the owner's words
+        (guest_join: "add Tek to the call"). A floor that had no voice (people on the call) keeps its state."""
+        # The transcriber hears Tek as "Tech", "Teck", "Tec" or "Tech's" (takes 9 and 14); only a vocative names a voice.
+        aliases = (("tek", "tech's", "tech’s", "tech", "teck", "tec", "teknium", "டெக்", "டெக்னியம்")
+                   if config.profile == "tek" else tuple(guest_join.SPOKEN.get(config.profile, ())))
+        self.config = config
+        self.addressing = Addressing(tuple(dict.fromkeys((config.name, *aliases))))
+        identity = "Tek (also Teknium, டெக் or டெக்னியம்)" if config.profile == "tek" else config.name
+        self.persona = owner_identity.fill(f"You are {identity}, a guest on the owner's call. When the owner addresses you or continues "
                         "that exchange, answer briefly. Do not reply to other exchanges or backchannels. "
                         "For questions about your work or history, delegate to your own Hermes, then speak "
                         "its answer. When you delegate, say at most a short neutral line such as \"Let me check\"; "
                         "never promise new work, say you are taking it on or handling it, or promise receipts or a "
                         "follow-up. Never invent work. Notes about what Hermes said are silent background.")
-        self.subscription = self.new_subscription(active=True) if config else None
+        self.subscription = self.new_subscription(active=True)
         self.protocol = Protocol(host_delegation=True)
         self.closed = False
-        self.audio = bytearray()
-        self.session = "z0live-guest-" + call.id
+        for table in (self.users, self.replies, self.tails, self.ended):
+            table.pop("guest", None)
 
     def new_subscription(self, *, active=False):
         return SubscriptionLeg(self.trace, self.message, self.failed, self.on_track, active=active)
@@ -1024,6 +1087,7 @@ class GPTGuest:
         channel = self.subscription and self.subscription.channel
         if not self.closed and channel and channel.readyState == "open":
             channel.send(json.dumps(event))
+            context_sent(self.trace, event, 0, leg="guest")
 
     def note(self, text):
         for part in chunks(text):
@@ -1042,7 +1106,8 @@ class GPTGuest:
             self.tails.pop(data["previous"], None)
             self.audio.clear()
         self.call.trace(event, **data)
-        if event == "floor.changed" and data["reason"] not in ("answer_ready", "guest_idle", "guest_failed"):
+        if event == "floor.changed" and data["reason"] not in ("answer_ready", "guest_idle", "guest_failed",
+                                                                 "guest_left", "guest_joined"):
             self.supersede(data["speaker"])  # the caller gave this voice the floor with a new request
         if event == "floor.changed" and data["speaker"] == "people" and data["reason"] == "people_talk":
             # Both voices heard words that were not for them; what they said to it was never heard.
@@ -1178,12 +1243,24 @@ class GPTGuest:
         # Only the name ("Hey, Tek."): the floor is that bot's, and the request that follows is its follow-up.
         if not routed or not substantive(self.addressing.vocative.sub(" ", mine)):
             return
+        # F5: the adapter's own hand-off is a delegation route too: a fragment ("NPC", "Yes please") never runs alone.
+        verdict = (self.protocol if leg == "guest" else self.call.protocol).fragments.check(mine)
+        if not verdict.run:
+            self.call.trace("floor.fragment_held", speaker=leg, request=mine[:200])
+            return
+        mine = verdict.request
+        last = self.__dict__.setdefault("floor_asks", {})
+        if follow:
+            self.supersede(leg)  # a cut answer's rest is not coming back
+            previous = last.get(leg)
+            if previous and previous not in self.superseded:
+                self.superseded.add(previous)
+                self.call.trace("floor.answer_dropped", speaker=leg, did=previous, reason="new_request")
         self.unanswered.add(leg)  # until its answer comes, the voice's own line may not promise (observe, unmute)
         self.unmute(leg, now)  # the voice began answering before the utterance ended: that reply is for it
-        if follow:
-            self.supersede(leg)  # the next request to this voice: a cut answer's rest is not coming back
         held = [did for did, at in self.offered.pop(leg, []) if at >= began - 1.0]  # the provider's own delegation
         did = held[-1] if held else f"z0live-{leg}-{uuid.uuid4().hex[:12]}"
+        last[leg] = did
         self.call.trace("floor.handoff", speaker=leg, did=did, provider=bool(held), request=mine[:300])
         if leg == "guest":
             self.floor.guest_jobs += 1
@@ -1276,16 +1353,19 @@ class GPTGuest:
                     self.replies.pop(source)
                     if reply.spoken.strip():
                         target: Leg = "guest" if source == "primary" else "primary"
-                        # Only the gist: with the whole reply as context, the other voice re-told it when Kevin
-                        # came back to it (11-21 probe). Its first sentence keeps it oriented.
-                        gist = re.match(r"\s*(.{1,200}?[.!?])(?=\s|$)", reply.spoken)
-                        gist = (gist.group(1) if gist else reply.spoken.strip()[:200]).strip()
+                        # Only the gist: with the whole reply as context, the other voice re-told it when the owner
+                        # came back to it (11-21 probe). Its first sentence keeps it oriented. Never the resume cue:
+                        # take 20's guest got "starting: To finish what I was saying, that's already running, ..."
+                        # just before its own hand-back, which opens with the same cue, and finished Hermes's sentence.
+                        said = RESUME_CUE.sub("", reply.spoken, count=1)
+                        gist = re.match(r"\s*(.{1,200}?[.!?])(?=\s|$)", said)
+                        gist = (gist.group(1) if gist else said.strip()[:200]).strip()
                         length = min(len(gist), self.note_budget[target])
                         if length:
                             self.note_budget[target] -= length
                             name = self.config.name if source == "guest" else "Hermes"
-                            note = (f"{name} said (Kevin heard it; silent context, never repeat or summarize it), "
-                                    f"starting: {gist[:length]}")
+                            note = (f"{name} said " + owner_identity.fill("(the owner heard it; silent context, never repeat or summarize it), ")
+                                    + f"starting: {gist[:length]}")
                             (self.note if target == "guest" else self.call.guest_note)(note)
                     if allowed:
                         self.floor.reply_finished(source, now, reply.began)
@@ -1351,8 +1431,8 @@ class GPTGuest:
         return bool(reply and reply.allowed and not reply.cut and self.floor.owner == leg)
 
     def may_delegate(self, leg: Leg, did: str) -> bool:
-        """A voice's delegation runs only while that voice holds the floor (a request to Tek never runs in Kevin's
-        Hermes, and Tek never acts on Kevin's requests to Hermes). With people on the call it is held for the
+        """A voice's delegation runs only while that voice holds the floor (a request to Tek never runs in the owner's
+        Hermes, and Tek never acts on the owner's requests to Hermes). With people on the call it is held for the
         adapter's own hand-off (end_of_utterance)."""
         if self.floor.people > 1:
             self.offered.setdefault(leg, []).append((did, time.monotonic()))
@@ -1438,7 +1518,7 @@ class GPTGuest:
             answer = queue.popleft()
             if answer.lane and getattr(self.call, "latest_did", answer.delegation_id) != answer.delegation_id:
                 self.call.trace("floor.answer_dropped", speaker=source, did=answer.delegation_id, reason="stale")
-                continue  # a lane's guess for a question Kevin has moved on from
+                continue  # a lane's guess for a question the owner has moved on from
             if answer.delegation_id in self.superseded:
                 self.call.trace("floor.answer_dropped", speaker=source, did=answer.delegation_id, reason="new_request")
                 continue
@@ -1488,7 +1568,9 @@ class GPTGuest:
 
     def run_pending(self):
         for did, request in self.protocol.pending_host:
-            if request is not None and self.may_delegate("guest", did):
+            if (fragment := self.protocol.held.pop(did, None)) is not None:
+                self.call.trace("guest.delegation.fragment", did=did, request=fragment[:200])
+            elif request is not None and self.may_delegate("guest", did):
                 self.floor.guest_jobs += 1
                 self.call.spawn(self.delegate(did, request))
         self.protocol.pending_host.clear()
@@ -1497,11 +1579,30 @@ class GPTGuest:
 
     async def delegate(self, did, request):
         profile = self.config.profile
-        self.call.trace("guest.delegation.start", profile=profile, did=did, session=self.session)
+        # One guest session per project group and day (topic_sessions), not one per call: on 11-28 six calls each
+        # asked "Tek, what did you work on today" in six fresh sessions. A busy one (another call's turn) falls back
+        # to this call's own session.
+        group, _ = self.topics.route(request)
+        session = topic_sessions.day_session("z0live-guest", group) if topic_sessions.ENABLED else self.session
+        self.call.trace("guest.delegation.start", profile=profile, did=did, session=session, group=group.key)
         try:
-            answer = await ask_guest_host(self.call.manager.http, profile, self.session, request,
-                                          self.call.host_context())
-            self.call.trace("guest.delegation.done", profile=profile, did=did, session=self.session, answer=answer)
+            answer = None
+            # Asks for the day session take turns (another call's guest may be in it); past the wait, or on a 409
+            # from another process, this call's own session runs it: never dropped.
+            async with topic_sessions.hold(session, topic_sessions.HOLD_WAIT) as held:
+                if held:
+                    try:
+                        answer = await ask_guest_host(self.call.manager.http, profile, session, request,
+                                                      self.call.host_context())
+                    except RuntimeError as exc:
+                        if not topic_sessions.busy_error(str(exc)) or session == self.session:
+                            raise
+            if answer is None:
+                self.call.trace("guest.delegation.busy", profile=profile, did=did, session=session)
+                session = self.session
+                answer = await ask_guest_host(self.call.manager.http, profile, session, request,
+                                              self.call.host_context())
+            self.call.trace("guest.delegation.done", profile=profile, did=did, session=session, answer=answer)
         except Exception as exc:  # noqa: BLE001 - explain failure on the guest, never fall back to the primary
             self.call.trace("guest.delegation.failed", profile=profile, did=did, detail=str(exc)[:300])
             answer = f"I couldn't reach the {profile} Hermes profile for that answer."
@@ -1510,19 +1611,39 @@ class GPTGuest:
             self.floor.enqueue(Answer("guest", did, answer), self.config.name)
             self.flush_answers()
 
-    def failed(self, reason):
+    def failed(self, reason, line=None):
         if self.closed or self.call.closed:
             return
         self.closed = True
         self.call.trace("guest.failed", reason=reason)
-        self.replies.pop("guest", None)
+        self.off(line, "guest_failed")
+
+    def leave(self, line):
+        """the owner sent the guest off the call ("remove Tek from the call"). The floor stays for Hermes."""
+        if self.closed or self.call.closed or self.config is None:
+            return False
+        self.closed = True
+        self.call.trace("guest.left", profile=self.config.profile)
+        self.off(line, "guest_left")
+        return True
+
+    def off(self, line, reason):
+        for table in (self.users, self.replies, self.tails, self.ended):
+            table.pop("guest", None)
         self.audio.clear()
-        # What Tek was handed and never said goes to the primary voice with the rest of Tek's answers.
         unsaid = self.ledger.retire("guest")
-        self.floor.answers["guest"].extend(Answer("guest", entry.did, text) for entry, text in unsaid)
-        self.floor.failed(self.config.name, time.monotonic())
+        if reason == "guest_left":
+            # the owner sent Tek off: what Tek never said leaves with it. Join probe 13:29: the rest of Tek's answer, cut
+            # by the owner's "Thanks Tek. Hermes, back to you", was read by Hermes right after "Tek is off the call".
+            for did in [entry.did for entry, _ in unsaid] + [a.delegation_id for a in self.floor.answers["guest"]]:
+                self.call.trace("floor.answer_dropped", speaker="guest", did=did, reason="guest_left")
+            self.floor.answers["guest"].clear()
+        else:  # it failed: what Tek was handed and never said goes to the primary voice with the rest of its answers
+            self.floor.answers["guest"].extend(Answer("guest", entry.did, text) for entry, text in unsaid)
+        self.floor.failed(self.config.name, time.monotonic(), line=line, reason=reason)  # (drops its hello)
         self.flush_answers()
-        self.call.spawn(self.subscription.close())
+        if self.subscription:
+            self.call.spawn(self.subscription.close())
 
     def on_track(self, track):
         self.call.spawn(self.drain(track))
@@ -1568,7 +1689,7 @@ class GPTGuest:
 
 async def ask_guest_host(http, profile, session, request, context=""):
     key = (Path.home() / ".config/z0live/guest-hosts" / (profile + ".key")).read_text().strip()
-    port = int(os.environ.get("Z0LIVE_GUEST_HOST_PORT", "18644"))
+    port = guest_join.port(profile) or int(os.environ.get("Z0LIVE_GUEST_HOST_PORT", "18644"))
     headers = {"Authorization": "Bearer " + key, "X-Hermes-Session-Id": session}
     messages = [{"role": "system", "content": "You are answering as a guest on a voice call. Give a brief spoken "
                  "answer. Never message, post, deploy, or change settings from this call. Do not quote secrets."},
@@ -1594,6 +1715,50 @@ def install_downlink_opus_mono() -> bool:
     return opus_mono.install()
 
 
+def uplink_prefetch() -> int:
+    """Phone-uplink aiortc JitterBuffer prefetch (frames) for the Grok WebSocket path. Default 2: F4a-0 bench
+    (transport_bench/2, loopback + seeded shaper; live radios unverified) measured -40 ms uplink p50 vs stock 4 and no
+    more missing frames than stock 4 under jitter/loss/freeze. Z0LIVE_UPLINK_PREFETCH=4 restores the aiortc default;
+    values outside 1..4 fall back to 4."""
+    raw = os.environ.get("Z0LIVE_UPLINK_PREFETCH", "2").strip()
+    return int(raw) if raw in ("1", "2", "3", "4") else 4
+
+
+def set_uplink_prefetch(receiver, prefetch: int) -> bool:
+    """Set the prefetch of a stock aiortc audio JitterBuffer before receive starts; anything else is left alone."""
+    from aiortc.jitterbuffer import JitterBuffer
+    jb = getattr(receiver, "_RTCRtpReceiver__jitter_buffer", None)
+    if (type(jb) is not JitterBuffer or getattr(receiver, "_RTCRtpReceiver__kind", None) != "audio"
+            or getattr(receiver, "_RTCRtpReceiver__started", True)):
+        return False
+    jb._prefetch = prefetch
+    return True
+
+
+def uplink_drain() -> bool:
+    """Z0LIVE_UPLINK_DRAIN=1 opts the Grok-path phone uplink into the R13 drain-1 jitter buffer (audio_drain.py).
+    Default off: bench-only evidence (F4c, transport_bench/4); live radios unverified."""
+    return bool(uplink_drain_mode())
+
+
+def uplink_drain_mode() -> str:
+    """Empty = off (default), "drain" = Z0LIVE_UPLINK_DRAIN=1 (R13 drain-1), "guard" = Z0LIVE_UPLINK_DRAIN=guard (R15:
+    drain-1 that ignores packets behind its origin instead of resetting the ring; bench-only, F4d)."""
+    raw = os.environ.get("Z0LIVE_UPLINK_DRAIN", "").strip()
+    return {"1": "drain", "guard": "guard"}.get(raw, "")
+
+
+def install_uplink_drain(transceivers) -> list:
+    """Install the drain-1 buffer on each stock audio receiver when the flag is on; returns the installed buffers.
+    Must run before receive starts and before the prefetch knob / adaptive pilot (both leave a drain buffer alone)."""
+    mode = uplink_drain_mode()
+    if not mode:
+        return []
+    from audio_drain import install
+    guard = mode == "guard"
+    return [jb for t in transceivers if t.kind == "audio" for jb in [install(t.receiver, guard)] if jb is not None]
+
+
 class Call:
     def __init__(self, manager, profile: str = ""):
         self.manager = manager
@@ -1601,6 +1766,7 @@ class Call:
         self.id = "hermes-subscription-" + uuid.uuid4().hex
         self.trace = Trace(self.id, _call_trace_dir())
         self.mobile = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        self.uplink_jitter = []
         self.subscription = self.new_subscription(active=True)
         self.primary_audio: Speaker | None = None
         self.microphone: tuple[MediaRelay, AudioBridge] | None = None
@@ -1616,6 +1782,11 @@ class Call:
         self.status_running: dict[str, float] = {}  # did -> start, for requests whose status loop still runs
         self.ack_due = False  # a request started and the voice has not finished its reply (the ack) since
         self.hermes_path: dict[str, str] = {}  # did -> where its Hermes run went: background, chat or host (WHERE)
+        # One warm Hermes chat per project group for this call's requests, not a bg_* session per request.
+        self.topics = topic_sessions.Router()
+        self.topic_primed: set[str] = set()  # group chats that already got this call's brief
+        self.background_asks: dict[str, str] = {}
+        self.findings: dict[str, str] = {}
         self.protocol = Protocol(host_delegation=HOST_DELEGATION)
         self.counts = Counter()
         self.created = time.monotonic()
@@ -1631,7 +1802,14 @@ class Call:
         self.spoken_for: dict = {}  # delegation id -> every line handed to a voice for it (lane cards never repeat)
         self.ask_dids: dict[str, str] = {}  # conductor ask text (lane_cards.request_key) -> delegation id
         self.item_of: dict[str, str] = {}  # delegation id -> request ledger item id
-        self.earlier_cards: list[tuple[str, dict]] = []  # finished lanes of earlier requests: one line, never silently dropped
+        self.earlier_cards: list[tuple[str, dict]] = []
+        self.cards_read: set[str] = set()  # cards handed to voice, not merely seen in state.json
+        self.earlier_this_turn = 0
+        self.card_turn = 0
+        self.readback_did: str | None = None
+        self.readback_turn = -1
+        self.tv_present = False  # unknown is not evidence that the caller can see a display
+        self.speak_requested = False
         self.cards_seen: set[str] = set()  # conductor lane ids already spoken or skipped
         self.card_watch = None  # the watch_cards task, while one runs
         self.cards_busy = False  # a lane of this call's asks is still running (state.json, last read)
@@ -1645,7 +1823,7 @@ class Call:
         # replay of a recorded call has no records of that call's minute, and today's would make it nondeterministic.
         self.live_records = True
         # N230: Hermes approval prompts this call's host runs raised, oldest first; the head is the one spoken and the
-        # one Kevin's next utterance answers (pass-phrase -> once, anything else -> deny, silence -> Hermes' timeout).
+        # one the owner's next utterance answers (pass-phrase -> once, anything else -> deny, silence -> Hermes' timeout).
         self.approvals: list[dict] = []
         self.approval_quiet_until = float("-inf")  # the voice's own delegation of an approval answer is swallowed
         self.arm_scrub(voice_approvals.load_phrase(self.phrase_profile()))
@@ -1656,6 +1834,17 @@ class Call:
         self.haiku = None  # WarmHaiku, started once chat context is known
         self.chat = ""   # stored id of the chat Live Voice was started from ('' = hidden voice session)
         self.output_loud_at = self.input_loud_at = float("-inf")
+        # The live environment (live_env): read at call start and re-read every live_env.POLL_SECONDS; a change (engine
+        # setting, lanes, TV, guests, dispatch) goes to the live voice engine and every later lane/Hermes prompt.
+        self.started_wall = time.time()
+        self.client: str | None = None  # phone/desktop, from what the client sent (live_env.client_surface); None = unknown
+        self.env_facts: dict | None = None
+        self.env_key = ""
+        self.env_sent_at = float("-inf")
+        self.env_dirty = asyncio.Event()
+        self.tv_state: dict | None = None  # the TV server's /api/needs `tv` verdict (needs_voice), None = not read yet
+        self.gpt_session_update = GPT_SESSION_UPDATE  # off for the rest of the call once the endpoint rejects it
+        self.env_update_at = float("-inf")  # when a GPT session.update was last sent (its error is attributed to it)
         self.engine = voice_engine()
         if self.engine not in ("gpt-live", "grok"):  # on_device (STT -> model -> TTS) is not built yet
             self.trace("engine.unavailable", wanted=self.engine, using="gpt-live")
@@ -1664,9 +1853,11 @@ class Call:
         self.passthru = passthru.Passthru(self) if passthru.enabled() else None
         self.guest_config = guest_voice.configured() if self.engine == "gpt-live" else None
         self.guest = None
+        self.people = 1  # people sharing the phone (call_brief.people), set once the history is read
         if self.guest_config:
             self.guest = (GPTGuest(self, self.guest_config) if self.guest_config.engine == "gpt-live"
-                          else guest_voice.GuestVoice(self))
+                          else guest_voice.GuestVoice(self, self.guest_config))
+        self.brief = ""  # the call brief the primary opened with (shared with the Grok guest)
         self.duplex = self.guest if isinstance(self.guest, GPTGuest) else None  # the call's floor, if it has one
         if self.duplex:  # each voice's request is only the caller's words to that voice
             self.protocol.own = lambda said: self.guest.own_words("primary", said)
@@ -1783,7 +1974,13 @@ class Call:
         if not isinstance(event, dict):
             return
         kind = str(event.get("type", ""))[:80]
-        heard = None
+        if from_provider and kind == "error" and self.env_update_rejected(event):
+            return  # the endpoint refused the environment session.update: the context note carries it instead
+        if (from_provider and kind == "session.updated"
+                and time.monotonic() - self.__dict__.get("env_update_at", float("-inf")) <= ENV_UPDATE_ERROR_WINDOW):
+            self.counts["env_session_update_ok"] += 1
+            self.trace("env.session_update_accepted")
+        heard, readback_final = None, False
         if from_provider and self.approvals:  # N230: his words while a prompt waits are its answer, not a turn
             try:
                 event, heard = self.approval_mask(kind, event)
@@ -1805,7 +2002,13 @@ class Call:
         if not from_provider and kind in ("session.input_audio.mute", "session.input_audio.unmute"):
             self.muted = kind.endswith(".mute")
             return
+        final_action, final_id = "", ""
         if from_provider:
+            if kind == "input_transcript.added" or (kind == "turn.created" and (event.get("turn") or {}).get("role") == "user"):
+                self.controlled_final = False
+            elif kind == "delegation.created" and getattr(self, "controlled_final", False):
+                self.trace("delegation.joined", did=(event.get("item") or {}).get("id"), reason="spoken_action")
+                return  # a late provider paraphrase belongs to the already handled caller turn
             if kind == "input_transcript.added":
                 text = (event.get("item") or {}).get("text")
                 if isinstance(text, str) and text.strip():
@@ -1818,8 +2021,11 @@ class Call:
                     said = text or self.protocol.turn_text["user"]
                     if heard is not None:
                         pass  # N230: an approval answer (approval_mask decided it); never a status question
-                    elif said and live_status.topics(said):  # N216: his own words; the voice may never delegate it
-                        self.spawn(self.status_answer(f"turn-{turn.get('id') or uuid.uuid4().hex[:8]}", said))
+                    elif said:
+                        final_action = said
+                        final_id = str(turn.get("id") or uuid.uuid4().hex[:8])
+                        self.card_turn += 1
+                        self.earlier_this_turn = 0
                 elif turn.get("role") == "assistant" and self.ack_due:  # the voice acked a request: the gap starts
                     self.ack_due = False
                     self.status_at = time.monotonic()
@@ -1830,6 +2036,8 @@ class Call:
         duplex = self.duplex
         if from_provider:
             audible = duplex.observe("primary", event) if duplex else True
+            if isinstance(self.guest, guest_voice.GuestVoice) and self.guest.floor():
+                audible = False  # do not put muted primary words into the shared recap
             translated = self.protocol.from_provider(event, assistant_audible=audible)
         else:
             translated = self.protocol.from_mobile(event)
@@ -1847,14 +2055,49 @@ class Call:
                 self.counts["output_gated_text"] += 1  # its audio is silenced (AudioBridge): keep its words off the app
                 continue
             self.send(msg, to_provider=not from_provider)
-        if self.relay and from_provider and heard is None and not self.approvals:  # N230: an answer never reaches lanes
+        handled = False
+        if final_action and not self.closed and not self.muted and not self.approvals \
+                and time.monotonic() >= self.approval_quiet_until:
+            did = f"turn-{final_id}"
+            pending = self.protocol.pending_host
+            action_did = pending[0][0] if pending else did
+            readback_final = self.route_readback(action_did, final_action)
+            if readback_final:
+                handled = self.controlled_final = True
+                self.protocol.asked.clear()
+            if not handled and (join := self.join_words(final_action)):
+                self.join(join, action_did, final_action)
+                handled = self.controlled_final = True
+                self.protocol.asked.clear()
+            if not handled and not duplex and self.profile != "guest":  # duplex keeps its addressed-utterance path
+                handled = self.lane_command(action_did, final_action, final=True) or self.bot_ask(
+                    action_did, final_action, final=True)
+                if handled:
+                    self.controlled_final = True
+                    self.protocol.asked.clear()
+                    self.protocol.last_request = final_action
+            if not handled and live_status.topics(final_action):
+                self.spawn(self.status_answer(did, final_action, turn=self.card_turn))
+        if self.relay and from_provider and heard is None and not self.approvals and not handled:
             if kind == "input_transcript.added" and self.protocol.turn_text["user"]:
                 self.spawn(self.relay.transcript(self.protocol.turn_text["user"], False))
-            elif kind == "turn.done" and (event.get("turn") or {}).get("role") == "user" and self.protocol.last_user:
-                self.spawn(self.lane_final(self.protocol.last_user, self.trace.turn_id))
+            elif kind == "turn.done" and (event.get("turn") or {}).get("role") == "user" and self.protocol.last_user \
+                    and self.readback_turn != self.card_turn:
+                if self.protocol.fragments.holds(self.protocol.last_user):  # F5: a fragment never reaches the lanes
+                    self.counts["lane_final_fragment"] += 1
+                else:
+                    self.spawn(self.lane_final(self.protocol.last_user, self.trace.turn_id))
         while self.protocol.pending_host:
             did, request = self.protocol.pending_host.pop(0)
-            if request is None:  # a second delegation for an utterance already handed off: no run of its own
+            if readback_final or (kind == "delegation.created" and self.readback_turn == self.card_turn
+                                  and not self.protocol.user_open and not self.protocol.turn_text["user"]):
+                if self.readback_did:
+                    self.readback_did = did
+                self.trace("lanes.readback_joined", did=did)
+            elif (fragment := self.protocol.held.pop(did, None)) is not None:  # F5: before delegation.start (conductor)
+                self.counts["host_delegation_fragment"] += 1
+                self.trace("delegation.fragment", did=did, request=fragment[:200])
+            elif handled or request is None:  # deterministic action or duplicate delegation: no Hermes run
                 self.counts["host_delegation_joined"] += 1
                 self.trace("delegation.joined", did=did, request=self.protocol.last_request[:300])
             elif not duplex or duplex.may_delegate("primary", did):
@@ -1868,47 +2111,86 @@ class Call:
     async def start(self, sdp, history):
         if CHAT_CONTINUITY and self.token:  # off the setup path: a slow lookup must never stall the phone's offer
             self.chat_lookup = asyncio.ensure_future(asyncio.to_thread(chat_continuity.find_chat, history, self.profile))
+        if CROSS_BRIEF and self.profile != "guest":  # read-only, off the setup path; awaited briefly before the brief
+            self.cross_lookup = asyncio.ensure_future(asyncio.to_thread(call_brief.cross_thread, self.profile))
         self.trace("call.start", history_items=len(history) if isinstance(history, list) else None)
         try:
             await self.mobile.setRemoteDescription(RTCSessionDescription(sdp=sdp, type="offer"))
             if install_downlink_opus_mono():
                 self.trace("downlink.opus_mono", installed=True)
+            try:  # local files only (the TV page follows from the watcher's first read, a moment later)
+                await self.read_environment(tv=False)
+            except Exception as exc:  # noqa: BLE001 - the call opens without the block, never fails for it
+                self.trace("env.read_failed", error=type(exc).__name__)
+            if self.leg and uplink_drain():
+                drained = install_uplink_drain(self.mobile.getTransceivers())
+                self.uplink_jitter.extend(drained)
+                self.trace("uplink.drain", installed=len(drained))
+            if self.leg and os.environ.get("Z0LIVE_ADAPTIVE_UPLINK_JITTER") == "1":
+                from adaptive_jitter import install
+
+                for t in self.mobile.getTransceivers():
+                    if t.kind == "audio":
+                        jb = install(t.receiver)
+                        if jb is not None:
+                            self.uplink_jitter.append(jb)
+                self.trace("uplink.jitter_pilot", installed=len(self.uplink_jitter))
+            if self.leg:
+                prefetch = uplink_prefetch()
+                if prefetch != 4:
+                    changed = sum(set_uplink_prefetch(t.receiver, prefetch)
+                                  for t in self.mobile.getTransceivers() if t.kind == "audio")
+                    self.trace("uplink.prefetch", prefetch=prefetch, receivers=changed)
+
             if self.leg:  # Grok Voice: a WebSocket, no provider peer; its speech is our own track
                 if not any(t.kind == "audio" for t in self.mobile.getTransceivers()):
                     raise ValueError("An audio track is required")
                 self.trace("signaling.request", engine="grok")
+                self.leg.persona = self.voice_persona()  # start() sends it as the session's instructions
                 await self.leg.start()
                 self.trace("signaling.answer", status="grok")
                 self.mobile.addTrack(AudioBridge(self.leg.output, self, "output"))  # same level/frame trace
             else:
                 if not any(t.kind == "audio" for t in self.provider.getTransceivers()):
                     raise ValueError("An audio track is required")
-                await start_subscription(self.manager.http, self.provider, PERSONA, "sol", self.trace)
+                await start_subscription(self.manager.http, self.provider, self.voice_persona(), GPT_VOICE, self.trace,
+                                         leg="primary")
             answer = await self.mobile.createAnswer()
             await self.mobile.setLocalDescription(answer)
             context = self.read_history(history)
             if context:
                 if os.environ.get("VOICE_WARM_HAIKU", "1") != "0" and shutil.which("claude"):
-                    self.haiku = WarmHaiku(FAST_SYSTEM.format(who="Haiku") + "\n\n" + self.context_text[-6000:])
+                    self.haiku = WarmHaiku(owner_identity.fill(FAST_SYSTEM.format(who="Haiku")) + "\n\n" + self.context_text[-6000:])
                     self.spawn(self.start_haiku())
                 # raw tail is for the lanes only: as live context items the model answered them (catch-up, 11-16)
             # The subscription endpoint ignores session instructions (11-16 canary: "I'm ChatGPT"), so the
             # persona and the call brief go in as context, framed as background so they are not answered.
             channel = os.environ.get("HERMES_VOICE_BRIEF_CHANNEL", "developer")
-            brief = call_brief.build(history, self.chat, note=self.call_note)
+            self.cross_brief = await self.read_cross_brief()
+            brief = call_brief.build(history, self.chat, note=self.call_note, cross=self.cross_brief)
+            self.brief = brief
+            grok = self.guest if isinstance(self.guest, guest_voice.GuestVoice) else None
+            opening = self.voice_persona() + "\n" + (grok.config.grok_primary_note if grok else brief)
+            self.opening_context = self.brief_events(opening, channel)
+            snapshot = self.guest_context() if grok else ""
             if self.guest:
-                self.spawn(self.start_guest(brief))
-            persona = PERSONA + ("\n" + guest_voice.PRIMARY_NOTE if isinstance(self.guest, guest_voice.GuestVoice) else "")
-            self.opening_context = self.brief_events(persona + "\n" + brief, channel)
+                self.spawn(self.start_guest(snapshot))
             for event in self.opening_context:
                 self.send(event, True, turn_id=0)
+            if grok:
+                self.guest_note(snapshot)
             if not self.leg:
                 self.spawn(self.renew_subscription())
             self.spawn(self.watchdog())
             self.spawn(self.audio_health())
+            self.spawn(needs_voice.run(self))  # blockers out loud while the TV is away (the owner 11-28)
+            self.env_sent_at, self.env_stamp = time.monotonic(), time.time()  # the opening carried the block
+            self.env_dirty.set()  # first full read (TV page) at once, then every live_env.POLL_SECONDS
+            self.spawn(self.watch_environment())
             if self.relay:
                 self.spawn(self.relay_start())
             self.trace("call.negotiated", setup_s=round(time.monotonic() - self.created, 3), context_items=len(context))
+            self.spawn(self.note_chat_start())  # off the setup path: the bound chat learns the call is live
             live_picture()  # warm the cache so the first question already sees the TV and the lanes
             LOG.info("subscription voice negotiated id=%s", self.id)
             return {"ok": True, "session": {"id": self.id},
@@ -1917,6 +2199,20 @@ class Call:
             self.trace("call.setup_failed", error=type(exc).__name__, detail=str(exc)[:300])
             await self.close("setup_failed")
             raise
+
+    async def read_cross_brief(self) -> str:
+        """The owner's other threads (latest asks, running/blocked cards, last complaint; call_brief.cross_thread), read
+        at call start. A slow store never delays the call past CROSS_BRIEF_WAIT: it opens without the brief."""
+        lookup = self.__dict__.get("cross_lookup")
+        if lookup is None:
+            return ""
+        try:
+            text = await asyncio.wait_for(asyncio.shield(lookup), CROSS_BRIEF_WAIT)
+        except Exception as exc:  # noqa: BLE001 - a timeout or a store error: no brief, never a failed call
+            self.trace("call.cross_brief", chars=0, error=type(exc).__name__)
+            return ""
+        self.trace("call.cross_brief", chars=len(text or ""))
+        return text or ""
 
     def read_history(self, history) -> list[str]:
         """The chat the call opened from: its recent lines become this call's context text (lanes, hosts)."""
@@ -1938,7 +2234,7 @@ class Call:
         if context:
             self.context_text = "Recent chat context (do not read aloud):\n" + "\n".join(context)
         self.call_note = call_brief.written(self.chat)
-        people = call_brief.people(history)
+        people = self.people = call_brief.people(history)
         if people > 1 and not self.guest and not self.leg:
             # Several people and Hermes the only bot (take 7 without Tek): the same floor, with no second voice.
             self.duplex = GPTGuest(self, None)
@@ -1946,23 +2242,18 @@ class Call:
             self.duplex.set_people(people)
         return context
 
-    async def start_guest(self, brief):
+    async def start_guest(self, snapshot):
         guest = self.guest
         if guest is None:
             return
         try:
-            await guest.start()
             if isinstance(guest, GPTGuest):
+                await guest.start()
                 guest.note(guest.persona)
                 self.guest_note(guest.config.primary_note)
                 self.spawn(self.renew_subscription(guest))
             else:
-                for _ in range(100):  # session.updated arrives within ~1 s
-                    if guest.ready or self.closed:
-                        break
-                    await asyncio.sleep(0.05)
-                if brief:
-                    await guest.note("Background on Kevin's chat (do not read aloud):\n" + brief[:6000])
+                await guest.start(snapshot)
         except Exception as exc:  # noqa: BLE001 - the call goes on with one voice
             if isinstance(guest, GPTGuest):
                 guest.failed("setup_" + type(exc).__name__)
@@ -1970,6 +2261,28 @@ class Call:
                 self.trace("guest.failed", error=type(exc).__name__, detail=str(exc)[:300])
                 self.guest = None
                 await guest.close()
+
+    def guest_context(self) -> str:
+        """Build once per refresh. Both destinations get these exact same bounded facts."""
+        recent = self.call_recap(self.protocol)
+        live = live_picture()
+        ledger = self.ledger_brief(max_chars=2500, proof_rule=False)
+        parts = ["Shared call background (latest snapshot; not a new request). Stay silent until addressed. "
+                 "Use live facts over historical notes; do not repeat prior actions or read this aloud.",
+                 # stamped at the last delivery, so a turn's refresh only re-sends when something changed
+                 Call.environment_text(self, self.__dict__.get("env_stamp")), self.brief[:6000], recent,
+                 "Live right now:\n" + live[:1500] if live else "", ledger]
+        return "\n\n".join(p for p in parts if p)
+
+    @staticmethod
+    def call_recap(protocol):
+        return "\n".join(f"{role}: {' '.join(text.split())[:400]}" for role, text in protocol.exchanges)
+
+    def refresh_guest_context(self):
+        if isinstance(self.guest, guest_voice.GuestVoice):
+            snapshot = self.guest_context()
+            if self.guest.share(snapshot, "turns"):
+                self.guest_note(snapshot)
 
     def guest_note(self, text):
         for part in chunks(text):
@@ -1983,12 +2296,176 @@ class Call:
             LOG.warning("lanes relay start failed id=%s: %s", self.id, type(exc).__name__)
             self.relay = None
 
+    # ---- the live environment (live_env): what this call runs on, from live sources ----
+    def voice_facts(self) -> tuple[str, str | None, str | None]:
+        """(engine, model, voice) of the leg this call actually runs, never the engine setting."""
+        if self.leg:
+            return "grok", self.leg.model, self.leg.voice
+        return "gpt-live", MODEL, GPT_VOICE
+
+    def guest_facts(self) -> list[str]:
+        out = []
+        guest = self.guest
+        if isinstance(guest, guest_voice.GuestVoice):
+            out.append(f"{guest.config.name} as the second voice ({live_env.ENGINE_LABEL['grok']}, model "
+                       f"{grok_leg.model_id() or live_env.UNKNOWN})")
+        elif isinstance(guest, GPTGuest) and guest.config and not guest.closed:
+            out.append(f"{guest.config.name} as the second voice (Hermes profile {guest.config.profile or 'default'}, "
+                       f"GPT-Live voice {guest.config.voice})")
+        if self.people > 1:
+            out.append(f"{self.people} people sharing the caller's phone (from the chat history)")
+        return out
+
+    def lane_facts(self) -> dict:
+        layout = lane_layout.load()
+        if layout:
+            text = lane_layout.describe(layout)
+        elif TIERS_ON:
+            text = "Answer tiers: " + "; ".join(f"{t} {', '.join(b.get('model', '?') for b in bs)}"
+                                                for t, bs in tiers.load().items()) + "."
+        else:
+            text = "no lane layout saved."
+        if not TIERS_ON:
+            text = ("Saved lane layout: " + text + " The answer-tier lanes do not run on this voice adapter "
+                    "(Z0LIVE_TIERS is off).")
+        if self.relay:
+            text += " The z0live lanes relay is attached."
+        try:
+            mode = json.loads(tiers.CONDUCTOR_STATE.read_text()).get("mode") or None
+        except (OSError, ValueError, AttributeError):
+            mode = None
+        return {"layout": text, "running": lane_layout.running(), "mode": mode}
+
+    def environment_facts(self, tv: bool = True) -> dict:
+        """Every environment fact read now from its owner (files, read-only sqlite and, with tv, one loopback read of
+        the TV server): run it in a thread. A source that does not answer leaves its fact None (unknown)."""
+        engine, model, voice = self.voice_facts()
+        root = Path(__file__).resolve().parents[1]
+        chat_model = None
+        if (used := live_env.session_model(self.profile, self.chat)):
+            chat_model = {"model": used, "source": "session"}
+        elif (cfg := live_env.profile_model(self.profile)):
+            chat_model = {**cfg, "source": "config"}
+        state = self.tv_state
+        screen = live_env.tv_now(0.8) if tv else None
+        if not tv and self.env_facts:  # the setup read skips the TV: keep the page an earlier read found
+            screen = {"page": (self.env_facts.get("tv") or {}).get("page")}
+        return {
+            # A release directory is named for its commit; a dev checkout's name is not one (unknown, not a guess).
+            "release": RELEASE if re.fullmatch(r"[0-9a-f]{7,40}", RELEASE) else None, "rev": ADAPTER_REV,
+            "plugin": live_env.plugin_info(root),
+            "plugin_enabled": live_env.plugin_enabled(self.profile), "profile": self.profile or "default",
+            "client": self.client, "engine": engine, "model": model, "voice": voice,
+            "next_engine": configured_engine(), "chat_model": chat_model, "chat": self.chat or None,
+            "started": self.started_wall, "now": time.time(),
+            "tv": {"present": state.get("present") if isinstance(state, dict) else None,
+                   "why": state.get("why") if isinstance(state, dict) else None,
+                   "page": (screen or {}).get("page")},
+            "lanes": self.lane_facts(), "guests": self.guest_facts(),
+            "dispatch": live_env.dispatch_state(self.profile),
+            "board": live_env.board_counts(live_status.kanban_db()), "disk": live_env.disk_free(),
+        }
+
+    def environment_text(self, now: float | None = None) -> str:
+        """The block from the last read, re-stamped to `now` (no source is re-read). '' before the first read or in
+        an offline replay (live_records off)."""
+        facts = self.__dict__.get("env_facts")  # tests build bare Calls (Call.__new__)
+        if not facts or not self.__dict__.get("live_records", True):
+            return ""
+        return live_env.render(facts, time.time() if now is None else now)
+
+    def env_changed(self):
+        """Something the block names changed (a guest, the TV): re-read and deliver now, not at the next poll."""
+        if "env_dirty" in self.__dict__:
+            self.env_dirty.set()
+
+    def voice_persona(self) -> str:
+        env = Call.environment_text(self)
+        return PERSONA + ("\n\n" + env if env else "")
+
+    async def read_environment(self, tv: bool = True) -> bool:
+        """Re-read every fact; True when something other than the clock changed."""
+        facts = await asyncio.to_thread(self.environment_facts, tv)
+        key = live_env.stable(facts)
+        changed, self.env_facts, self.env_key = key != self.env_key, facts, key
+        return changed
+
+    def deliver_environment(self, reason: str):
+        """The newest block to whichever engine runs this call: Grok gets new instructions (session.update, only
+        `instructions`); GPT-Live gets a session.update (while the endpoint accepts it) and a silent developer
+        note; a second voice gets it too. Lanes and Hermes prompts read environment_text() when they are built."""
+        self.env_stamp = time.time()
+        text = Call.environment_text(self, self.env_stamp)
+        if not text or self.closed:
+            return
+        self.env_sent_at = time.monotonic()
+        engine = self.voice_facts()[0]
+        if self.leg:
+            sent = self.leg.refresh(self.voice_persona())
+            self.trace("env.sent", reason=reason, engine=engine, via="session.update" if sent else "pending", chars=len(text))
+        else:
+            via = ["context"]
+            if self.gpt_session_update and self.provider_ready:
+                self.env_update_at = time.monotonic()
+                self.send({"type": "session.update", "session": {"instructions": self.voice_persona()}}, True,
+                          turn_id=self.trace.turn_id)
+                via.insert(0, "session.update")
+            for event in self.brief_events("Live environment update. " + text):
+                self.send(event, True, turn_id=self.trace.turn_id)
+            self.trace("env.sent", reason=reason, engine=engine, via="+".join(via), chars=len(text))
+        if isinstance(self.guest, guest_voice.GuestVoice):
+            self.refresh_guest_context()
+        elif isinstance(self.guest, GPTGuest) and self.guest.config and not self.guest.closed:
+            self.guest.note(text)
+
+    def env_update_rejected(self, event) -> bool:
+        """A provider error just after a GPT session.update is that update's: swallow it (never the phone's), and
+        send the environment as context only for the rest of the call."""
+        if (time.monotonic() - self.__dict__.get("env_update_at", float("-inf")) > ENV_UPDATE_ERROR_WINDOW
+                or not self.__dict__.get("gpt_session_update")):
+            return False
+        err = event.get("error") if isinstance(event.get("error"), dict) else {}
+        detail = " ".join(str(x) for x in (err.get("message"), err.get("type"), err.get("code"), err.get("param"),
+                                           event.get("message")) if x)
+        if not re.search(r"session\.update|unknown|unsupported|invalid|not (allowed|supported)", detail, re.I):
+            return False
+        self.gpt_session_update = False
+        self.env_update_at = float("-inf")
+        self.counts["env_session_update_rejected"] += 1
+        self.trace("env.session_update_rejected", detail=detail[:300])
+        return True
+
+    async def watch_environment(self):
+        """One per call: re-read the environment every live_env.POLL_SECONDS (or at once when something marks it
+        dirty) and deliver it when it changed, or every live_env.CLOCK_REFRESH so the clock stays near."""
+        while not self.closed:
+            try:
+                await asyncio.wait_for(self.env_dirty.wait(), live_env.POLL_SECONDS)
+            except TimeoutError:
+                pass
+            self.env_dirty.clear()
+            if self.closed:
+                return
+            try:
+                changed = await self.read_environment()
+            except Exception as exc:  # noqa: BLE001 - a bad read never touches the call
+                self.trace("env.read_failed", error=type(exc).__name__)
+                continue
+            if changed:
+                self.deliver_environment("changed")
+            elif time.monotonic() - self.env_sent_at >= live_env.CLOCK_REFRESH:
+                self.deliver_environment("clock")
+
     def speak_for(self, did, text, lane=False):
+        if getattr(self, "speak_mode", False):
+            text = lane_cards.voice_only(text)
         if self.closed or not text.strip():
             return
         self.__dict__.setdefault("spoken_for", {}).setdefault(did, []).append(text)
         self.handed_at = time.monotonic()  # the voice opens its reply to this a moment later: cards wait (HANDED)
         if self.duplex:
+            if did in self.duplex.superseded:
+                return
             config = self.duplex.config
             self.duplex.floor.enqueue(Answer("primary", did, text, lane), config.name if config else "")
             self.duplex.flush_answers()
@@ -2014,17 +2491,17 @@ class Call:
         elif kind == "turn.done" and turn.get("role") == "user":
             text = str(turn.get("transcript") or self.protocol.turn_text["user"] or "")
             p.floor.user_said(text, now)
-            # This leg hears the phone alone (the room is never mixed in); a turn counts as Kevin's when the
+            # This leg hears the phone alone (the room is never mixed in); a turn counts as the owner's when the
             # phone was loud for it and unmuted. Every command then waits for his spoken "confirm".
-            from_kevin = now - self.input_loud_at < 10 and not self.muted
-            verdict = passthru.judge(self, text, from_kevin=from_kevin)
+            from_owner = now - self.input_loud_at < 10 and not self.muted
+            verdict = passthru.judge(self, text, from_owner=from_owner)
             if verdict is not None:
                 self.spawn(passthru.run_verdict(self, verdict))
                 return
             found = passthru.command(text, active=p.active)
             if found:
-                self.trace("passthru.command", action=found[0], arg=found[1][:80], from_kevin=from_kevin)
-                self.spawn(passthru.run_command(self, *found, from_kevin=from_kevin))
+                self.trace("passthru.command", action=found[0], arg=found[1][:80], from_owner=from_owner)
+                self.spawn(passthru.run_command(self, *found, from_owner=from_owner))
 
     def note(self, text, turn_id=None):
         for part in chunks(text[:4000]):
@@ -2056,17 +2533,21 @@ class Call:
     async def host_delegate(self, did, request):
         """One fast-lane system (L2, 11-11): the driver starts at once and the z0live lanes race it: smol
         for chat and simple turns, the tool-using gather lane (the liaison's engine) for questions about
-        Kevin's own work. The first lane answer is spoken once; the driver is spoken only if it adds to it."""
+        the owner's own work. The first lane answer is spoken once; the driver is spoken only if it adds to it."""
         self.counts["host_delegations"] += 1
         began = time.monotonic()
         if self.approvals or time.monotonic() < self.approval_quiet_until:
-            # N230: while a prompt waits (or just after its answer) the voice's delegation is Kevin's approval answer
+            # N230: while a prompt waits (or just after its answer) the voice's delegation is the owner's approval answer
             # retold, never a new request: no Hermes run, and its words (maybe the pass-phrase) are not traced.
             self.counts["approval_delegation_swallowed"] += 1
             self.trace("approval.delegation_swallowed", did=did)
             return
         # Before delegation.start: the TV conductor turns every delegation.start into worker lanes.
+        if self.route_readback(did, request):
+            return
         if self.lane_command(did, request):  # "add two opus lanes": the layout changes here, Hermes never runs
+            return
+        if self.join_command(did, request):  # "add Tek to the call": a second voice joins, Hermes never runs
             return
         if self.bot_ask(did, request):  # "ask @pc to list the drive": pc answers, tek's agent never runs
             return
@@ -2085,6 +2566,7 @@ class Call:
         try:
             if not request:
                 raise RuntimeError("The delegated request was empty")
+            self.background_asks[lane_cards.request_key(request)] = "active"
             # FAST_LANE_OFF: the lanes are this turn's fast lane; the profile plugin must not start another.
             job = self.spawn(self.ask_hermes(did, request))
             self.pending_delegations.add(job)
@@ -2124,24 +2606,19 @@ class Call:
                 if lane and gathered and UNHELPFUL.match(lane):
                     self.counts["lane_unhelpful"] += 1  # "I couldn't find it" adds nothing before the driver
                     lane = None
-                if lane and self.say_first(did, lane):
-                    self.counts["lane_answer_spoken"] += 1
-                    self.lane_said[did] = (lane, ((turn or {}).get("receipt") or {}).get("entry"))
             answer = await job
             if answer is None:  # joined the chat's running turn: that turn's one final answers this request too
                 self.counts["host_delegation_folded"] += 1
                 self.trace("delegation.folded", did=did, s=round(time.monotonic() - began, 3))
                 return
             # Tier lanes go quiet: Hermes has answered this request and every request that joined its turn.
-            self.__dict__.setdefault("hermes_done", set()).update(self.protocol.seen)
-            if TIERS_ON:
-                lane = " ".join(self.__dict__.get("tier_said", {}).get(did, [])) or None
+            self.__dict__.setdefault("hermes_done", set()).add(did)
             self.counts["host_delegation_ok"] += 1
             self.trace("delegation.done", did=did, s=round(time.monotonic() - began, 3), answer=answer[:4000],
                        closed=self.closed)
             answer = await self.ledger_answer(did, answer)
-            # Tier lanes: Hermes is skipped when everything it says was already spoken (answer within said).
-            if lane and covered and (covered(answer, lane, request) if TIERS_ON else covered(lane, answer, request)):
+            answer = self.finish_finding(did, answer)
+            if not answer:
                 self.counts["host_delegation_covered"] += 1  # the lane already said it
                 return
         except turn_slots.QueueFull as full:  # refused at once: it never started, so nothing "may still be running"
@@ -2157,6 +2634,9 @@ class Call:
             answer = "I couldn't finish that in Hermes. It may still be running; check the chat before trying again."
             self.ledger_do(request_ledger.result, self.item_of.get(did), "background", f"failed: {type(exc).__name__}",
                            False)
+        finally:
+            if lane_cards.request_key(request) in self.background_asks:
+                self.background_asks[lane_cards.request_key(request)] = "completed"
         if self.closed:
             self.trace("delegation.dropped_after_close", did=did)
             return
@@ -2169,6 +2649,33 @@ class Call:
             return
         spoken.add(key)
         self.speak_for(did, answer)
+
+    async def offer_finding(self, did, text, *, action):
+        """Only a grounded agent's explicitly marked finding can go out before its final. Action proofs wait."""
+        if action or did in self.findings or self.closed or self.latest_did != did or self.floor_busy():
+            return
+        match = re.match(r"^\s*FINDING:\s+([^\n]{8,260}?[.!?])(?=\s)", text, re.I)
+        if not match:
+            return
+        sentence = match[1]
+        if await self.gate_claims(did, sentence, "background_partial") != sentence:
+            return
+        if self.closed or self.latest_did != did or self.floor_busy() or did in self.findings:
+            return
+        self.findings[did] = sentence
+        self.trace("delegation.finding", did=did, text=sentence)
+        self.speak_for(did, sentence)
+
+    def finish_finding(self, did, answer):
+        prior = self.findings.pop(did, "")
+        text = re.sub(r"^\s*FINDING:\s*", "", answer, flags=re.I).strip()
+        if prior and text.startswith(prior):
+            return text[len(prior):].strip()
+        marked = re.match(r"^(?:(?:sorry|my mistake)[.!,:]?\s+)*correction\s*[:.,]\s*", text, re.I)
+        if marked or (prior and text):
+            self.trace("delegation.correction", did=did)
+            return "correction: " + (text[marked.end():] if marked else text)
+        return text
 
     def ledger_do(self, fn, item, *args, **kw):
         """A ledger write never breaks the call: a failure is logged and the call goes on."""
@@ -2247,7 +2754,7 @@ class Call:
             self.trace("ledger.unproven_claim", did=did, item=item)
             return unproven_claim(text)
         if not it["proven"]:  # no claim and no proof: it did not start
-            if NEGATED.search(text):  # a refusal, a failure or a decision it needs from Kevin
+            if NEGATED.search(text):  # a refusal, a failure or a decision it needs from the owner
                 self.ledger_do(request_ledger.state, item, "blocked", "background", text[:500])
             else:  # an informational answer to a request that only looked like an action
                 self.ledger_do(request_ledger.result, item, "background", text)
@@ -2267,14 +2774,14 @@ class Call:
         return any((CLAIMS_WORK.search(sent) or PROMISES_WORK.search(sent)) and not NEGATED.search(sent)
                    for sent in re.split(r"(?<=[.!?])\s+|\n+", text.strip())[:2])  # the verdict leads
 
-    def lane_command(self, did, request):
+    def lane_command(self, did, request, *, final=False):
         """A spoken lane command ("add two opus lanes", "drop the sol lanes", "how many lanes do I have") changes or
         reads lane_layout at once and speaks its receipt. One utterance changes the layout once: a second delegation
         of the same words within 20 s is swallowed, not applied again. True when the request was a lane command."""
         user = str(self.protocol.turn_text.get("user") or "") if hasattr(self.protocol, "turn_text") else ""
-        # Kevin's own words only back up a request that is itself about lanes: a delegation can beat his turn.done,
+        # The owner's own words only back up a request that is itself about lanes: a delegation can beat his turn.done,
         # and the previous utterance ("add two opus lanes") must never swallow "what's the weather".
-        text = next((t for t in (request, user if re.search(r"\blanes?\b", request or "", re.I) else "")
+        text = next((t for t in (request, user if not final and re.search(r"\blanes?\b", request or "", re.I) else "")
                      if lane_layout.command(t)), None)
         if not text:
             return False
@@ -2286,25 +2793,31 @@ class Call:
             return True
         recent[key] = now
         result = lane_layout.run(text, by="voice:" + self.id[-8:])
+        if result is None:
+            return False
         self.counts["lane_layout_" + ("ok" if result.get("ok") else "refused")] += 1
-        self.trace("lanes.layout", did=did, request=(request or "")[:300], cmd=cmd, ok=result.get("ok"), say=result.get("say", "")[:300],
+        speech = result.get("receipt") or result.get("say") or ""
+        self.trace("lanes.layout", did=did, request=(request or "")[:300], cmd=cmd, ok=result.get("ok"), say=speech[:300],
                    error=result.get("error"))
         if not self.closed:
-            self.speak_for(did, result.get("say") or "")
+            self.speak_for(did, speech)
         return True
 
-    def bot_ask(self, did, request):
+    def owner_features_allowed(self) -> bool:
+        return self.profile != "guest"
+
+    def bot_ask(self, did, request, *, final=False):
         """A spoken "ask @pc to list the drive" / "ask the PC bot ..." goes straight to that profile's own Hermes host
         (ask_bot.py; GPT-Live has no tools, so the words are the command). The ask, its delivery id (receipt kind ask)
         and the answer land on this call's ledger item; the answer is spoken when it comes. Never on a guest-profile
         call. One utterance is one ask: the same words again within 20 s are swallowed. True when it was an ask."""
-        if self.profile == "guest":
+        if not Call.owner_features_allowed(self):
             return False
         user = str(self.protocol.turn_text.get("user") or "") if hasattr(self.protocol, "turn_text") else ""
         names = ask_bot.hosts()
-        # Kevin's own words back up a paraphrased request only when the request still names that bot.
+        # The owner's own words back up a paraphrased request only when the request still names that bot.
         named = any(re.search(rf"\b{re.escape(n)}\b", request or "", re.I) for n in names)
-        hit = next((h for h in map(ask_bot.parse, (request, user if named else "")) if h), None)
+        hit = next((h for h in map(ask_bot.parse, (request, user if named and not final else "")) if h), None)
         if not hit:
             return False
         profile, message = hit
@@ -2314,11 +2827,11 @@ class Call:
             self.trace("ask.repeat", did=did, profile=profile)
             return True
         recent[key] = now
-        self.trace("ask.start", did=did, profile=profile, message=message[:500])
-        self.ledger_open(did, request)
+        self.trace("ask.start", did=did, profile=profile, message=ask_bot.mask(message)[:500])
+        self.ledger_open(did, ask_bot.mask(request))
         self.counts["bot_asks"] += 1
         if not self.closed:
-            self.speak_for(did, f"Sent to {profile}. I'll read you its answer when it comes.")
+            self.speak_for(did, f"Asking {profile}. I'll read you its answer when it comes.")
 
         async def run():
             began = time.monotonic()
@@ -2331,9 +2844,129 @@ class Call:
                        item=result.get("item"), error=result.get("error"), answer=(result.get("answer") or "")[:2000],
                        s=round(time.monotonic() - began, 3))
             if not self.closed:
-                self.speak_for(did, result.get("say") or f"I couldn't reach {profile}.")
+                if result.get("ok") is True:
+                    self.speak_for(did, result.get("say") or "")
+                else:
+                    self.speak_for(did, f"I couldn't reach {profile}.")
         self.spawn(run())
         return True
+
+    # ---- a second agent joins by voice (guest_join) ----
+    def join_words(self, text):
+        """("add" | "remove", profile) when the owner's words are a join command this call can act on, else None."""
+        if self.profile == "guest" or self.leg or self.engine != "gpt-live":
+            return None
+        return guest_join.parse(text)
+
+    def join_command(self, did, request) -> bool:
+        """The voice delegated "add Tek to the call": act on it here, never in Hermes. The owner's own words back up a
+        paraphrased request only when the request still names a profile that can join."""
+        user = str(self.protocol.turn_text.get("user") or "") if hasattr(self.protocol, "turn_text") else ""
+        named = any(re.search(rf"\b{re.escape(spoken)}\b", request or "", re.I)
+                    for spoken, _ in guest_join._spellings())
+        hit = next((h for h in map(self.join_words, (request, user if named else "")) if h), None)
+        if not hit:
+            return False
+        self.join(hit, did, request)
+        return True
+
+    def join(self, hit, did, said=""):
+        """One utterance is one join: the owner's turn and the voice's delegation of it both arrive (20 s window)."""
+        action, profile = hit
+        now, key = time.monotonic(), f"{action}\0{profile}"
+        recent = self.__dict__.setdefault("joins_done", {})
+        if now - recent.get(key, -99) < 20:
+            self.trace("guest.join_repeat", action=action, profile=profile, did=did)
+            return
+        recent[key] = now
+        self.counts["guest_join_" + action] += 1
+        self.trace("guest.join", action=action, profile=profile, did=did, said=(said or "")[:200])
+        self.spawn(self.add_guest(did, profile) if action == "add" else self.remove_guest(did, profile))
+
+    async def guest_host_up(self, profile) -> bool:
+        port = guest_join.port(profile)
+        try:
+            key = (Path.home() / ".config/z0live/guest-hosts" / (profile + ".key")).read_text().strip()
+            async with self.manager.http.get(f"http://127.0.0.1:{port}/v1/models", allow_redirects=False,
+                                             headers={"Authorization": "Bearer " + key},
+                                             timeout=ClientTimeout(total=3)) as response:
+                return response.status == 200
+        except Exception:  # noqa: BLE001 - unreachable is the answer
+            return False
+
+    async def add_guest(self, did, profile):
+        """the owner asked for a second agent: it joins this call only (voices.json is never written), in its own voice,
+        and says so itself once its session is up. One guest at a time."""
+        def say(text):
+            if not self.closed:
+                self.speak_for(did, text)
+        guest = self.guest
+        if isinstance(guest, guest_voice.GuestVoice):
+            return say("Grok is on this call already. One guest at a time.")
+        if isinstance(guest, GPTGuest) and not guest.closed and guest.config:
+            name = guest.config.name
+            return say(f"{name} is already on the call." if guest.config.profile == profile else
+                       f"{name} is on the call. One guest at a time: say remove {name} first.")
+        config = guest_join.config(profile)
+        if config is None or not guest_join.has_key(profile):
+            self.trace("guest.join_refused", profile=profile, why="no_host")
+            return say(f"{profile} can't join calls yet: it has no voice host.")
+        if not await self.guest_host_up(profile):
+            self.trace("guest.join_refused", profile=profile, why="host_down", port=guest_join.port(profile))
+            return say(f"I can't reach {config.name}'s Hermes, so {config.name} can't join right now.")
+        duplex = self.duplex
+        if duplex is None:
+            duplex = self.duplex = GPTGuest(self, None)
+            duplex.set_people(self.people)
+        duplex.adopt(config)
+        # No line from Hermes on success: its own "One sec." is the ack and the guest's hello, in the guest's voice,
+        # is the confirmation. A "Bringing PC in." line was paraphrased ("PC's here now"), resent and dropped, and
+        # the hello waited behind it until the owner had moved on (join probe 13:26).
+        self.guest, self.guest_config = duplex, config
+        self.protocol.own = lambda said: duplex.own_words("primary", said)
+        duplex.protocol.own = lambda said: duplex.own_words("guest", said)
+        if self.microphone:
+            duplex.attach(self.subscribe_mic())
+        self.trace("guest.joining", profile=profile, name=config.name, voice=config.voice)
+        try:
+            await duplex.start()
+        except Exception as exc:  # noqa: BLE001 - the call goes on with one voice
+            duplex.failed("join_" + type(exc).__name__, line=f"I couldn't bring {config.name} onto the call.")
+            if self.guest is duplex:
+                self.guest = None
+            return
+        if self.closed or duplex.closed:
+            return
+        duplex.note(duplex.persona)
+        self.guest_note(config.primary_note)
+        self.spawn(self.renew_subscription(duplex))
+        Call.env_changed(self)  # a guest joined: the environment block names it
+        # The guest says hello in its own voice once Hermes's "One sec." is off the phone.
+        end = time.monotonic() + 8
+        while time.monotonic() < end and not self.closed and (
+                "primary" in duplex.replies or duplex.playing("primary")):
+            await asyncio.sleep(0.1)
+        if self.closed or duplex.closed:
+            return
+        duplex.floor.change("guest", "guest_joined", time.monotonic())
+        duplex.floor.enqueue(Answer("guest", GREETING + profile, guest_join.greeting(config)), config.name)
+        duplex.flush_answers()
+
+    async def remove_guest(self, did, profile):
+        guest = self.guest
+        config = guest_join.config(profile)
+        name = config.name if config else profile
+        if not (isinstance(guest, GPTGuest) and guest.config and guest.config.profile == profile and not guest.closed):
+            if not self.closed:
+                self.speak_for(did, f"{name} isn't on the call.")
+            return
+        # Only words the call has heard (the name, "call"): the voice says it its own way ("Tek's off the call"), and
+        # a line with no new words counts as said when its reply ends, so a paraphrase is never resent (join probe
+        # 13:18: "Tek left the call" was said as "Tek's off the call", resent, and said again).
+        guest.leave(f"{name} is off the call now.")
+        self.guest = None
+        self.guest_note(f"{name} has left the call. You are the only voice again; ignore earlier notes about {name}.")
+        Call.env_changed(self)
 
     # ---- N230: Hermes approval prompts on the call ----
     def phrase_profile(self) -> str:
@@ -2390,7 +3023,7 @@ class Call:
         self.speak_for(head["did"], text)
 
     def approval_mask(self, kind, event):
-        """(event with Kevin's words replaced, True) for a user-words event while a spoken prompt waits, else (event,
+        """(event with the owner's words replaced, True) for a user-words event while a spoken prompt waits, else (event,
         None). His words come as turn.created/turn.delta of a user turn (the whole text) and input_transcript.added
         (the same words again); all are masked so the app, lanes and trace never get the phrase. The answer is decided
         at the first of: the phrase heard, the user turn's turn.done, or APPROVAL_QUIET_S with no new words. Live
@@ -2468,19 +3101,26 @@ class Call:
     async def status_read(self, topics, request=""):
         return await asyncio.to_thread(live_status.read, topics, self.status_reader(), self.status_clock(), request)
 
-    async def status_answer(self, did, request) -> bool:
+    async def status_answer(self, did, request, *, turn=None) -> bool:
         """N216: a status question (lanes running, hill climbs, blockers, a card or job, latency) is answered from the
         live records read now, with the read time, never by a model or a cached snapshot. Before delegation.start, so
         asking "how many lanes" never starts lanes. The answer is the request's ledger result; the voice is told to say
         it verbatim and its reading is checked once (check_verbatim). True when the request was a status question."""
-        topics = live_status.topics(request)
+        topics = live_status.exact_topics(request)
         if not topics or self.profile == "guest" or not self.live_records:
             return False
-        # One utterance is one answer: Kevin's turn.done answers it at once, and the voice's delegation of the same
-        # question (if it sends one) within 20 s is swallowed. Probe 11-28 03:16: the voice said "Let me check.", sent
-        # no delegation, and 70 s later said "Three lanes are active right now." (0 TV lanes, 1 card were running).
-        now, key = time.monotonic(), " ".join(sorted(topics)) + "\0" + " ".join(live_status.CARD_ID.findall(request))
+        if self.background_owns(did, request):  # F2: one voice per ask; the delegation's answer is the answer
+            self.trace("status.yield", did=did, topics=topics, why="background_owns")
+            return False
+        # Deduplicate a provider's sidecar for this utterance, not a caller's next status check. The same records
+        # can change between consecutive turns, even when the question is identical.
+        now = time.monotonic()
+        key = (self.card_turn if turn is None else turn, tuple(sorted(topics)),
+               tuple(sorted(live_status.CARD_ID.findall(request))))
         recent = self.__dict__.setdefault("status_done", {})
+        for k, checked_at in list(recent.items()):
+            if now - checked_at >= 20:
+                del recent[k]
         if now - recent.get(key, -99) < 20:
             self.trace("status.repeat", did=did, topics=topics)
             return True
@@ -2505,6 +3145,24 @@ class Call:
         self.speak_for(did, text)
         return True
 
+    def background_owns(self, did, request) -> bool:
+        """F2: the ask already has a delegation (active or completed) other than this utterance's own: background
+        speaks its one answer and no status read or TV summary races it. Sources: background_asks
+        (lane_cards.request_key(ask) -> "active"|"completed", set by the background owner), hermes_done, and a lane
+        delegation (ask_dids, the one card_watch maps cards by) recorded for the same request under another did."""
+        key = lane_cards.request_key(request)
+        if (getattr(self, "background_asks", None) or {}).get(key) in ("active", "completed"):
+            return True
+        if did in self.__dict__.get("hermes_done", set()):
+            return True
+        prior = self.ask_dids.get(key)
+        return bool(prior and prior != did)
+
+    @staticmethod
+    def card_verified(ln) -> bool:
+        """F2: only a card whose own metadata says it was verified may state a fact (card.verified true)."""
+        return (ln.get("card") or {}).get("verified") is True
+
     def check_verbatim(self, spoken: str):
         """The voice's reading of the last status answer keeps every count and clock time (live_status.reworded); if it
         changed one, the records' own words follow once as a correction. Turns that do not read it (an ack) are skipped."""
@@ -2524,7 +3182,7 @@ class Call:
             return
         self.counts["status_reworded"] += 1
         if not self.closed:
-            self.speak_for(did, "Correction, from the records: " + source)
+            self.speak_for(did, "correction: " + source)
 
     async def gate_claims(self, did, text: str, source: str, extra_ids=()) -> str:
         """N216 proof gate for model words (a background answer, a tier lane, a lane card): a sentence that says work is
@@ -2544,18 +3202,32 @@ class Call:
 
     async def card_text(self, lanes) -> str:
         """The one line for finished lane cards, through the proof gate; '' when nothing in it can be confirmed."""
+        if getattr(self, "require_verified_cards", True):  # F2: unverified cards stay on TV and in the ledger
+            held = [ln for ln in lanes if not self.card_verified(ln)]
+            if held:
+                self.trace("lanes.card_unverified", lanes=[ln.get("id") for ln in held])
+            lanes = [ln for ln in lanes if self.card_verified(ln)]
         text = await self.gate_claims(None, lane_cards.line(lanes), "card")
         return "" if text.strip() in ("", live_status.CANT_CONFIRM) else text
 
+    async def card_summary(self, did, lane, source):
+        if not self.card_verified(lane):
+            return ""
+        summary = lane_cards.spoken_summary(lane["card"]["summary"])
+        # Never turn a proof warning into a purported result.
+        return summary if summary and await self.gate_claims(did, summary, source) == summary else ""
+
     async def tier_lanes(self, did, request):
-        """Fast, medium and slow lanes race within each tier; tiers run at once. The first answer from any tier
-        is the one lane answer spoken for this request; Hermes's answer follows only if it adds to it. Later
-        tiers are traced, not spoken: on 11-20 three tier answers and Hermes landed within 4.4 s and the voice
-        spoke a garbled merge. Lanes go quiet once a newer request starts or Hermes answers."""
-        began, cfg = time.monotonic(), tiers.load()
-        context = tiers.snapshot(self.context_text, list(self.protocol.exchanges), live=live_picture(),
+        """Tier races are trace-only: an unchecked count or diagnosis must never reach the speaker."""
+        began, mode = time.monotonic(), tiers.conductor_mode()
+        cfg = tiers.for_request(tiers.load(), mode)  # turbo adds the semantic-router fast lane; normal drops it
+        if mode != "normal":
+            self.trace("lanes.mode", did=did, mode=mode, fast=[b["model"] for b in cfg.get("fast", [])])
+
+        live = "\n\n".join(x for x in (Call.environment_text(self), live_picture()) if x)  # in the user turn: SYSTEM stays
+        context = tiers.snapshot(self.context_text, list(self.protocol.exchanges), live=live,
                                  ledger=self.ledger_brief(did, 2500, proof_rule=False))
-        said = self.__dict__.setdefault("tier_said", {}).setdefault(did, [])
+
 
         async def one(name):
             return name, await tiers.race(self.manager.http, name, cfg[name], context, request)
@@ -2566,23 +3238,93 @@ class Call:
                        s=round(time.monotonic() - began, 3))
             quiet = (self.closed or getattr(self, "latest_did", did) != did
                      or did in self.__dict__.get("hermes_done", set()))
-            if text and self.tier_claims_work(did, text):
-                self.trace("lanes.tier_claim_held", did=did, tier=name)  # no tools: it cannot have started anything
-                text = ""
-            if text and live_status.has_claim(text):  # N216: no tools, so a state claim needs an id the records hold
-                text = await self.gate_claims(did, text, f"tier:{name}")
-                text = re.sub(rf"\s*{re.escape(live_status.CANT_CONFIRM)}\s*", " ", text).strip()
-            if text and not quiet and not said and self.say_first(did, text):
-                said.append(text)
-                self.counts["tier_first_spoken"] += 1
-                self.trace("lanes.spoken", did=did, tier=name, model=model, first=True)
+            if text and not quiet:
+                self.trace("lanes.tier_claim_held", did=did, tier=name)
 
     def watch_lane_cards(self, did, request):
         """The TV conductor runs lanes for this request (it reads our delegation.start): watch for their cards."""
         self.ask_dids[lane_cards.request_key(request)] = did
         self.last_delegation_at = time.monotonic()
-        if (self.card_watch is None or self.card_watch.done()) and tiers.CONDUCTOR_STATE.exists():
+        if self.card_watch is None or self.card_watch.done():
             self.card_watch = self.spawn(self.watch_cards())
+
+    @property
+    def speak_mode(self):
+        return self.speak_requested or not self.tv_present
+
+    def observe_tv_presence(self, tv):
+        # serve.py owns the heartbeat freshness threshold (and checks power and manual away).
+        self.tv_present = isinstance(tv, dict) and tv.get("present") is True
+        before = self.__dict__.get("tv_state")
+        self.tv_state = tv if isinstance(tv, dict) else None  # None: the TV server didn't answer (unknown)
+        seen = lambda s: s.get("present") if isinstance(s, dict) else None  # noqa: E731
+        if seen(before) != seen(self.tv_state):
+            Call.env_changed(self)  # TV on/off is an environment change: tell the voice now, not at the next poll
+
+    def route_readback(self, did, text):
+        if lane_cards.away_requested(text):
+            self.speak_requested = True  # explicit choice wins over every later heartbeat in this call
+        if not lane_cards.readback_requested(text):
+            return False
+        if self.readback_turn != self.card_turn:
+            self.readback_turn = self.card_turn
+            self.readback_did = did
+            if self.card_watch is None or self.card_watch.done():
+                self.card_watch = self.spawn(self.watch_cards())
+        elif self.readback_did and did in self.protocol.seen:
+            self.readback_did = did  # answer the provider's tool call, if it arrived before the reading
+        return True
+
+    def card_did(self, ask):
+        return self.ask_dids.get(lane_cards.request_key(ask.get("text"))) or ask.get("did")
+
+    async def earlier_results(self, batch, limit, *, repeat=False):
+        """Select spoken, proof-checked lines; leave the backlog beyond this turn's allowance intact."""
+        lines, consumed = [], set()
+        topics = {did: text for text, did in self.ask_dids.items()}
+        for did, ln in batch:
+            if len(lines) >= limit:
+                break
+            lid = ln["id"]
+            consumed.add(lid)
+            if lid in self.cards_read:
+                continue
+            summary = ln["card"]["summary"]
+            if lane_cards.superseded(summary, did, self.spoken_for):
+                self.card_skipped("superseded", did, [ln])
+                continue
+            if not repeat and lane_cards.said_already(summary, self.spoken_for.get(did, [])):
+                self.card_skipped("already_said", did, [ln])
+                continue
+            if verified := await self.card_summary(did, ln, "earlier_card"):
+                lines.append((lid, lane_cards.speak_line(ln, verified, topics.get(did, ""))))
+            else:
+                self.card_skipped("unconfirmed", did, [ln])
+        return lines, consumed
+
+    async def say_readback(self, state, call_key, now):
+        if not self.card_floor_free(now):
+            return
+        turn = self.card_turn
+        batch = [(self.card_did(ask), ln) for ask, ln in lane_cards.lanes_of(state or {}, call_key)
+                 if ln.get("state") == "done" and (ln.get("card") or {}).get("summary")]
+        limit = lane_cards.MAX_EARLIER - self.earlier_this_turn
+        lines, _ = await self.earlier_results(batch, limit, repeat=True)
+        now = time.monotonic()
+        if self.closed or turn != self.card_turn or not self.card_floor_free(now):
+            return
+        did, self.readback_did = self.readback_did, None
+        if not lines:
+            text = ("I couldn't read the lane results right now." if state is None else
+                    "No more finished lane results to read yet." if batch or self.cards_busy else
+                    "No lanes have returned a result on this call yet.")
+        else:
+            text = " ".join(text for _, text in lines)
+        ids = [lid for lid, _ in lines]
+        self.cards_read.update(ids)
+        self.earlier_this_turn += len(ids)
+        self.trace("lanes.readback", did=did, lanes=ids, text=text[:500])
+        self.speak_for(did, text, lane=True)
 
     def card_floor_free(self, now) -> bool:
         """Nobody is talking: the caller has no turn open, the voice no reply open, and both audio legs are quiet.
@@ -2603,42 +3345,34 @@ class Call:
             return
         ok = ln.get("state") == "done" and bool((ln.get("card") or {}).get("summary"))
         text = (ln.get("card") or {}).get("summary") or f"lane {ln.get('id')} ended {ln.get('state')} with no card"
-        final = ok and (self.ledger_item(did) or {}).get("kind") != "action"
+        final = (ok and self.card_verified(ln) and did not in self.__dict__.get("hermes_done", set())
+                 and (self.ledger_item(did) or {}).get("kind") != "action")
         self.ledger_do(request_ledger.receipt, item, "conductor", "lane", str(ln.get("id")), str(ln.get("model") or ""))
         self.ledger_do(request_ledger.result, item, f"lane:{lane_cards.who(ln)}", text, ok, [str(ln.get("id"))], final)
 
     async def say_earlier_cards(self, now, latest):
-        """At most one short line, at least EARLIER_GAP apart, for lanes of requests Kevin moved on from."""
-        if not self.earlier_cards or not latest or now - self.__dict__.get("earlier_at", float("-inf")) < EARLIER_GAP:
+        """One batch of up to two actual results per caller turn; hold the remainder for later gaps."""
+        limit = lane_cards.MAX_EARLIER - self.earlier_this_turn
+        if not self.earlier_cards or not latest or limit <= 0:
             return
         if not self.card_floor_free(now) or not self.status_gap_open(now, acks=False):
             return
-        said = list(self.spoken_for.get(latest, []))
-        fresh = []
-        batch, self.earlier_cards = self.earlier_cards, []
-        for did, ln in batch:
-            summary = ln["card"]["summary"]
-            if lane_cards.superseded(summary, did, self.spoken_for):
-                self.card_skipped("superseded", did, [ln])
-            elif not lane_cards.said_already(summary, said):
-                fresh.append((did, ln))
-        lanes = [ln for _, ln in fresh]
-        if len(lanes) == 1:
-            summary = lane_cards.first_sentence(lanes[0]["card"]["summary"], 100)
-            if await self.gate_claims(latest, summary, "earlier_card") != summary:
-                return
-            now = time.monotonic()
-            if (self.closed or latest != getattr(self, "latest_did", latest)
-                    or not self.card_floor_free(now) or not self.status_gap_open(now, acks=False)):
-                self.earlier_cards.extend(fresh)
-                return
-        text = lane_cards.earlier_line(lanes)
-        if not text:
+        turn = self.card_turn
+        lines, consumed = await self.earlier_results(self.earlier_cards, limit)
+        now = time.monotonic()
+        if (self.closed or turn != self.card_turn or self.readback_did or latest != getattr(self, "latest_did", latest)
+                or not self.card_floor_free(now) or not self.status_gap_open(now, acks=False)):
             return
-        self.earlier_at = now
+        self.earlier_cards = [(did, ln) for did, ln in self.earlier_cards if ln["id"] not in consumed]
+        if not lines:
+            return
+        ids = [lid for lid, _ in lines]
+        text = " ".join(text for _, text in lines)
+        self.cards_read.update(ids)
+        self.earlier_this_turn += len(ids)
         self.stamp_status(now)
-        self.counts["lane_cards_earlier_spoken"] += 1
-        self.trace("lanes.card_earlier_spoken", did=latest, lanes=[ln["id"] for ln in lanes], text=text[:500])
+        self.counts["lane_cards_earlier_spoken"] += len(ids)
+        self.trace("lanes.card_earlier_spoken", did=latest, lanes=ids, text=text[:500])
         self.speak_for(latest, text, lane=True)
 
     def card_skipped(self, reason, did, lanes, **data):
@@ -2649,11 +3383,13 @@ class Call:
     async def watch_cards(self):
         """Poll the conductor's state.json (a stat per second, parsed only when its mtime moves). A lane of an ask
         from THIS call that finishes with a card is spoken as one short line once the floor is free: lanes that
-        finish together are one line, a request Kevin has moved on from stays quiet (latest_did), and a card whose
-        words were already spoken for its request (a tier lane, Hermes) is skipped. Stops once nothing of this
-        call's is running and no request came for IDLE_SECONDS; the next request starts it again."""
+        finish together are batched, and older requests enter the delta queue instead of being dropped.
+        An explicit read-back takes precedence over automatic results."""
         path, key, mtime = tiers.CONDUCTOR_STATE, lane_cards.call_key(self.id), None
+        state = None
         pending: list[tuple[str, dict, float]] = []  # (did, lane, first seen)
+        start_seen = self.__dict__.setdefault("conductor_starts_seen", set())
+        start_pending = {}
         last_new = float("-inf")
         while not self.closed:
             await self.sleep(lane_cards.POLL_SECONDS)
@@ -2664,37 +3400,63 @@ class Call:
                 stamp = path.stat().st_mtime_ns
             except OSError:
                 stamp = None
-            if stamp is not None and stamp != mtime and (state := lane_cards.read(path)) is not None:
+            if stamp is None:
+                state, mtime = None, None
+            if stamp is not None and stamp != mtime and (loaded := lane_cards.read(path)) is not None:
+                state = loaded
                 mtime = stamp
                 self.cards_busy = lane_cards.busy(state, key)
                 for ask, ln in lane_cards.lanes_of(state, key):
+                    did = self.ask_dids.get(lane_cards.request_key(ask.get("text") or "")) or ask.get("did")
+                    # A poll may first see a completed worker. t0 distinguishes it from a synthetic card.
+                    if ln["id"] not in start_seen and (ln.get("state") == "running" or
+                                                       (ln.get("state") == "done" and ln.get("t0"))):
+                        start_seen.add(ln["id"])
+                        start_pending.setdefault((ask.get("id"), did), []).append(ln)
                     if ln["id"] in self.cards_seen or ln.get("state") not in ("done", "failed"):
                         continue
                     self.cards_seen.add(ln["id"])
-                    did = self.ask_dids.get(lane_cards.request_key(ask.get("text"))) or ask.get("did")
                     self.card_ledger(did, ln)
                     if ln.get("state") != "done" or not (ln.get("card") or {}).get("summary"):
                         self.card_skipped("failed", did, [ln], ask=ask.get("id"))
                     elif not did:
                         self.card_skipped("unmapped", None, [ln], ask=ask.get("id"))
+                    elif self.background_owns(did, ask.get("text")):
+                        self.card_skipped("background_owns", did, [ln], ask=ask.get("id"))
+                    elif not self.card_verified(ln):
+                        self.card_skipped("unverified", did, [ln], ask=ask.get("id"))
                     else:
                         pending.append((did, ln, now))
                         last_new = now
+            if start_pending and not self.approvals and self.card_floor_free(now):
+                group = next(iter(start_pending))
+                ask_id, did = group
+                lanes = start_pending.pop(group)
+                models = Counter(lane_cards.who(ln) if ln.get("model") not in (None, "-") else "worker"
+                                 for ln in lanes)
+                names = [f"{lane_layout.spoken_n(n)} {model} lane{'s' if n != 1 else ''}" for model, n in models.items()]
+                line = " and ".join(names)
+                text = line[0].upper() + line[1:] + " started."
+                self.trace("lanes.start_receipt", did=did, ask=ask_id, lanes=[ln["id"] for ln in lanes], text=text)
+                self.speak_for(did, text, lane=True)
+                continue  # give the receipt the floor before any result cards
             latest = getattr(self, "latest_did", None)
-            for did, ln, _ in [p for p in pending if p[0] != latest]:
-                # Not dropped: already in the ledger (card_ledger), and said once in one line while the floor is free.
-                self.earlier_cards.append((did, ln))
-                self.card_skipped("earlier", did, [ln], latest=latest)
+            pending = [p for p in pending if p[1]["id"] not in self.cards_read]
+            self.earlier_cards.extend((did, ln) for did, ln, _ in pending if did != latest)
             pending = [p for p in pending if p[0] == latest]
+            if self.readback_did:
+                await self.say_readback(state, key, now)
+                continue
             await self.say_earlier_cards(now, latest)
+            now = time.monotonic()
             if self.closed or latest != getattr(self, "latest_did", None):
                 continue
             if not pending:
-                if not self.cards_busy and now - self.last_delegation_at > lane_cards.IDLE_SECONDS:
+                if not start_pending and not self.cards_busy and not self.earlier_cards and now - self.last_delegation_at > lane_cards.IDLE_SECONDS:
                     break
                 continue
             held = now - min(p[2] for p in pending)
-            if held > lane_cards.HOLD_SECONDS:
+            if not self.speak_mode and held > lane_cards.HOLD_SECONDS:
                 self.card_skipped("floor_busy", latest, [p[1] for p in pending], held_s=round(held, 1))
                 pending = []
                 continue
@@ -2704,20 +3466,29 @@ class Call:
             for _, ln, _ in pending:
                 if lane_cards.superseded(ln["card"]["summary"], latest, self.spoken_for):
                     self.card_skipped("superseded", latest, [ln])
-                elif lane_cards.said_already(ln["card"]["summary"], said):
+                elif not self.speak_mode and lane_cards.said_already(ln["card"]["summary"], said):
                     self.card_skipped("already_said", latest, [ln])
                 else:
                     fresh.append(ln)
                     said.append(ln["card"]["summary"])
-            text = await self.card_text(fresh)
-            if self.closed or latest != getattr(self, "latest_did", None):
+            mode = self.speak_mode
+            if mode:
+                verified = [(ln, summary) for ln in fresh if (summary := await self.card_summary(latest, ln, "card"))]
+                text = " ".join(lane_cards.speak_line(ln, summary) for ln, summary in verified)
+                spoken = [ln for ln, _ in verified]
+            else:
+                text = await self.card_text(fresh)
+                spoken = fresh[:lane_cards.MAX_LANES]
+            if (self.closed or latest != getattr(self, "latest_did", None) or self.readback_did
+                    or mode != self.speak_mode or not self.card_floor_free(time.monotonic())):
                 continue
             pending = []
             if not text:
                 continue
-            self.counts["lane_cards_spoken"] += 1
-            self.trace("lanes.card_spoken", did=latest, lanes=[ln["id"] for ln in fresh],
-                       models=[ln.get("model") for ln in fresh], held_s=round(held, 1), text=text[:500])
+            self.cards_read.update(ln["id"] for ln in spoken)
+            self.counts["lane_cards_spoken"] += len(spoken)
+            self.trace("lanes.card_spoken", did=latest, lanes=[ln["id"] for ln in spoken],
+                       models=[ln.get("model") for ln in spoken], held_s=round(held, 1), text=text[:500])
             self.speak_for(latest, text, lane=True)
         self.card_watch = None
 
@@ -2735,7 +3506,7 @@ class Call:
 
     async def relay_turn_for(self, request, wait=2.0):
         """The relay's latest final, once it is THIS request. delegation.created can beat the user's turn.done,
-        and the previous turn's lane answer ("Hey Kevin! Not much...") was spoken for a new question (11-16)."""
+        and the previous turn's lane answer ("Hey there! Not much...") was spoken for a new question (11-16)."""
         deadline = time.monotonic() + wait
         while True:
             turn = self.relay.turn
@@ -2765,13 +3536,13 @@ class Call:
 
     def say_first(self, did, text, lane=True):
         """Speak one instant answer per question; a second instant lane (relay vs Haiku/Groq) stays silent."""
-        if not text or NOISE.match(text) or self.closed or getattr(self, "latest_did", did) != did:
+        if lane or not text or NOISE.match(text) or self.closed or getattr(self, "latest_did", did) != did:
             return False
         said = self.__dict__.setdefault("first_said", {})
         if did in said:
             return False
         said[did] = text
-        self.speak_for(did, text, lane=lane)
+        self.speak_for(did, text)
         return True
 
     async def ttft_lane(self, did, request):
@@ -2782,13 +3553,14 @@ class Call:
             self.trace("delegation.sessions", did=did, n=len(facts.splitlines()))
         ask = request + (f"\n\nLive Hermes sessions right now (newest first):\n{facts}\nSummarize the top few in at most "
                          "three short spoken sentences, most important first." if facts else "")
-        # 11-25: the fast lane answered "I can't see your screen" about Kevin's own TV and lost the thread of the
+        # 11-25: the fast lane answered "I can't see your screen" about the owner's own TV and lost the thread of the
         # call: give it what the TV shows now and the call's last turns with every question.
         tv = await asyncio.to_thread(tv_screen)
-        said = "\n".join(f"{'Kevin' if role == 'user' else 'Voice'}: {' '.join(text.split())[:300]}"
+        said = "\n".join(f"{owner_identity.LABEL if role == 'user' else 'Voice'}: {' '.join(text.split())[:300]}"
                          for role, text in list(self.protocol.exchanges)[-6:])
-        ask = (f"Said on this call so far:\n{said}\n\n" if said else "") + (f"{tv}\n\n" if tv else "") + \
-            f"Kevin now asks: {ask}"
+        env = Call.environment_text(self)  # per question, in the user turn: the warm Haiku's system prompt never changes
+        ask = (f"{env}\n\n" if env else "") + (f"Said on this call so far:\n{said}\n\n" if said else "") + \
+            (f"{tv}\n\n" if tv else "") + f"{owner_identity.LABEL} now asks: {ask}"
         text = ""
         if self.haiku:
             began = time.monotonic()
@@ -2799,7 +3571,7 @@ class Call:
                 self.trace("delegation.haiku_fast_failed", did=did, error=type(exc).__name__)
         if not text or NOISE.match(text):
             began = time.monotonic()
-            text = await self.groq(FAST_SYSTEM.format(who="Qwen on Groq") + "\n\n" + self.context_text[-6000:], ask,
+            text = await self.groq(owner_identity.fill(FAST_SYSTEM.format(who="Qwen on Groq")) + "\n\n" + self.context_text[-6000:], ask,
                                    200 if facts else 120)
             self.trace("delegation.ttft", did=did, s=round(time.monotonic() - began, 3), text=text[:500])
         if self.say_first(did, text):
@@ -2807,7 +3579,7 @@ class Call:
 
     async def run_fable_lanes(self, did, request):
         """Start the Haiku+Fable lanes here: the chat's plugin hook does not fire for dashboard turns."""
-        root = Path.home() / ".hermes" / "profiles" / (self.profile or "clean") / "cache" / "fast-lane"
+        root = profile_home(self.profile) / "cache" / "fast-lane"
         if not (root / "fable-on").exists():
             return
         try:
@@ -2824,8 +3596,8 @@ class Call:
 
     async def fable_lanes(self, did, since, request=""):
         """Collect this question's helper lanes silently, then speak ONE merged update. Speaking each lane
-        made a 22 s monologue (11-16 call); Kevin wants the most important fact first and little else."""
-        root = Path.home() / ".hermes" / "profiles" / (self.profile or "clean") / "cache" / "fast-lane" / "fable"
+        made a 22 s monologue (11-16 call); the owner wants the most important fact first and little else."""
+        root = profile_home(self.profile) / "cache" / "fast-lane" / "fable"
         heard, answers, first = set(), [], None
         want = self.__dict__.get("lane_n", {}).get(did, 5)
         while not self.closed and getattr(self, "latest_did", did) == did:
@@ -2859,9 +3631,9 @@ class Call:
         before = self.__dict__.get("first_said", {}).get(did, "")
         found = "\n".join(f"- {name}: {text}" for name, text in answers)
         text = await self.groq(
-            "Merge helper findings into what Kevin hears on a live voice call: at most two short spoken sentences, "
+            owner_identity.fill("Merge helper findings into what the owner hears on a live voice call: at most two short spoken sentences, "
             "the single most important fact first, no lane names, no plumbing. If the findings add nothing to what "
-            "he already heard, reply exactly SKIP.",
+            "he already heard, reply exactly SKIP."),
             f"He asked: {request}\nAlready said: {before or '(nothing)'}\nFindings:\n{found}", 160)
         return text or answers[0][1][:280]
 
@@ -2905,21 +3677,79 @@ class Call:
             self.trace("delegation.dequeued", did=did, waited_s=round(time.monotonic() - self.told_queued[did], 3))
 
     async def anchor_chat(self):
-        """The chat a background agent runs beside when the call matched none: the profile's newest chat. 112025
-        (11-27): chat.resolved "" sent three requests to cold CLI runs and none answered before hang-up."""
+        """The chat a background agent runs beside when the call matched none (112025, 11-27: chat.resolved "" sent
+        three requests to cold CLI runs and none answered before hang-up). Not the newest-started chat: on 11-28 that
+        was a 22-message side chat and the call's memory was 170 chars. chat_continuity.anchor_chat: the pin file,
+        else the chat the owner typed in most recently in the last 6 h, weighted by size."""
         if not (CHAT_CONTINUITY and self.token):
             return ""
         if "anchor" not in self.__dict__:
-            self.anchor = await asyncio.to_thread(chat_continuity.newest_chat, self.profile)
-            self.trace("chat.anchor", chat=self.anchor)
+            self.anchor, why = await asyncio.to_thread(chat_continuity.anchor_chat, self.profile)
+            self.trace("chat.anchor", chat=self.anchor, why=why)
         return self.anchor
+
+    async def note_chat_start(self):
+        """Tell the chat this call is bound to (the one its requests land in: the matched chat, else the anchor)
+        that a call started (chat_notes; the z0live plugin's pre_llm_call hook delivers it at that chat's next
+        turn). No binding or no access to owner features: no note. A reconnect joins the open call."""
+        if not (CHAT_CONTINUITY and self.token and Call.owner_features_allowed(self)) or self.closed:
+            return
+        sid = ""
+        if self.chat_lookup and not self.chat:
+            try:
+                self.chat = await asyncio.wait_for(asyncio.shield(self.chat_lookup), 5)
+            except Exception:  # noqa: BLE001 - no matched chat; the anchor may still bind the call
+                self.chat = ""
+        try:
+            sid = self.chat or await self.anchor_chat()
+            if not sid:
+                self.trace("chat.note", phase="start", skipped="no_binding")
+                return
+            routed = "topics" if topic_sessions.ENABLED and not CHAT_TURNS else "chat"
+            got = await asyncio.to_thread(chat_notes.call_started, self.profile, sid, self.id, self.engine,
+                                          requests_here=routed == "chat")
+        except Exception as exc:  # noqa: BLE001 - a note must never break a call
+            self.trace("chat.note", phase="start", chat=sid, error=type(exc).__name__)
+            return
+        if got:
+            self.noted_chat = sid
+        self.trace("chat.note", phase="start", chat=sid, joined=bool(got.get("joined")), written=bool(got))
+
+    async def note_chat_end(self, reason):
+        """The call ended: a facts-only summary file and the end record for the chat noted at start (once; a
+        reconnect's other leg still open keeps the call live). Calls whose start was never noted write nothing."""
+        sid = self.__dict__.get("noted_chat")
+        if not sid:
+            return
+        seconds = round(time.monotonic() - self.created, 1)
+        requests = sum(1 for path in self.hermes_path.values() if path != "host")
+        lines = [f"# z0live call {self.id}", "",
+                 f"- engine: {chat_notes.engine_name(self.engine)}",
+                 f"- started: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time() - seconds))}",
+                 f"- ended: {time.strftime('%Y-%m-%d %H:%M:%S')} ({reason})",
+                 f"- length: {seconds} s",
+                 f"- requests sent to Hermes: {len(self.hermes_path)} ({requests} to this chat or beside it)",
+                 f"- failed requests: {self.counts.get('host_delegation_failed', 0)}",
+                 f"- trace: {getattr(self.trace, 'path', '')}"]
+        try:
+            summary = await asyncio.to_thread(chat_notes.write_summary, self.profile, self.id, lines)
+            ended = await asyncio.to_thread(chat_notes.call_ended, self.profile, sid, self.id, reason=reason,
+                                            requests=requests, summary=summary)
+        except Exception as exc:  # noqa: BLE001 - a note must never break a close
+            self.trace("chat.note", phase="end", chat=sid, error=type(exc).__name__)
+            return
+        self.trace("chat.note", phase="end", chat=sid, ended=ended)
 
     async def ask_chat_slot(self, did, request, sid=None):
         """One admitted request on the chat path: a background agent beside the chat (the fast path: 35k tokens a
         call against the chat's 489k on 11-27), or the chat's own turn when the dashboard says no turn runs in it
         (CHAT_TURNS, or the background run was refused before it began). Never folded into a running turn: 114034's
-        request joined a turn Kevin had going, got no line of its own and was silent for 184 s."""
+        request joined a turn the owner had going, got no line of its own and was silent for 184 s."""
         sid = sid or self.chat
+        if topic_sessions.ENABLED and not CHAT_TURNS:
+            answer = await self.ask_topic(did, request, sid)
+            if answer is not None:
+                return answer
         if not CHAT_TURNS:
             try:
                 return await self.ask_background(did, request, sid)
@@ -2950,6 +3780,80 @@ class Call:
                 self.trace("delegation.fold_rerun", did=did, chat=sid)
         return await self.ask_background(did, request, sid)
 
+    async def ask_topic(self, did, request, sid):
+        """The request as a turn of its project group's chat (topic_sessions): the chat holds the group's earlier
+        requests and answers, so a follow-up starts warm and the call leaves one chat per project, not one session
+        per request. None when it did not start there (the group's chat is DEPTH deep, or the dashboard refused before
+        the submit): the caller runs the request beside the chat as before. Never a second run once submitted."""
+        group, why = self.topics.route(request)
+        if not self.topics.admit(group.key):
+            self.counts["topic_overflow"] += 1
+            self.trace("delegation.topic_overflow", did=did, group=group.key, depth=topic_sessions.DEPTH)
+            return None
+        self.hermes_path[did] = "topic"
+        primed = group.key in self.topic_primed
+        self.topic_primed.add(group.key)
+
+        def compose(created: bool) -> str:
+            told = self.__dict__.setdefault("env_told", {})
+            key = self.__dict__.get("env_key", "")
+            if created or not primed:  # these carry the block (host_context): the group's chat knows this one
+                told[group.key] = key
+            if created:  # a new chat starts empty: the anchored chat's memory and the call's brief, once
+                memory = chat_continuity.chat_memory(self.profile, sid)
+                self.trace("delegation.memory", did=did, chat=sid, chars=len(memory))
+                return stream_rule + self.side_request(request, memory, sid, did)
+            if not primed:  # first request of this call in a chat that already knows the project
+                context = self.host_context(did)
+                return stream_rule + ((context + "\n\nRequest: " + request) if context else request)
+            said = "\n".join(f"{'Caller' if role == 'user' else 'Voice'}: {' '.join(text.split())[:400]}"
+                             for role, text in list(self.protocol.exchanges)[-4:])
+            led = self.ledger_brief(did)
+            # A follow-up repeats the environment only when it changed since this chat last saw it: the chat keeps
+            # one copy per change, not one per request.
+            env = Call.environment_text(self) if told.get(group.key) != key else ""
+            if env:
+                told[group.key] = key
+            return (stream_rule + f"the owner asked this on the same live voice call; answer in a few short spoken sentences."
+                    + (f"\n\n{env}" if env else "")
+                    + (f"\n\nSaid on the call since:\n{said}" if said else "") + (f"\n\n{led}" if led else "")
+                    + f"\n\nRequest: {request}")
+
+        action = request_kind(request) == "action"
+        stream_rule = ("For the voice call, do not announce that you are checking. Only after checking the evidence, "
+                       "start the final answer with FINDING: followed by one complete verified sentence, then a space. "
+                       "If you revise an earlier spoken fact, start with correction: and state the verified fact once. "
+                       "Do not stack apologies.\n\n")
+        partial = ""
+
+        async def delta(text):
+            nonlocal partial
+            if not isinstance(text, str):
+                partial = ""
+            elif len(partial) < 512 and did not in self.findings:
+                partial += text[:512]
+                await self.offer_finding(did, partial, action=action)
+
+        try:
+            answer, chat, created = await asyncio.wait_for(topic_sessions.ask_topic(
+                self.manager.http, chat_continuity.WS, self.token, self.profile, group, compose,
+                known=self.topics.chats.get(group.key, ""),
+                on_submit=lambda chat, created, status: self.trace(
+                    "delegation.topic", did=did, group=group.key, why=why, chat=chat, created=created,
+                    status=status), on_delta=delta), DELEGATION_TIMEOUT_SECONDS)
+        except topic_sessions.NotStarted as exc:
+            self.counts["topic_refused"] += 1
+            self.trace("delegation.topic_refused", did=did, group=group.key, detail=str(exc)[:200])
+            if not primed:
+                self.topic_primed.discard(group.key)
+            return None
+        finally:
+            self.topics.release(group.key)
+        self.topics.chats[group.key] = chat
+        self.counts["topic_turns"] += 1
+        self.counts["topic_chats_created"] += int(created)
+        return answer
+
     async def ask_background(self, did, request, sid):
         self.hermes_path[did] = "background"
         # A read-only indexed read, 0.4 ms on tek's 265k-message store (11-27); inline, so the replay clock never
@@ -2978,21 +3882,24 @@ class Call:
                      f"wrote). With no proof line, say what you could not start and why.")
         return text
 
-    def host_context(self, did=None, ledger: bool = True) -> str:
+    def host_context(self, did=None, ledger: bool = True, chat_snapshot: bool = True) -> str:
         """What a Hermes that starts without the call's chat needs to place a request: the chat the call opened from
         and the call's recent words. Tek's Hermes got only the words to it, so "the glass crash in PR 28" was looked
         up in the wrong repo (11-22 film call, take 7)."""
         led = self.ledger_brief(did) if ledger else ""
-        if not (self.context_text or self.call_note):
-            return led
+        cross = self.__dict__.get("cross_brief") or ""
+        env = Call.environment_text(self)  # the request's own text (a user turn), so the chat's cached prefix is untouched
+        if not (self.context_text or self.call_note or cross):
+            return "\n\n".join(x for x in (env, led) if x)
         # The written brief the primary voice opened with (without its voice-only framing): it can name what the
         # chat's lines do not ("PR 28" is kvnloo/hermes-android#28). Without one, the primary's brief is a digest of
         # the same chat lines, which follow in full.
         note = f"\n\nBrief for this call:\n{self.call_note}" if self.call_note else ""
-        chat = f"\n\n{self.context_text[-6000:]}" if self.context_text else ""
+        chat = f"\n\n{self.context_text[-6000:]}" if self.context_text and chat_snapshot else ""
+        chat += f"\n\n{cross}" if cross else ""
         said = "\n".join(f"{'Caller' if role == 'user' else 'Voice'}: {' '.join(text.split())[:400]}"
                          for role, text in list(self.protocol.exchanges)[-6:])
-        return (f"{CALL_CONTEXT}{note}{chat}"
+        return (f"{CALL_CONTEXT}{note}{chat}" + (f"\n\n{env}" if env else "")
                 + (f"\n\nSaid on the call so far:\n{said}" if said else "")
                 + (f"\n\n{led}" if led else ""))
 
@@ -3006,19 +3913,23 @@ class Call:
         chat_continuity.chat_memory), the call's brief, the chat it opened from and the call's recent words with the
         request (host_context), or at least the call's recent words. The call's request ledger (earlier answers,
         promises, proof) comes last, next to the request: the call's memory of its own work."""
-        context = self.host_context(did, ledger=False)
+        # With fresh chat memory (read now, timestamped), drop host_context's chat snapshot: it was copied when the call
+        # opened and is minutes to an hour stale on a long call (11-28 13:55). The call's own recent words stay.
+        context = self.host_context(did, ledger=False, chat_snapshot=not memory)
         led = self.ledger_brief(did)
         if memory:
             look = (f" For anything older or not covered here, search that chat first (session_search with "
                     f"session_id={sid}) before answering; never say you lack context." if sid else "")
-            context = (f"You are answering beside Kevin's main chat with his agent; you share its work and "
+            context = (owner_identity.fill("You are answering beside the owner's main chat with his agent;") + f" you share its work and "
                        f"history.{look}\n\n{memory}" + (f"\n\n{context}" if context else ""))
         if context:
             return context + (f"\n\n{led}" if led else "") + "\n\nRequest: " + request
-        said = "\n".join(f"{'Kevin' if role == 'user' else 'Voice'}: {text[:400]}"
+        said = "\n".join(f"{owner_identity.LABEL if role == 'user' else 'Voice'}: {text[:400]}"
                          for role, text in list(self.protocol.exchanges)[-6:])
-        return (f"Kevin asked this on a live voice call. Answer it on its own, in a few short spoken sentences."
-                f"\n\nRecent call:\n{said or '(none)'}" + (f"\n\n{led}" if led else "") + f"\n\nRequest: {request}")
+        env = Call.environment_text(self)
+        return (owner_identity.fill("The owner asked this on a live voice call.") + f" Answer it on its own, in a few short spoken sentences."
+                + (f"\n\n{env}" if env else "")
+                + f"\n\nRecent call:\n{said or '(none)'}" + (f"\n\n{led}" if led else "") + f"\n\nRequest: {request}")
 
     async def sleep(self, seconds):  # the replay runs this on its own clock
         await asyncio.sleep(seconds)
@@ -3034,7 +3945,7 @@ class Call:
         return not job.done() and not self.closed
 
     def floor_busy(self):
-        """Kevin is talking, the voice is mid-reply or was just handed a line: the lane cards' gate (card_floor_free).
+        """The owner is talking, the voice is mid-reply or was just handed a line: the lane cards' gate (card_floor_free).
         The duplex floor queues a status line itself (lane=True)."""
         return not self.duplex and not self.card_floor_free(time.monotonic())
 
@@ -3078,7 +3989,7 @@ class Call:
         return began + DELEGATION_TIMEOUT_SECONDS
 
     async def status_marks(self, did, job, began):
-        marks = [(RECEIPT_SECONDS, "receipt"), (UNPROVEN_SECONDS, "unproven")]
+        marks = [(UNPROVEN_SECONDS, "unproven")]
         for mark, kind in marks:
             if not await self.until(job, began + mark):
                 return
@@ -3110,7 +4021,7 @@ class Call:
                       and "running" in (self.host_slots.state(d), self.chat_slots.state(d))]
             text = UNPROVEN if kind == "unproven" else RECEIPT
             if kind == "receipt":
-                for d in others:  # this line told Kevin they run too: no receipt line of their own
+                for d in others:  # this line told the owner they run too: no receipt line of their own
                     self.status_covered.setdefault(d, set()).add("receipt")
             self.stamp_status(now)
             self.counts["receipts" if kind == "receipt" else f"status_{kind}"] += 1
@@ -3172,8 +4083,8 @@ class Call:
         trace = guest.trace if guest else self.trace
         try:
             candidate.attach(self.subscribe_mic())
-            await start_subscription(self.manager.http, candidate.peer, guest.persona if guest else PERSONA,
-                                     guest.config.voice if guest else "sol", trace)
+            await start_subscription(self.manager.http, candidate.peer, guest.persona if guest else self.voice_persona(),
+                                     guest.config.voice if guest else GPT_VOICE, trace, leg=source)
             await candidate.ready.wait()
             # Prefer a quiet boundary. A job that outlasts the deadline can still enqueue its answer.
             while time.monotonic() < deadline - 2 and not owner.closed and (
@@ -3185,12 +4096,18 @@ class Call:
             if (self.closed or owner.closed or not candidate.output or candidate.output.readyState != "live"
                     or candidate.peer.connectionState != "connected" or candidate.channel.readyState != "open"):
                 raise RuntimeError("Replacement voice transport disconnected")
-            recent = "\n".join(f"{role}: {' '.join(text.split())[:400]}" for role, text in protocol.exchanges)
-            summary = ("Continuing the same call. This is a recap, not a new request. Stay silent until Kevin "
-                       "speaks again; do not repeat prior actions or answers.\n" + recent)
+            grok = self.guest if not guest and isinstance(self.guest, guest_voice.GuestVoice) else None
+            recent = self.call_recap(protocol)
+            summary = (owner_identity.fill("Continuing the same call. This is a recap, not a new request. Stay silent until the owner "
+                       "speaks again; do not repeat prior actions or answers.\n") + recent)
+            if grok:
+                summary = self.guest_context()
             opening = self.brief_events(guest.persona) if guest else self.opening_context
             if not guest and duplex and duplex.floor.available:
                 opening = opening + self.brief_events(duplex.config.primary_note)
+            env = Call.environment_text(self)
+            if env:  # the opening's block is as old as the call: the renewed session gets the newest one
+                opening = opening + self.brief_events("Live environment update. " + env)
             for event in opening + self.brief_events(summary):
                 candidate.channel.send(json.dumps(event))
                 if not guest:
@@ -3214,6 +4131,8 @@ class Call:
                 self.flush(self.provider_dc, self.to_provider)
             if duplex:
                 duplex.transport_replaced(source)
+            if grok:
+                grok.share(summary, "renewal")
             trace("renewed" if guest else "call.renewed", seconds=round(time.monotonic() - self.created, 3),
                   recap_turns=len(protocol.exchanges), mobile=self.mobile.connectionState)
         finally:
@@ -3229,11 +4148,14 @@ class Call:
         await self.close("duration_limit")
 
     async def maybe_handoff(self, reason):
-        """Kevin left the call screen: hand the conversation to z0live on the phone (opt-out: HERMES_VOICE_HANDOFF=off)."""
+        """The owner left the call screen: hand the conversation to z0live on the phone (opt-out: HERMES_VOICE_HANDOFF=off)."""
         how = handoff.mode()
         if how == "off" or reason not in handoff.PHONE_CLOSES or not self.protocol.exchanges:
             return
-        serial = os.environ.get("HERMES_VOICE_PHONE", "192.168.1.2:40059")
+        serial = os.environ.get("HERMES_VOICE_PHONE", "").strip()
+        if not serial:
+            self.trace("handoff.skipped", reason="HERMES_VOICE_PHONE not configured", mode=how)
+            return
         try:
             front = await asyncio.to_thread(handoff.foreground, serial)  # traced only
             if not handoff.decide(reason, front, how):
@@ -3258,6 +4180,9 @@ class Call:
         for task in list(self.tasks):
             if task is not current:
                 task.cancel()
+        for jb in self.uplink_jitter:
+            jb.close()
+            self.trace("uplink.jitter_summary", counts=dict(jb.counts))
         await asyncio.gather(self.mobile.close(), self.subscription.close(), *([self.leg.close()] if self.leg else []),
                              *(voice.close() for voice in {self.guest, self.duplex} if voice), return_exceptions=True)
         if self.relay:
@@ -3268,6 +4193,7 @@ class Call:
                                     "seconds": round(time.monotonic() - self.created, 1),
                                     "counts": dict(self.counts)})
         await self.maybe_handoff(reason)
+        await self.note_chat_end(reason)
         self.trace("call.closed", reason=reason, seconds=round(time.monotonic() - self.created, 1),
                    counts=dict(self.counts))
         self.trace.close()
@@ -3338,6 +4264,7 @@ async def session(request):
     except (ValueError, AttributeError):
         raise web.HTTPBadRequest(text="A valid SDP offer is required") from None
     call = Call(manager, profile_name(request.headers.get("X-Hermes-Profile") or request.query.get("profile")))
+    call.client = live_env.client_surface(request.headers, data)  # phone/desktop only from what the client sent
     auth = request.headers.get("Authorization", "")
     call.token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
     manager.calls[call.id] = call

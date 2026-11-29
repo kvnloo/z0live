@@ -3,7 +3,7 @@ version: "0.2.0"
 manifest_version: 1
 kind: standalone
 description: "Hermes tools for a separately installed z0live voice stack: inspect status, change the engine and model tiers, edit the desktop helper-lane board, or send stock progress lines to a live call. The stack can send audio and context to hosted providers and retain transcripts locally. See the README privacy disclosure."
-author: "Kevin Rajan"
+author: "kvnloo"
 license: GPL-3.0-only
 homepage: "https://github.com/kvnloo/z0live"
 tags: ["voice", "realtime", "gpt-live", "grok", "lanes", "z0live"]
@@ -20,4 +20,4 @@ config_schema:
   device_token_file: {type: str, default: "~/.config/z0live/hermes-mobile-relay.token", label: "Device token file", description: "Private paired-device token z0live_globe uses when the Z0LIVE_TOKEN secret is unset"}
   lane_url: {type: str, default: "http://127.0.0.1:8646", label: "Lane server", description: "HTTP URL on 127.0.0.1 or [::1] for the lane server's /health probe"}
 provides_tools: ["z0live_status", "z0live_configure", "z0live_lanes", "z0live_job", "z0live_ask", "z0live_say", "z0live_globe"]
-provides_hooks: []
+provides_hooks: ["pre_llm_call"]  # the chat a voice call is bound to hears when the call starts and ends

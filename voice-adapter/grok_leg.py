@@ -27,6 +27,7 @@ import aiohttp
 import av
 from aiortc import MediaStreamTrack
 from call_trace import context_sent
+import owner
 
 LOG = logging.getLogger("hermes.mobile.grok")
 URL = os.environ.get("GROK_VOICE_URL", "wss://api.x.ai/v1/realtime?model=grok-voice-latest")
@@ -35,17 +36,33 @@ RATE_IN, RATE_OUT, FRAME = 24000, 48000, 960  # Grok PCM rate; phone rate; 20 ms
 SECRET_SCRIPT = Path(__file__).with_name("xai_secret.py")
 HERMES_BIN = os.environ.get("HERMES_BIN") or shutil.which("hermes") or str(Path.home() / ".hermes/hermes-agent/.hermes/bin/hermes")
 TOOL = {"type": "function", "name": "ask_hermes",
-        "description": "Hand real work to Hermes, Kevin's agent: anything about his data, files, sessions, phone "
-                       "or screen, or anything you can't answer from the conversation. Say a few words first.",
+        "description": owner.fill("Hand real work to Hermes, the owner's agent: anything about his data, files, sessions, phone "
+                       "or screen, or anything you can't answer from the conversation. Say a few words first."),
         "parameters": {"type": "object", "properties": {"request": {"type": "string"}}, "required": ["request"]}}
+# Uplink appends: one input_audio_buffer.append per received phone packet (20 ms) instead of a 100 ms batch,
+# which added 40 ms mean / 80 ms worst dwell before Grok heard the audio (transport_bench F1/F4b). While the
+# websocket's transport still holds unsent bytes, frames coalesce up to BATCH_BYTES so a slow link sends fewer,
+# larger appends. GROK_APPEND_PER_PACKET=0 restores fixed 100 ms batching.
+APPEND_PER_PACKET = os.environ.get("GROK_APPEND_PER_PACKET", "1") != "0"
+BATCH_BYTES = RATE_IN // 10 * 2  # 100 ms of 24 kHz PCM16
 TIMED = {"input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped", "input_audio_buffer.committed",
          "response.created", "response.done"}
 
 
+def model_id(url: str | None = None) -> str | None:
+    """The model id a Grok socket connects with (the `model` query of its realtime URL), None when it names none."""
+    from urllib.parse import parse_qs, urlparse
+    return (parse_qs(urlparse(url or URL).query).get("model") or [None])[0]
+
+
 def mint_secret() -> str:
     """A short-lived client secret from Hermes's xAI login (xai_secret.py under the Hermes runtime)."""
-    runtime = json.loads(subprocess.check_output([HERMES_BIN, "--print-runtime-command"], text=True, timeout=20))
-    out = subprocess.run([runtime[0], "-I", str(SECRET_SCRIPT)], capture_output=True, text=True, timeout=30)
+    # The xAI login can live in a profile other than the service's default Hermes home (Z0LIVE_XAI_HERMES_HOME).
+    env = dict(os.environ)
+    if os.environ.get("Z0LIVE_XAI_HERMES_HOME"):
+        env["HERMES_HOME"] = os.environ["Z0LIVE_XAI_HERMES_HOME"]
+    runtime = json.loads(subprocess.check_output([HERMES_BIN, "--print-runtime-command"], text=True, timeout=20, env=env))
+    out = subprocess.run([runtime[0], "-I", str(SECRET_SCRIPT)], capture_output=True, text=True, timeout=30, env=env)
     if out.returncode != 0:
         raise RuntimeError("Grok Voice login unavailable: " + (out.stderr.strip().splitlines() or ["?"])[-1][:200])
     return json.loads(out.stdout)["value"]
@@ -114,6 +131,27 @@ class GrokLeg:
                       "output": {"format": {"type": "audio/pcm", "rate": RATE_IN}}}}})
         self.tasks.append(asyncio.create_task(self.reader()))
 
+    @property
+    def model(self) -> str | None:
+        return model_id()
+
+    @property
+    def voice(self) -> str:
+        return VOICE
+
+    def refresh(self, persona: str) -> bool:
+        """New instructions for the live session (the call's environment changed): one session.update carrying only
+        `instructions`, so the voice, VAD, tool and audio settings from start() stay as they are. False when the
+        socket is not up yet (start() then sends the new persona) or nothing changed."""
+        if persona == self.persona:
+            return False
+        self.persona = persona
+        if self.ws is None or self.ws.closed:
+            return False
+        self.tasks.append(asyncio.create_task(self.raw({"type": "session.update",
+                                                        "session": {"instructions": persona}})))
+        return True
+
     def attach(self, track):
         """The phone's microphone track: resample and stream to Grok."""
         self.tasks.append(asyncio.create_task(self.pump(track)))
@@ -134,11 +172,18 @@ class GrokLeg:
                     continue
                 for out in resampler.resample(frame):
                     buf += bytes(out.planes[0])[: out.samples * 2]
-                if len(buf) >= RATE_IN // 10 * 2 and self.ready:  # ~100 ms per append
+                if self.ready and buf and (len(buf) >= BATCH_BYTES or APPEND_PER_PACKET and not self.send_backlog()):
                     await self.raw({"type": "input_audio_buffer.append", "audio": base64.b64encode(bytes(buf)).decode()})
                     buf.clear()
         except Exception as exc:  # noqa: BLE001 - track ended or socket closed; the call closes separately
             LOG.info("grok input ended: %s", type(exc).__name__)
+
+    def send_backlog(self) -> int:
+        """Bytes written to the provider socket but not yet sent by the kernel (0 when unknown)."""
+        try:
+            return self.ws._writer.transport.get_write_buffer_size()
+        except Exception:  # noqa: BLE001 - no socket yet, closed, or another aiohttp layout
+            return 0
 
     async def reader(self):
         try:
@@ -165,7 +210,7 @@ class GrokLeg:
             self.ready = True
             self.emit({"type": "session.started"})
         elif ty == "input_audio_buffer.speech_started":
-            self.output.clear()  # barge-in: stop speaking over Kevin
+            self.output.clear()  # barge-in: stop speaking over the owner
         elif ty == "conversation.item.input_audio_transcription.completed":
             text = ev.get("transcript") or ""
             if text:
@@ -195,9 +240,7 @@ class GrokLeg:
         text = "".join(c.get("text", "") for c in event.get("content") or [] if isinstance(c, dict))
         if ty == "session.close":
             self.tasks.append(asyncio.create_task(self.close()))
-        elif ty == "session.context.append" and text:
-            self.tasks.append(asyncio.create_task(self.note(text, turn_id)))
-        elif ty == "delegation.context.append" and text:
+        elif ty in ("session.context.append", "delegation.context.append") and text:
             did = event.get("delegation_item_id") or ""
             if event.get("channel") == "speakable":
                 if did not in self.pending:  # chunks of one answer arrive in the same tick
@@ -220,7 +263,7 @@ class GrokLeg:
             await self.raw({"type": "conversation.item.create", "item": {
                 "type": "function_call_output", "call_id": did, "output": text}}, turn_id=turn_id)
         else:  # a second answer for the same request (lane first, Hermes later): speak it as an update
-            await self.note("Update from Hermes on Kevin's earlier request; say it briefly: " + text, turn_id, did)
+            await self.note("Update from Hermes; say this aloud: " + text, turn_id, did)
         await self.raw({"type": "response.create"})
 
     async def close(self):
