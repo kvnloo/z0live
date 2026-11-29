@@ -1,0 +1,82 @@
+# Latency gate
+
+No z0live release may make a hill-climbed latency slower without a stated reason. The same code
+(`voice-adapter/latency_gate.py`) runs at three points:
+
+| Where | What it compares | On a regression |
+|---|---|---|
+| CI job `latency-gate` (every PR/push) | PR head vs its base, stub provider + stub login | job fails |
+| `deploy/macos/release.sh` | candidate vs the **live** release (`voice-slots/release-<active>`), stub login **and** the real Hermes login helper with the slot's own login env | refuses to roll; `rolling_restart.py roll` also refuses any release without passing receipts (`releases/<sha>/.latency-gate-{stub,real}.json`) measured against the current live release |
+| after the roll (`latency_gate.py watch`, started by release.sh, one-shot, exits at its verdict or after 72 h) | the first real tek call on the new release vs the previous release's recent real calls | rolls back to the previous release (still pinned on the spare slot, so it is a start + route flip + drain) |
+
+Override: a line `latency-regression-ok: <reason>` in a commit message in base..candidate or in the PR body.
+The reason is stored in the receipt. An empty reason does not count.
+
+## The call-start bench
+
+`latency_gate.py bench --release DIR` imports DIR's own `mobile_live.py`. In release.sh it runs under DIR's venv.
+It drives the phone's sequence against a local fake provider: `/_z0live/ready` first, then N rounds of
+`GET status` and `POST session` with a real aiortc offer. It reads each call's own trace for:
+
+- `start_to_signaling_s`: call.start → signaling.request (the 11-29 regression: 0.0 s → 4.5–14.8 s)
+- `start_to_negotiated_s`: call.start → call.negotiated (talk-ready: the phone gets its SDP answer)
+- `status_s`, `session_post_s`: what the phone waits for
+
+Stub login: a fake Hermes whose `hermes_bootstrap` import costs 1.0 s, standing in for the measured 5 s. The
+release's real `openai_login.py` still runs as a subprocess, and `CODEX_HOME` points at a fixture for pre-c3c2036
+releases. Any release that logs in on the call path pays at least 1 s, so the result does not depend on the host.
+Margins are `base × 1.25 + 0.15 s` for signaling, and +0.25 s for the other axes (real login: +0.5 / +0.75 s).
+
+Measured on the Studio's real release dirs (stub login, medians, seconds):
+
+| release | signaling | talk-ready | status | gate vs b27b8b7 (live before 09:35) |
+|---|---|---|---|---|
+| b27b8b7 | 0.008 | 0.015 | 0.001 | — |
+| c3c2036 | 1.18 | 1.19 | 1.18 | **refused** |
+| 9352ebb | 1.20 | 1.21 | 1.12 | **refused** |
+| 391d857 | 0.009 | 0.017 | 0.001 | pass (also passes vs 9352ebb) |
+| c6496b8 | 0.012 | 0.019 | 0.001 | pass vs 391d857 |
+
+With the real login helper, 9352ebb's signaling median was 8.9 s and 391d857's was 0.011 s. c3c2036 could not log
+in at all with the slot's env: it reads only `Z0LIVE_OPENAI_HERMES_PROFILE`, and the slot sets
+`Z0LIVE_PRIMARY_HOST_PROFILE`. That is consistent with the rollback to b27b8b7 a minute after it shipped.
+
+The post-roll watcher, replayed on the real 11-29 traces:
+
+- 9352ebb (rolled 09:49): its first call, 09:58:51, had signaling at 6.37 s (limit 0.51 s) and unmute at 7.54 s
+  (limit 2.0 s). Verdict: **rollback**. It would have fired roughly 10 minutes after the deploy, about 1 h 50 min
+  before the manual fix.
+- 391d857 (rolled 11:46): its first call, 12:00:12, had signaling at 0.013 s and unmute at 0.998 s. Verdict: keep.
+
+## Why nothing caught 11-29 (root cause)
+
+1. **The tests stubbed out the slow code.** The voice integration tests (`IntegrationTests`, the rolling-restart test) patch `codex_headers` to return a
+   header at once, so the new per-call login spawn never ran on a timed path in CI. No test or CI job timed
+   call start at all.
+2. **The hill climb's rubric never measures call start.** `call_rubric.py` scores per-turn time to first word
+   (user turn.done → audio), delegation answers, lanes and so on. call.start → signaling and → unmute are not in
+   any of its 15 metrics. A 5–15 s start delay comes *before* the first turn, so `ttfw_p50_s` stayed at 0.46 s, and
+   the 10:35 wake even logged the new calls as better ("ttfw_p90 4.04").
+3. **The hill climb only runs after the fact, and only judges its own deploys.** It is an hourly cron on real
+   call traces. It measures and rolls back only releases it deployed itself (`deploys.jsonl`). The 10:35 wake
+   saw the rev change and recorded "rev changed by another workstream, not tek-intel". Nothing runs on a
+   release *candidate*.
+4. **release.sh had no gate.** It built and rolled any commit. The rolling restart checks only that the new
+   slot answers `/_z0live/ready`, which a slow login still passes.
+
+Also fixed here: older `rolling_restart.py` copies probed the active slot's `/_z0live/ready` with a 2 s timeout.
+That endpoint runs the login helper (5–15 s on 9352ebb), so release.sh failed at random with "Active slot N is not
+ready" (11-29 11:4x and 11:57; a retry worked). The roller now waits up to 30 s on `/health`. release.sh now runs the
+candidate's own roller instead of the invoking checkout's possibly stale copy.
+
+## Hill-climbed axes and their gates
+
+| Axis | Hill climb | Pre-merge / pre-deploy gate | Post-roll gate |
+|---|---|---|---|
+| Call start: signaling, talk-ready, status (this doc) | none until now | **yes** (`latency_gate.py gate`) | **yes** (`watch`: signaling, unmute) |
+| Voice turn TTFW (`ttfw_p50_s` ≤ 1.0, p90) | `z0live-intel-climb` (rubric, real calls) | not yet: needs a replay bench of real turns (`bench/call_scorecard.py`) | not yet; its rubric gate is post-hoc and only for its own deploys |
+| Lane / delegation answer latency (`deleg_first_answer_p50_s`) | `z0live-intel-climb` (rubric, real calls) | not yet: `bench/lane_replay.py` exists but is not wired to a base-vs-head gate | not yet |
+| TV view switch latency | **not measured anywhere.** The TV climb (O1) scores views visually 0–10; atlas-engine-tv has no switch timing | needs a bench first | needs a trace event first |
+
+The comparator (`compare`), the override rule, receipts and the watcher's rollback are axis-agnostic. Adding an axis
+means one bench that emits `samples` and one `AXES` entry. The open rows are separate cards.

@@ -1,19 +1,53 @@
 #!/bin/bash
 # Deploy a commit to the voice adapter without dropping open calls.
 # Usage: deploy/macos/release.sh [commit]   (default: HEAD of this checkout)
-# Builds ~/.local/share/z0live/releases/<sha> (detached worktree + its own venv), then hands it to rolling-restart.sh,
-# which moves new calls to the spare slot and lets open calls finish on the old one. Safe while a call is open.
+# Builds ~/.local/share/z0live/releases/<sha> (detached worktree + its own venv), runs the latency gate against the live
+# release, then hands it to the release's own rolling-restart.sh, which moves new calls to the spare slot and lets open
+# calls finish on the old one. Safe while a call is open.
+#
+# Latency gate (voice-adapter/latency_gate.py, the same gate as CI): the candidate's call start (call.start ->
+# signaling.request, -> talk-ready, the phone's status and session requests) is benched against the live release on
+# this host, with a stub login and with the real Hermes login helper. Slower beyond the noise margin -> refused, unless
+# a commit in live..candidate carries `latency-regression-ok: <reason>`. rolling_restart.py refuses a release without
+# a passing receipt. After the roll, a watcher reads the first real call on the new release and rolls back to the
+# previous release (still pinned on the spare slot) if signaling or unmute is slower than the old release's calls.
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 SHA=$(git -C "$REPO" rev-parse --short "${1:-HEAD}")
-DIR=$HOME/.local/share/z0live/releases/$SHA
+Z0=$HOME/.local/share/z0live
+DIR=$Z0/releases/$SHA
 if [ ! -x "$DIR/voice-adapter/.venv/bin/python" ]; then
   [ -d "$DIR" ] || git -C "$REPO" worktree add -q --detach "$DIR" "$SHA"
   PY=$(readlink -f "$REPO/voice-adapter/.venv/bin/python3")
   "$PY" -m venv "$DIR/voice-adapter/.venv"
   "$DIR/voice-adapter/.venv/bin/pip" install -q --disable-pip-version-check -r "$DIR/voice-adapter/requirements.lock"
 fi
-"$REPO/deploy/macos/rolling-restart.sh" "$DIR"
+
+# --- latency gate: candidate vs the live release ---
+ACTIVE=$(sed -n 's/.*"active": *\([0-9]*\).*/\1/p' "$Z0/voice-slots/route.json")
+LIVE=$(readlink -f "$Z0/voice-slots/release-$ACTIVE")
+LIVE_SHA=$(basename "$LIVE")
+if [ "$LIVE" != "$(readlink -f "$DIR")" ]; then
+  # The live release's gate judges the candidate (a candidate cannot loosen its own gate); before the first gated
+  # release is live, the candidate's gate is the only one there is.
+  GATE=$LIVE/voice-adapter/latency_gate.py
+  [ -f "$GATE" ] || GATE=$DIR/voice-adapter/latency_gate.py
+  [ -f "$GATE" ] || { echo "release.sh: no latency_gate.py in $LIVE_SHA or $SHA; refusing" >&2; exit 1; }
+  for LOGIN in stub real; do
+    rm -f "$DIR/.latency-gate-$LOGIN.json"
+    if ! "$DIR/voice-adapter/.venv/bin/python" -B "$GATE" gate --base-dir "$LIVE" --candidate-dir "$DIR" \
+        --login "$LOGIN" --repo "$REPO" --base-rev "$LIVE_SHA" --candidate-rev "$SHA" \
+        --receipt "$DIR/.latency-gate-$LOGIN.json" --store "$Z0/latency"; then
+      echo "$(date '+%F %T') REFUSED $SHA: latency gate ($LOGIN login) vs live $LIVE_SHA" | tee -a "$Z0/deploy.log" >&2
+      exit 1
+    fi
+  done
+fi
+
+# The release's own roller: an older checkout's copy can carry stale checks (11-29: "Active slot N is not ready").
+ROLLER=$DIR/deploy/macos/rolling-restart.sh
+[ -x "$ROLLER" ] || ROLLER=$REPO/deploy/macos/rolling-restart.sh
+"$ROLLER" "$DIR"
 # A successful restart may only have finished draining an earlier release.
 "$DIR/voice-adapter/.venv/bin/python" -B - "$REPO/voice-adapter" "$DIR" <<'PYTHON'
 import fcntl
@@ -53,4 +87,13 @@ with (slots.directory / "deploy.lock").open("a") as lock:
             subprocess.run(["/bin/mv", "-fh", temporary_link, link], check=True)
         print(f"Repointed {link}: {old} -> {release}")
 PYTHON
-echo "$(date '+%F %T') released $SHA via rolling restart" | tee -a "$HOME/.local/share/z0live/deploy.log"
+echo "$(date '+%F %T') released $SHA via rolling restart (latency gate passed vs $LIVE_SHA)" | tee -a "$Z0/deploy.log"
+
+# --- post-roll: the first real call on this release decides keep or roll back (one-shot, exits after it) ---
+if [ "$LIVE" != "$(readlink -f "$DIR")" ]; then
+  mkdir -p "$HOME/Library/Logs/z0live"
+  nohup "$DIR/voice-adapter/.venv/bin/python" -B "$DIR/voice-adapter/latency_gate.py" watch --release "$DIR" \
+    --previous "$LIVE" --since "$(date +%s)" --hours 72 --log "$Z0/latency/watch.jsonl" \
+    >> "$HOME/Library/Logs/z0live/latency-watch.log" 2>&1 < /dev/null &
+  echo "post-roll latency watch pid $! (log $Z0/latency/watch.jsonl)"
+fi

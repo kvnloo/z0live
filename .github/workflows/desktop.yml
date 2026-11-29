@@ -32,6 +32,35 @@ jobs:
           cache-dependency-path: voice-adapter/requirements.lock
       - run: python -m pip install -r requirements.lock numpy==2.5.5
       - run: Z0LIVE_DESKTOP="$GITHUB_WORKSPACE/desktop" env -u PYTHONPATH python -m unittest discover -p 'test_*.py'
+  latency-gate:
+    # The release.sh gate, PR head against its base: call.start -> signaling.request / talk-ready and the phone's
+    # status/session requests may not get slower without a `latency-regression-ok: <reason>` line (commit or PR body).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: voice-adapter/requirements.lock
+      - run: python -m pip install -r voice-adapter/requirements.lock numpy==2.5.5
+      - name: Bench base and head, refuse a slower call start
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          base="$BASE_SHA"
+          if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then base=$(git rev-parse HEAD^1); fi
+          git worktree add -q --detach "$RUNNER_TEMP/base" "$base"
+          printf '%s\n' "$PR_BODY" > "$RUNNER_TEMP/pr-body.md"
+          # The base's gate judges the head when it has one, so a PR cannot loosen the gate it is judged by.
+          gate="$RUNNER_TEMP/base/voice-adapter/latency_gate.py"
+          [ -f "$gate" ] || gate=voice-adapter/latency_gate.py
+          env -u PYTHONPATH python -B "$gate" gate --base-dir "$RUNNER_TEMP/base" --candidate-dir "$GITHUB_WORKSPACE" \
+            --login stub --calls 5 --rounds 2 --repo . --base-rev "$base" --candidate-rev HEAD \
+            --override-text "$RUNNER_TEMP/pr-body.md" --receipt "$RUNNER_TEMP/latency-gate.json"
   plugin-validate:
     runs-on: ubuntu-latest
     steps:
