@@ -22,3 +22,16 @@ export default {
 ```
 
 When an upstream app moves a button, the fix is a few lines here. Prefer `getByRole`/`getByLabel` over CSS.
+
+## Google Meet
+
+Meet opens an unsigned browser session and introduces itself as `z0`. Set
+`Z0LIVE_PASSTHRU_NAME` to change the guest name. In rooms that require admission, the leg
+clicks **Ask to join** and waits for an in-call control before marking the leg joined.
+`Z0LIVE_MEET_ADMIT_TIMEOUT_SECONDS` sets that wait (default `180`, range `1`–`900`).
+The host must allow unsigned guests and, where required, allow knocking and admit `z0`.
+A refusal does not trigger an account fallback.
+
+Signed-in Meet is opt-in: set `Z0LIVE_MEET_SIGNED_IN=1` and point
+`Z0LIVE_PASSTHRU_STATE` at a private Playwright storage-state file for the intended account.
+That account's Google display name and avatar will be visible. Never commit a storage-state file.

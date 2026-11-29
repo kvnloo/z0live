@@ -22,7 +22,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 import time
 import wave
 from pathlib import Path
@@ -157,12 +156,15 @@ async def main() -> int:
     ap.add_argument("--phrase", default="Hello from z zero. The orange kite lands at seven.")
     ap.add_argument("--host-phrase", default="blue heron flies at noon", help="words the host's fake mic says")
     ap.add_argument("--cdp", default=os.environ.get("Z0_MEET_HOST_CDP", "http://127.0.0.1:19377"))
-    ap.add_argument("--identity", choices=["host", "guest", "env"], default="host",
-                    help="z0's Google identity: host = the host browser's own account (joins with 'Join here too'), "
-                         "guest = anonymous 'Ask to join' (Meet refuses automated guests as of Nov 2026), "
-                         "env = Z0LIVE_PASSTHRU_STATE as already set")
+    ap.add_argument("--identity", choices=["guest", "env"], default="guest",
+                    help="guest = no Google account; env = explicitly configured signed-in Meet identity")
     args = ap.parse_args()
-    state: Path | None = None
+    if args.identity == "guest":
+        os.environ.pop("Z0LIVE_MEET_SIGNED_IN", None)
+        os.environ.pop("Z0LIVE_PASSTHRU_STATE", None)
+        os.environ["Z0LIVE_PASSTHRU_NAME"] = "z0"
+    elif os.environ.get("Z0LIVE_MEET_SIGNED_IN") != "1" or not os.environ.get("Z0LIVE_PASSTHRU_STATE"):
+        ap.error("--identity env requires Z0LIVE_MEET_SIGNED_IN=1 and a private Z0LIVE_PASSTHRU_STATE")
     os.environ["Z0LIVE_PASSTHRU_DEBUG"] = "1"   # lets z0_rtp() read the meeting page's WebRTC stats
     out = Path(args.out).resolve(); out.mkdir(parents=True, exist_ok=True)
     logf = (out / "events.jsonl").open("w")
@@ -186,17 +188,16 @@ async def main() -> int:
         assert link, f"host could not create a meeting: {ev}"
         res["created_at"] = ev["t"]
         res["identity"] = args.identity
-        if args.identity == "host":
-            state = Path(tempfile.mkdtemp(prefix="z0meet-")) / "state.json"
-            ev = await host.cmd("state", "state", 30, path=str(state))
-            os.environ["Z0LIVE_PASSTHRU_STATE"] = str(state)
-        elif args.identity == "guest":
-            os.environ.pop("Z0LIVE_PASSTHRU_STATE", None)
         await p.start(link)
-        ev = await host.cmd("admit", "admitted", 120, secs=100, name="z0")
+        ev = await host.cmd("admit", "admitted", 120, secs=100,
+                            name="z0" if args.identity == "guest" else "")
         res["admitted_at"], res["admit_clicks"], res["z0_in_call"] = ev["t"], ev.get("clicks"), ev.get("present")
         await p.send("shot", path=str(out / "z0_view.png"))
         assert ev.get("present"), "z0 never appeared in the host's call"
+        if args.identity == "guest":
+            assert ev.get("clicks", 0) > 0, "host never admitted a knock"
+            shot = await host.cmd("shot", "shot", 20, path=str(out / "participants.png"))
+            assert shot.get("ev") == "shot", "participant screenshot failed"
         # 1) room -> z0: the host's mic loops a phrase; count what reaches z0's ears.
         for _ in range(100):
             if p.ws is not None:
@@ -246,7 +247,7 @@ async def main() -> int:
         await p.send("shot", path=str(out / "z0_view_end.png"))
         await asyncio.sleep(1.5)
     except Exception as e:  # noqa: BLE001
-        res["error"] = str(e)[:300]
+        res["error"] = redact(str(e))[:300]
         await p.send("shot", path=str(out / "z0_view_fail.png"))
         await asyncio.sleep(1.5)
     finally:
@@ -260,13 +261,12 @@ async def main() -> int:
             except Exception:  # noqa: BLE001
                 host.proc.kill()
         res["room_frames_total"], res["room_dropped"] = p.room.received, p.room.dropped
-        if state is not None:  # the cookie file never outlives the run
-            state.unlink(missing_ok=True); state.parent.rmdir()
+
     stt = bool(os.environ.get("Z0_MEET_STT_PY"))
     phrase_hit = words(args.phrase) & words(res.get("host_transcript", ""))
     res["phrase_words_heard"] = sorted(phrase_hit)
     res["host_phrase_words_heard"] = sorted(words(args.host_phrase) & words(res.get("z0_ears_transcript", "")))
-    res["ok"] = bool(res.get("z0_in_call") and res.get("room_frames_12s", 0) > 300 and res.get("z0_ears_peak", 0) > 900
+    res["ok"] = bool(not res.get("error") and res.get("z0_in_call") and res.get("room_frames_12s", 0) > 300 and res.get("z0_ears_peak", 0) > 900
                      and (res.get("host_record") or {}).get("peak_rms", 0) > 0.01
                      and (not stt or len(phrase_hit) >= 3))
     (out / "result.json").write_text(json.dumps(res, indent=2))

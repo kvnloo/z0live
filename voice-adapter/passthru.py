@@ -25,6 +25,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 import re
 import secrets
 import shutil
@@ -262,8 +263,9 @@ class Passthru:
         self.link = asyncio.get_running_loop().create_future()
         if not ws_url:
             ws_url = await self.serve()
+        default_name = "z0" if urlsplit(url).hostname == "meet.google.com" else "z0 (assistant)"
         cfg = {"url": url, "ws": ws_url + "?call=" + self.call.id, "token": self.token,
-               "name": os.environ.get("Z0LIVE_PASSTHRU_NAME", "z0 (assistant)"),
+               "name": os.environ.get("Z0LIVE_PASSTHRU_NAME", default_name),
                "headless": headless, "share": share, "create": create}
         self.proc = await asyncio.create_subprocess_exec(
             self.node, str(self.script), json.dumps(cfg), stdin=subprocess.PIPE, stdout=subprocess.PIPE,

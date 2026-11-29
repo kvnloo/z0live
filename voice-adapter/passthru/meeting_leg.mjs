@@ -42,9 +42,7 @@ const recipe = cfg.create ? ALL.find(r => r.name === cfg.create) : ALL.find(r =>
 if (!recipe || (cfg.create && !recipe.create)) { say('join.failed', { detail: 'no recipe for ' + (cfg.create || cfg.url) }); process.exit(2); }
 const url = cfg.create ? recipe.home : (recipe.rewrite ? recipe.rewrite(cfg.url) : cfg.url);
 const headless = cfg.headless !== false;
-// Google Meet answers "You can't join this video call" to anything that looks automated: the old
-// headless shell, a "HeadlessChrome" user agent or the --enable-automation flag. Headless runs use
-// the full Chromium build (new headless mode) with those tells removed. Proven by e2e_meet.py.
+// Preserve the existing full Chromium/new-headless launch settings from the Meet test.
 const launchOpts = {
   headless,
   ignoreDefaultArgs: ['--enable-automation'],
@@ -65,14 +63,27 @@ const plainUA = () => {
   const os = process.platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10_15_7' : process.platform === 'win32' ? 'Windows NT 10.0; Win64; x64' : 'X11; Linux x86_64';
   return `Mozilla/5.0 (${os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${browser.version().split('.')[0]}.0.0.0 Safari/537.36`;
 };
+const isMeet = recipe.name === 'google-meet';
+const requestedState = cfg.storageState || process.env.Z0LIVE_PASSTHRU_STATE || undefined;
+if (isMeet) {
+  cfg.meetSignedIn = process.env.Z0LIVE_MEET_SIGNED_IN === '1';
+  const seconds = Number(process.env.Z0LIVE_MEET_ADMIT_TIMEOUT_SECONDS || 180);
+  const error = !Number.isInteger(seconds) || seconds < 1 || seconds > 900
+    ? 'Meet admit timeout must be an integer from 1 to 900 seconds'
+    : cfg.meetSignedIn && !requestedState ? 'Signed-in Meet requires a private storageState' : '';
+  if (error) {
+    say('join.failed', { detail: error });
+    await browser.close(); process.exit(2);
+  }
+  cfg.meetAdmitTimeoutMs = seconds * 1000;
+}
 const context = await browser.newContext({
   viewport: { width: 1280, height: 800 },
   permissions: ['microphone', 'camera'],
   bypassCSP: true,   // the app's CSP would block inject.js's loopback socket to the adapter
   userAgent: cfg.userAgent || (headless ? plainUA() : undefined),
-  // Optional signed-in identity (Playwright storageState JSON, 0600). Google Meet refuses anonymous
-  // automated guests, so z0 joins Meet as a real Google account when this is set.
-  storageState: cfg.storageState || process.env.Z0LIVE_PASSTHRU_STATE || undefined,
+  // For Meet, a stale storage-state setting alone must never select a Google identity.
+  storageState: isMeet && !cfg.meetSignedIn ? undefined : requestedState,
 });
 await context.grantPermissions(['microphone', 'camera'], { origin: new URL(url).origin }).catch(() => {});
 await context.addInitScript({ content: `window.__Z0_PASSTHRU_CFG__ = ${JSON.stringify({ ws: cfg.ws, token: cfg.token, name: cfg.name })};\n` + readFileSync(join(here, 'inject.js'), 'utf8') });
@@ -145,11 +156,12 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
 }).on('close', shutdown);
 
 say('opening', { url: cfg.create ? 'new ' + recipe.name : url, recipe: recipe.name });
+let joined = false;
 try {
   if (cfg.create) { const link = await recipe.create(page, cfg); say('created', { link }); }
   else await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-  await recipe.join(page, cfg); say('joined', { recipe: recipe.name });
+  await recipe.join(page, cfg); joined = true; say('joined', { recipe: recipe.name });
 }
 catch (e) { say('join.failed', { detail: String(e).slice(0, 300) }); }
-if (cfg.share) await share(cfg.share).catch(e => say('share.failed', { detail: String(e).slice(0, 200) }));
+if (cfg.share && (!isMeet || joined)) await share(cfg.share).catch(e => say('share.failed', { detail: String(e).slice(0, 200) }));
 setInterval(async () => say('stats', { stats: await stats() }), 5000);

@@ -59,12 +59,18 @@ async function dismiss() {  // first-run tips ("Got it", "Dismiss") cover the co
 }
 
 async function create() {
-  // A meeting tab left over from an aborted run would still be "in the call"; close those first.
-  for (const p of ctx.pages()) if (/meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}/.test(p.url())) await p.close().catch(() => {});
   page = await ctx.newPage();
   await page.addInitScript({ content: TAP });
-  await page.goto('https://meet.google.com/new', { waitUntil: 'domcontentloaded', timeout: 60000 });
-  await page.waitForURL(/meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}/, { timeout: 60000 });
+  await page.goto('https://meet.google.com/new', { waitUntil: 'domcontentloaded', timeout: 30000 });
+  try {
+    await page.waitForURL(/^https:\/\/meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}(?:[?#]|$)/, { timeout: 18000 });
+  } catch (e) {
+    const host = new URL(page.url()).hostname;
+    if (host === 'accounts.google.com' || host === 'workspace.google.com') {
+      throw new Error(`Host /new redirected to ${host} without creating a meeting; check host sign-in`);
+    }
+    throw e;
+  }
   const link = page.url().replace(/\?.*$/, '');
   // meet.google.com/new usually drops a signed-in host straight into the call; older flows show "Join now".
   const leave = page.getByRole('button', { name: /Leave call/ }).first();
@@ -80,17 +86,16 @@ async function create() {
 // z0 is in when its name shows, or (signed in as the host's own account, same display name) the
 // participant counter reads 2 or more.
 async function present(name) {
-  const txt = await page.innerText('body').catch(() => '');
-  if (name && txt.includes(name)) return true;
   const btns = await page.getByRole('button').allInnerTexts().catch(() => []);
-  return btns.some(b => /^\d+$/.test(b.trim()) && Number(b.trim()) >= 2);
-}
-
-// A signed-in identity for z0: this browser's Google cookies as a Playwright storageState (0600).
-async function state(path) {
-  const cookies = (await ctx.cookies()).filter(c => c.domain.replace(/^\./, '').endsWith('google.com'));
-  writeFileSync(path, JSON.stringify({ cookies, origins: [] }), { mode: 0o600 });
-  say('state', { cookies: cookies.length });
+  if (!name) return btns.some(b => /^\d+$/.test(b.trim()) && Number(b.trim()) >= 2);
+  const inCall = /^In (this )?call$/i;
+  const panel = page.getByText(inCall).filter({ visible: true }).first();
+  const people = page.getByRole('button', { name: /Show everyone|^People(?:\b|$)/i }).filter({ visible: true }).first();
+  if (!await panel.isVisible() && await people.isVisible()) await people.click({ timeout: 2000 }).catch(() => {});
+  if (!await panel.isVisible()) return false;
+  // Meet groups participants in a named list. Never match the lobby or the toast body.
+  const list = page.getByRole('list', { name: inCall });
+  return await list.getByText(name, { exact: true }).filter({ visible: true }).first().isVisible();
 }
 
 async function admit(secs = 90, name = 'z0') {
@@ -98,12 +103,14 @@ async function admit(secs = 90, name = 'z0') {
   while (Date.now() < end) {
     for (const n of [/^Admit( all| \d+ guests?)?$/, /^Admit$/]) {
       const b = page.getByRole('button', { name: n }).first();
-      if (await b.isVisible().catch(() => false)) { await b.click({ timeout: 3000 }).catch(() => {}); clicks++; say('admit.click', { clicks }); }
+      if (await b.isVisible().catch(() => false) && await b.click({ timeout: 3000 }).then(() => true, () => false)) {
+        clicks++; say('admit.click', { clicks });
+      }
     }
     // A collapsed request shows "View" first; open it so the Admit button appears.
     const v = page.getByRole('button', { name: /^View( all)?$/ }).first();
     if (await v.isVisible().catch(() => false)) await v.click({ timeout: 2000 }).catch(() => {});
-    if (await present(name)) { await dismiss(); say('admitted', { clicks, present: true }); return; }
+    if ((!name || clicks > 0) && await present(name)) { say('admitted', { clicks, present: true }); return; }
     await page.waitForTimeout(700);
   }
   say('admitted', { clicks, present: await present(name) });
@@ -151,7 +158,6 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
   try {
     if (m.cmd === 'create') await create();
     else if (m.cmd === 'admit') await admit(m.secs, m.name);
-    else if (m.cmd === 'state') await state(m.path);
     else if (m.cmd === 'rtp') say('rtp', { audio: await page.evaluate(RTP_STATS) });
     else if (m.cmd === 'record') await record(m.secs, m.path);
     else if (m.cmd === 'shot') { await page.screenshot({ path: m.path }); say('shot', { path: m.path }); }
