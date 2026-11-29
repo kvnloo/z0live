@@ -5,11 +5,12 @@
 The separately installed voice adapter and desktop broker have access beyond
 the Hermes plugin's tools:
 
-- The GPT-Live path uses the host's Hermes `openai-codex` login for the profile
-  selected by `Z0LIVE_OPENAI_HERMES_PROFILE` (default: `default`). Hermes owns
-  token refresh; the adapter uses the access token against `chatgpt.com` with
-  `Codex Desktop` client headers. The Codex CLI is only needed for the optional
-  legacy fallback. See [voice adapter credentials](../voice-adapter/README.md#credentials-and-trust).
+- The mobile GPT-Live adapter uses the host's Hermes `openai-codex` login for the
+  profile selected by `Z0LIVE_OPENAI_HERMES_PROFILE` (default: `default`). Hermes
+  owns token refresh; the adapter sends the access token to `chatgpt.com` with
+  `Codex Desktop` client headers. It reads `~/.codex/auth.json` only when the
+  legacy fallback is explicitly enabled. The separate desktop broker still reads
+  the Codex auth file for its own voice routes. See [voice adapter credentials](../voice-adapter/README.md#credentials-and-trust).
 - The stack reads every local Hermes profile's `state.db` in read-only mode to
   discover sessions and gather context. This is not limited to the profile
   that enabled the plugin.
