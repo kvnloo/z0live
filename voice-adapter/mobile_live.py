@@ -621,7 +621,49 @@ def _legacy_codex_login() -> tuple[str, str]:
     return token, account
 
 
-def _hermes_openai_login(profile: str) -> tuple[str, str]:
+# The login helper is a fresh Hermes Python (hermes_bootstrap alone imports for 5-15 s on a busy host), so a call
+# that spawned it paid that before the first signaling request (traces 11-29: call.start -> signaling.request 4.5-14.8 s,
+# 0.0 s before c3c2036). The token is good for hours: keep it until 5 min before its own exp. The phone's /status
+# check (readiness) runs just before every call and warms this, so the call itself finds it cached.
+_LOGIN_CACHE: dict[str, tuple[str, str, float]] = {}
+_LOGIN_LOCK = threading.Lock()  # one helper at a time: /status and the call share one spawn
+LOGIN_REUSE_MARGIN = 300.0
+
+
+def sdp_candidates(sdp: str) -> list[str]:
+    """`type ip:port/proto` of every ICE candidate line in an SDP (addresses only; no credentials)."""
+    out = []
+    for line in sdp.splitlines():
+        if line.startswith("a=candidate:"):
+            parts = line.split()
+            if len(parts) >= 8:
+                out.append(f"{parts[7]} {parts[4]}:{parts[5]}/{parts[2].lower()}")
+    return out[:16]
+
+
+def _token_exp(token: str) -> float:
+    try:
+        return float(json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "==="))["exp"])
+    except (ValueError, KeyError, IndexError, TypeError):
+        return 0.0  # unreadable: never cached
+
+
+def _hermes_openai_login(profile: str, fresh: bool = False) -> tuple[str, str]:
+    """`fresh` (the readiness probe that qualifies a release) always runs the helper and refills the cache."""
+    with _LOGIN_LOCK:
+        hit = _LOGIN_CACHE.get(profile)
+        if hit and not fresh and hit[2] - LOGIN_REUSE_MARGIN > time.time():
+            return hit[0], hit[1]
+        token, account = _spawn_hermes_openai_login(profile)
+        exp = _token_exp(token)
+        if exp:
+            _LOGIN_CACHE[profile] = (token, account, exp)
+        else:
+            _LOGIN_CACHE.pop(profile, None)
+        return token, account
+
+
+def _spawn_hermes_openai_login(profile: str) -> tuple[str, str]:
     try:
         runtime = json.loads(subprocess.check_output([HERMES_BIN, "--print-runtime-command"],
                                                      text=True, timeout=5, stderr=subprocess.DEVNULL))
@@ -1928,6 +1970,10 @@ class Call:
             if self.mobile.connectionState in ("failed", "closed"):
                 self.spawn(self.close("transport_closed"))
 
+        @self.mobile.on("iceconnectionstatechange")
+        async def ice_changed():
+            self.trace("mobile.ice", state=self.mobile.iceConnectionState)
+
     @property
     def provider(self):
         return self.subscription.peer
@@ -2185,6 +2231,9 @@ class Call:
                                          leg="primary")
             answer = await self.mobile.createAnswer()
             await self.mobile.setLocalDescription(answer)
+            # Both sides' candidates: a call whose phone never reaches "connected" (11-29 10:47, 11:25) is an ICE
+            # failure, and without these the trace cannot say which addresses were offered.
+            self.trace("mobile.candidates", offer=sdp_candidates(sdp), answer=sdp_candidates(self.mobile.localDescription.sdp))
             context = self.read_history(history)
             if context:
                 if os.environ.get("VOICE_WARM_HAIKU", "1") != "0" and shutil.which("claude"):
@@ -4250,7 +4299,7 @@ class Manager:
     async def _check_openai_login(self) -> bool:
         try:
             # Discard credentials. The legacy CLI fallback cannot qualify a release.
-            await asyncio.to_thread(_hermes_openai_login, _openai_hermes_profile())
+            await asyncio.to_thread(_hermes_openai_login, _openai_hermes_profile(), True)
         except RuntimeError as exc:
             # Both helpers report sanitized errors, never child stdout or stderr.
             if str(exc) != self._login_error:
