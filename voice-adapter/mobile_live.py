@@ -983,6 +983,11 @@ class AudioBridge(MediaStreamTrack):
 
 SWAP_CONFIRMATION = "This is the new voice."
 SWAP_SETTLE_CAP_S = float(os.environ.get("Z0LIVE_SWAP_SETTLE_CAP_S", "3"))  # never wait longer for context acks
+SWAP_ENV_HOLD_S = 5.0  # no environment push into a just-swapped session for this long
+# Latency floor (real endpoint 11-28): GPT-Live places every context item on the session's real-time stream
+# (~400 ms per full MAX_APPEND_BYTES item, 200 ms for a short one). The 14-item swap seed puts the confirmation at
+# stream ~5.2-5.4 s, so the new voice cannot speak it sooner than that after its session starts. Only a smaller seed
+# lowers this; the per-item size is capped by MAX_APPEND_BYTES.
 
 
 def swap_key(text: str) -> str:
@@ -2061,6 +2066,13 @@ class Call:
                 hushed = self.swap_hushed()
                 if hushed and kind == "turn.created":
                     self.hushed_reply = True
+        if from_provider and kind == "turn.done" and not hushed and isinstance(event.get("turn"), dict) \
+                and event["turn"].get("role") == "assistant" \
+                and event["turn"].get("id") in getattr(self.subscription, "offair_turns", ()) \
+                and swap_key(event["turn"].get("transcript") or "") in swap_key(self.subscription.offair_said):
+            # A swapped-in voice's own reply from before the cutover was never heard: keep it off the phone. A turn the
+            # model carried on into on-air words (the confirmation) is not all off-air and passes.
+            hushed = True
         final_action, final_id = "", ""
         if from_provider:
             if kind == "input_transcript.added" or (kind == "turn.created" and (event.get("turn") or {}).get("role") == "user"):
@@ -2364,9 +2376,14 @@ class Call:
                   for did, item in list(self.item_of.items())[-12:] if item]
         return lines
 
-    SWAP_RECAP_HEADER = ("Continuing the same call in a new voice. The lines below are a recap, not a new request: do "
-                         "not greet, restate, answer or redo anything in them. Lines starting with 'ledger' are request "
-                         "ledger pointers (reference only; never read aloud or restart).\n")
+    # Seeded during prewarm, so it is acknowledged before the cutover. Without "stay silent" (the third real switch,
+    # 11-28, never spoke its confirmation) and without priming talk about a voice change: a header that announced the
+    # new voice was paraphrased back ("Yep, I'm here with the new voice", "Hi, I'm here, voice switched"). The
+    # word-for-word line matches status_answer's note.
+    SWAP_RECAP_HEADER = ("Continuing the same call. The lines below are a recap, not a new request: do not greet, "
+                         "restate, answer or redo anything in them. Lines starting with 'ledger' are request ledger "
+                         "pointers (reference only; never read aloud or restart). Say the next final message word for "
+                         "word: add nothing before or after it and drop nothing.\n")
 
     def refresh_guest_context(self):
         if isinstance(self.guest, guest_voice.GuestVoice):
@@ -2541,6 +2558,10 @@ class Call:
             except Exception as exc:  # noqa: BLE001 - a bad read never touches the call
                 self.trace("env.read_failed", error=type(exc).__name__)
                 continue
+            if changed and (hold := self.__dict__.get("env_hold_until", 0) - time.monotonic()) > 0:
+                await asyncio.sleep(hold)  # a just-swapped voice says its confirmation before new context lands
+                if self.closed:
+                    return
             if changed:
                 self.deliver_environment("changed")
             elif time.monotonic() - self.env_sent_at >= live_env.CLOCK_REFRESH:
@@ -4364,6 +4385,7 @@ class Call:
                             or (protocol.assistant_open and not (self.hushed_reply and self.swap_hushed()))
                             or now - max(self.handed_at, self.input_loud_at, self.output_loud_at) < .35
                             or mic[1].level.on is not None
+                            or getattr(candidate, "speaking", lambda: False)()  # never cut into its own reply
                             or (not settled() and now - seeded_at < SWAP_SETTLE_CAP_S))
                 return (mic[1].level.on is not None or now - self.output_loud_at < .75
                         or (guest.floor.guest_jobs if guest else self.pending_delegations)
@@ -4420,6 +4442,10 @@ class Call:
                 self.flush(self.provider_dc, self.to_provider)
                 if voice:
                     self.primary_voice = voice
+                    # The endpoint refuses instructions updates after a session starts; never send the new session one.
+                    # Its environment (now naming the new voice) waits until the confirmation has had time to play.
+                    self.gpt_session_update = False
+                    self.env_hold_until = time.monotonic() + SWAP_ENV_HOLD_S
                     self.trace("voice.swapped", voice=voice, recap_turns=len(protocol.exchanges),
                                since_final_ms=round(1000 * (time.monotonic() - self.swap_final_at)),
                                settled=settled())

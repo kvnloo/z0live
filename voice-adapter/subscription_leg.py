@@ -71,6 +71,7 @@ class Speaker(MediaStreamTrack):
 class SubscriptionLeg:
     def __init__(self, trace, received_event, failed, output, *, active=False):
         self.active = active
+        self.trace = trace
         self.created = time.monotonic()
         self.expires = None
         self.peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
@@ -83,6 +84,8 @@ class SubscriptionLeg:
         # context lands; settled() says both are over, so a cutover never routes that to the phone.
         self.context_pending = 0
         self.reply_open = False
+        self.offair_turns: set[str] = set()
+        self.offair_said = ""
         self.acked_at = self.reply_done_at = self.loud_at = float("-inf")
 
         @self.peer.on("track")
@@ -132,11 +135,21 @@ class SubscriptionLeg:
     def observe(self, event):
         kind = event.get("type")
         turn = event.get("turn") if isinstance(event.get("turn"), dict) else {}
+        if not self.active and kind in ("session.started", "session.context.appended", "turn.created", "turn.done",
+                                        "error", "session.closed"):
+            # An inactive candidate's events never reach the call; trace them so a swap can be timed and debugged.
+            self.trace("candidate.rx", type=kind, role=turn.get("role"), said=str(turn.get("transcript") or "")[:80],
+                       pending=self.context_pending)
+        if kind == "output_transcript.added" and not self.active:
+            text = (event.get("item") or {}).get("text") if isinstance(event.get("item"), dict) else ""
+            self.offair_said = (self.offair_said + (text if isinstance(text, str) else ""))[-2000:]
         if kind == "session.context.appended":
             self.context_pending = max(0, self.context_pending - 1)
             self.acked_at = time.monotonic()
         elif kind == "turn.created" and turn.get("role") == "assistant":
             self.reply_open = True
+            if not self.active and turn.get("id"):
+                self.offair_turns.add(turn["id"])  # never heard: its words must not reach the phone after cutover
         elif kind == "turn.done" and turn.get("role") == "assistant":
             self.reply_open = False
             self.reply_done_at = time.monotonic()
@@ -147,10 +160,19 @@ class SubscriptionLeg:
         if event.get("type") == "session.context.append":
             self.context_pending += 1
 
-    def settled(self, quiet=.3):
+    def speaking(self, quiet=.3):
+        """Unrouted candidate audio right now (its own reply to the seeded context)."""
+        return time.monotonic() - self.loud_at < quiet
+
+    def settled(self, quiet=.3, open_quiet=1.0):
+        """Context acknowledged and the candidate's own reply over. GPT-Live's turn.done can trail the reply's
+        last sound by >2 s (real endpoint 11-28); an open reply that has been silent for open_quiet counts as over."""
         now = time.monotonic()
-        return (not self.context_pending and not self.reply_open
-                and now - max(self.acked_at, self.reply_done_at, self.loud_at) >= quiet)
+        if self.context_pending or self.speaking(quiet):
+            return False
+        if self.reply_open:
+            return now - max(self.loud_at, self.acked_at) >= open_quiet
+        return now - max(self.acked_at, self.reply_done_at) >= quiet
 
     async def drain_candidate(self, track):
         try:
@@ -158,6 +180,8 @@ class SubscriptionLeg:
                 frame = await track.recv()
                 self.media_ready.set()
                 if loud(frame):
+                    if time.monotonic() - self.loud_at > .5:
+                        self.trace("candidate.audio_on")  # unrouted speech while prewarming
                     self.loud_at = time.monotonic()
         except MediaStreamError:
             pass

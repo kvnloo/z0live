@@ -52,6 +52,9 @@ class Leg:
         now = time.monotonic()
         return not self.reply_open and all(now - at >= ACK_S for at in self.channel.sent_at)
 
+    def speaking(self):
+        return getattr(self, 'loud', False)
+
     def activate(self):
         self.active = True
         self.activated_at = time.monotonic()
@@ -315,6 +318,52 @@ class SwapAgainstRealProviderBehaviour(VoiceSwapReplay):
         self.assertGreaterEqual(sent[confirm] - max(sent[i] for i in persona), ACK_S,
                                 'confirmation requested before the persona context was acknowledged')
         self.assertGreaterEqual(cand.activated_at, released['at'], "cut over during the candidate's own reply")
+
+    async def test_settle_cap_never_cuts_into_the_candidates_audible_reply(self):
+        call = self.call
+        old = call.subscription
+        stopped = {}
+
+        async def signal(*args, **kw):
+            await self.signal(*args, **kw)
+            candidate = self.candidates[-1]
+            candidate.reply_open = candidate.loud = True  # real run 6: "Hey" still open when the 3 s cap expired
+
+            async def finish():
+                await asyncio.sleep(.25)
+                candidate.loud = False
+                stopped['at'] = time.monotonic()
+            asyncio.get_running_loop().create_task(finish())
+
+        with patch.object(live, 'SWAP_SETTLE_CAP_S', .05), patch.object(live, 'start_subscription', signal):
+            self.turn('user', 'Switch to Ember.')
+            self.assertTrue(await self.until(lambda: old.closed, 2.0))
+        self.assertGreaterEqual(self.candidates[0].activated_at, stopped['at'])
+
+    async def offair_swap(self, done_text):
+        call = self.call
+        old = call.subscription
+
+        async def signal(*args, **kw):
+            await self.signal(*args, **kw)
+            candidate = self.candidates[-1]
+            candidate.offair_turns, candidate.offair_said = {'r1'}, ' Mm-h'  # its reflex, before the cutover
+
+        with patch.object(live, 'start_subscription', signal):
+            self.turn('user', 'Switch to Ember.')
+            self.assertTrue(await self.until(lambda: old.closed, 2.0))
+        self.assistant('turn.done', done_text, 'r1')  # the off-air turn finishes after the cutover
+        return [e.get('delta') for e in call.mobile_dc.events if e['type'] == 'session.output_transcript.delta']
+
+    async def test_offair_reply_finishing_after_cutover_stays_off_the_phone(self):
+        shown = await self.offair_swap(' Mm-h')
+        self.assertNotIn(' Mm-h', shown)
+        self.assertNotIn(('assistant', 'Mm-h'), self.call.protocol.exchanges)
+        self.assertFalse(self.call.protocol.assistant_open)
+
+    async def test_offair_reply_carried_into_the_confirmation_still_reaches_the_phone(self):
+        shown = await self.offair_swap(' Mm-h This is the new voice.')
+        self.assertIn(' Mm-h This is the new voice.', shown)
 
     async def test_swap_seed_omits_swap_turns_and_lets_the_confirmation_speak(self):
         call = self.call
