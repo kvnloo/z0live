@@ -120,6 +120,13 @@ def main(argv=None):
     from test_bidi import fake_token
 
     live.grounding = lambda *a, **k: ""
+    voices_file = Path(os.environ["Z0LIVE_VOICES_FILE"])
+    # Desktop/Realtime settings already saved (distinct from every Bidi pick): they must never reach a phone
+    # call, and no phone write or reset may change them (transport scope, review round 1).
+    voices_file.write_text(json.dumps({"guest": {"voice": "maple"}, "primary": {
+        "voices": {"realtime": "coral", "gpt-live": "juniper", "grok": "ara"}, "speed": 2, "style": ["formal"],
+        "length": "concise", "rules": ["don't read ID numbers to me"]}}))
+    desktop_seed = json.loads(voices_file.read_text())["primary"]
     checks: dict[str, bool] = {}
     receipt: dict = {"isolated_dir": str(tmp), "checks": checks}
     store = Store(tmp / "broker")
@@ -206,7 +213,8 @@ def main(argv=None):
         receipt["call1"]["routed_to_hermes"] = delegator.routed
         r = dict(steps)
         checks["transcript_first_saved_arbor_receipt_is_transport_specific"] = (
-            r["transcript_first"].startswith("Next GPT-Live phone call uses Arbor") and "Realtime" not in r["transcript_first"])
+            r["transcript_first"].startswith("On the next GPT-Live phone call, I'll use Arbor")
+            and "Realtime" not in r["transcript_first"])
         checks["delegation_first_saved_pace"] = "talk a little faster" in r["delegation_first"]
         checks["no_delegation_saved_style"] = "sound casual" in r["no_delegation"]
         checks["stale_and_missing_refused"] = all("couldn't confirm" in r[k] for k in ("stale_transcript", "missing_transcript"))
@@ -214,9 +222,12 @@ def main(argv=None):
         checks["nothing_routed_to_hermes"] = delegator.routed == []
         checks["current_call_got_receipts_only"] = all(m["type"].endswith("context.append") for m in sock.sent)
         checks["current_call_voice_unchanged"] = store._live.get(sid).voice == "sol"
-        pref = json.loads(Path(os.environ["Z0LIVE_VOICES_FILE"]).read_text())["primary"]
-        receipt["store"] = {"voices": pref.get("voices"), "speed": pref.get("speed"), "style": pref.get("style"),
-                            "history_said": [h["said"] for h in pref["history"]]}
+        doc = json.loads(voices_file.read_text())
+        pref = doc["bidi"]
+        receipt["store"] = {"bidi": {k: pref.get(k) for k in ("voice", "speed", "style")},
+                            "history_said": [h["said"] for h in pref["history"]], "primary": doc["primary"]}
+        checks["bidi_writes_only_its_scope"] = (doc["primary"] == desktop_seed and doc["guest"] == {"voice": "maple"}
+                                                and not set(pref) & {"voices", "length", "rules"})
         checks["only_three_verbatim_writes"] = receipt["store"]["history_said"] == [
             "Could you switch to a deeper voice, please?", "Talk a little faster.", "Be more casual."]
         inbox = [m for m in http("/v1/inbox?after=0")["messages"] if m.get("action") == "voice_preview"]
@@ -239,8 +250,15 @@ def main(argv=None):
         gsock.frames.put(delegation("gitem_1", "Use Juniper voice", "g1"))
         guest_said = wait_spoken(gsock, 1)[-1]
         receipt["guest"] = guest_said
-        after = json.loads(Path(os.environ["Z0LIVE_VOICES_FILE"]).read_text())["primary"]
-        checks["guest_no_write"] = "Only Kevin's paired phone" in guest_said and after["voices"]["gpt-live"] == "arbor"
+        after = json.loads(voices_file.read_text())
+        checks["guest_no_write"] = ("Only Kevin's paired phone" in guest_said and after["bidi"]["voice"] == "arbor"
+                                    and len(after["bidi"]["history"]) == 3 and after["primary"] == desktop_seed)
+        # -- a desktop/Realtime change between calls must not reach the next phone call ---------------
+        from z0live_desktop.core import _voice_prefs
+        vp = _voice_prefs()
+        desktop_said = [vp.apply(w, "realtime")["say"] for w in ("Use Shimmer.", "Talk much slower.", "Be more formal.")]
+        receipt["desktop_between_calls"] = desktop_said
+        desktop_after = json.loads(voices_file.read_text())["primary"]
         # -- end call 1, reconnect: preset, pace and style apply to the next call ---------------------
         http(f"/v1/sessions/{sid}/end", {})
         mint2 = http("/v1/realtime/session", {"client": "dash", "transports": ["bidi", "realtime"],
@@ -251,7 +269,35 @@ def main(argv=None):
                             "persona_note": next((l for l in persona2.splitlines() if "standing voice preferences" in l), "")}
         checks["reconnect_uses_arbor_pace_style"] = (
             (mint2["voice"], opened2["voice"], signaled[-1]["voice"]) == ("arbor", "arbor", "arbor")
-            and "speak a little faster than your default pace; sound casual" in persona2)
+            and "speak a little faster than your default pace; sound casual." in persona2)
+        checks["desktop_change_did_not_reach_phone"] = (
+            all("OpenAI Realtime call" in x for x in desktop_said)
+            and receipt["call2"]["persona_note"] == "- Kevin's standing voice preferences (he set these by voice; "
+                                                    "follow them): speak a little faster than your default pace; sound casual."
+            and "shimmer" not in persona2.lower())
+        # -- call 2: a phone reset clears only phone settings ---------------------------------------
+        time.sleep(0.2)
+        sock2 = sockets[-1]
+        sock2.frames.put(turn("user", "Restore your default voice.", "r1"))
+        sock2.frames.put(delegation("ritem_1", "Restore the default voice", "r1"))
+        reset_said = wait_spoken(sock2, 1)[-1]
+        doc = json.loads(voices_file.read_text())
+        receipt["call2"]["reset"] = reset_said
+        receipt["store_after_reset"] = {"bidi": {k: v for k, v in doc["bidi"].items() if k != "history"},
+                                        "primary_voices": doc["primary"].get("voices"),
+                                        "primary_kept": {k: doc["primary"].get(k) for k in ("speed", "style", "length", "rules")}}
+        checks["bidi_reset_keeps_desktop_settings"] = (
+            doc["primary"] == desktop_after and not set(doc["bidi"]) & {"voice", "speed", "style"}
+            and "Desktop voice settings didn't change." in reset_said)
+        http(f"/v1/sessions/{mint2['session_id']}/end", {})
+        mint3 = http("/v1/realtime/session", {"client": "dash", "transports": ["bidi", "realtime"],
+                                              "context": {"app": "app.dash.mobile"}})
+        opened3 = http("/v1/live/calls", {"session_id": mint3["session_id"], "sdp": "v=0\r\nreplay-offer-3"})
+        persona3 = signaled[-1]["instructions"]
+        receipt["call3"] = {"mint_voice": mint3["voice"], "signaled": opened3["voice"],
+                            "persona_note": next((l for l in persona3.splitlines() if "standing voice preferences" in l), "")}
+        checks["after_reset_next_call_is_default"] = (
+            (mint3["voice"], opened3["voice"]) == ("sol", "sol") and receipt["call3"]["persona_note"] == "")
         # -- handset playback ----------------------------------------------------------------------
         if not args.no_handset:
             receipt["handset"] = {"focus_before": focus(args.serial)}

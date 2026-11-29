@@ -111,12 +111,13 @@ class BidiVoicePrefTests(unittest.TestCase):
         c.receive(turn("user", said, "u1"))
         c.receive(delegation("item_1", "Kevin wants you to use Cove instead.", "u1"))
         self.assertEqual(d.delegations, [])  # never routed to Hermes
-        pref = self.saved()["primary"]
-        self.assertEqual(pref["voices"]["gpt-live"], "arbor")  # transcript (deeper), not paraphrase (Cove)
+        pref = self.saved()["bidi"]
+        self.assertEqual(pref["voice"], "arbor")  # transcript (deeper), not paraphrase (Cove)
+        self.assertNotIn("primary", self.saved())  # no desktop/Realtime or Grok pick written
         self.assertEqual(pref["history"][-1]["said"], said)
         self.assertEqual(pref["history"][-1]["by"], "bidi")
         [say] = self.spoken(c)
-        self.assertIn("Next GPT-Live phone call uses Arbor", say)
+        self.assertIn("On the next GPT-Live phone call, I'll use Arbor", say)
         self.assertNotIn("OpenAI Realtime", say)
         self.assertEqual(c.ws.sent[0]["type"], "delegation.context.append")
         self.assertEqual(c.ws.sent[0]["delegation_item_id"], "item_1")
@@ -126,8 +127,8 @@ class BidiVoicePrefTests(unittest.TestCase):
         c.receive(delegation("item_1", "Change the voice pace: faster.", "u1"))
         self.assertFalse(self.voices.exists())  # nothing written from the paraphrase while waiting
         c.receive(turn("user", "Talk faster.", "u1"))
-        self.assertEqual(self.saved()["primary"]["speed"], 1)
-        self.assertIn("Next GPT-Live phone call I'll talk a little faster", self.spoken(c)[0])
+        self.assertEqual(self.saved()["bidi"]["speed"], 1)
+        self.assertIn("On the next GPT-Live phone call, I'll talk a little faster.", self.spoken(c)[0])
         self.assertEqual(d.delegations, [])
 
     def test_missing_transcript_never_writes(self):
@@ -144,7 +145,7 @@ class BidiVoicePrefTests(unittest.TestCase):
         c.receive(delegation("item_1", "Use Arbor.", None))  # no user_bidi_turn_id: cannot bind
         self.assertIn("couldn't confirm", self.spoken(c)[0])
         FakeTimer.fire_all()  # the transcript's own grace receipt still runs from Kevin's words
-        self.assertEqual(self.saved()["primary"]["voices"]["gpt-live"], "arbor")
+        self.assertEqual(self.saved()["bidi"]["voice"], "arbor")
 
     def test_stale_transcript_from_an_older_turn_never_writes(self):
         c, d = self.call()
@@ -175,11 +176,11 @@ class BidiVoicePrefTests(unittest.TestCase):
         c.receive(turn("user", "Be more casual.", "u1"))
         c.receive(turn("assistant", "Sure.", "a1"))
         FakeTimer.fire_all()
-        self.assertEqual(self.saved()["primary"]["style"], ["casual"])
+        self.assertEqual(self.saved()["bidi"]["style"], ["casual"])
         self.assertEqual(c.ws.sent[-1]["type"], "session.context.append")
-        self.assertIn("Next GPT-Live phone call I'll sound casual", self.spoken(c)[-1])
+        self.assertIn("On the next GPT-Live phone call, I'll sound casual.", self.spoken(c)[-1])
         c.receive(delegation("item_late", "Be more casual", "u1"))  # a late duplicate repeats, never re-applies
-        self.assertEqual(len(self.saved()["primary"]["history"]), 1)
+        self.assertEqual(len(self.saved()["bidi"]["history"]), 1)
         self.assertEqual(len(self.spoken(c)), 2)
         self.assertTrue(c.delegated())  # missed-delegation recovery will not send it to Hermes
 
@@ -190,7 +191,7 @@ class BidiVoicePrefTests(unittest.TestCase):
             c.receive(turn("assistant", "On it.", "a1"))
         FakeTimer.fire_all()
         self.assertEqual(d.delegations, [])
-        self.assertEqual(self.saved()["primary"]["speed"], -1)
+        self.assertEqual(self.saved()["bidi"]["speed"], -1)
 
     # -- owner only, supported only ---------------------------------------------------------------
     def test_guest_identity_never_writes(self):
@@ -250,12 +251,101 @@ class BidiVoicePrefTests(unittest.TestCase):
         self.assertNotIn("faster than your default", signaled[0][1])
 
     def test_saved_preset_wins_over_deployment_default(self):
-        bidi_voice.prefs().save(lambda doc: {**doc, "primary": {"voices": {"gpt-live": "cove"}}})
+        bidi_voice.prefs().save(lambda doc: {**doc, "bidi": {"voice": "cove"}})
         with patch.dict(os.environ, {"Z0LIVE_LIVE_VOICE": "vale"}):
             self.assertEqual(live.voice(), "cove")
         self.voices.write_text("{not json")
         with patch.dict(os.environ, {"Z0LIVE_LIVE_VOICE": "vale"}):
             self.assertEqual(live.voice(), "vale")  # unreadable store never blocks a call
+
+    # -- transport scope: desktop and phone settings never cross ------------------------------------
+    DESKTOP = {"guest": {"voice": "maple"},
+               "primary": {"voices": {"realtime": "coral", "gpt-live": "juniper", "grok": "ara"}, "speed": 2,
+                           "style": ["formal"], "length": "concise", "rules": ["don't read ID numbers to me"],
+                           "history": [{"said": "Switch to a deeper voice.", "by": "voice"}]}}
+
+    def seed_desktop(self):
+        self.voices.write_text(json.dumps(self.DESKTOP))
+
+    def test_desktop_settings_do_not_change_the_next_bidi_call(self):
+        # What a desktop "deeper" / "talk much faster" / "be more formal" / "be concise" leaves behind.
+        self.seed_desktop()
+        with patch.dict(os.environ, {"Z0LIVE_LIVE_VOICE": "vale"}):
+            self.assertEqual(live.voice(), "vale")  # not the desktop GPT-Live pick (juniper)
+        self.assertEqual(live.voice(), "sol")
+        self.assertEqual(bidi_voice.next_call_note(), "")  # no desktop pace, style, length or rules
+        self.assertEqual(self.session()["voice"], "sol")
+
+    def test_desktop_setter_write_does_not_reach_bidi(self):
+        p = bidi_voice.prefs()
+        for words in ("Switch to a deeper voice.", "Talk faster.", "Be more casual.", "Be concise."):
+            p.apply(words, "realtime", path=self.voices)
+        self.assertEqual(p.voice("gpt-live", self.voices), "arbor")  # desktop store does hold a GPT-Live pick
+        self.assertEqual((live.voice(), bidi_voice.next_call_note()), ("sol", ""))
+        self.assertNotIn("bidi", self.saved())
+
+    def test_bidi_set_writes_no_other_engine_and_leaves_primary_byte_identical(self):
+        self.seed_desktop()
+        c, d = self.call()
+        for i, words in enumerate(("Switch to a deeper voice.", "Talk faster.", "Be more casual.")):
+            c.receive(turn("user", words, f"u{i}"))
+            c.receive(delegation(f"item_{i}", words, f"u{i}"))
+        doc = self.saved()
+        self.assertEqual(doc["primary"], self.DESKTOP["primary"])
+        self.assertEqual(doc["guest"], self.DESKTOP["guest"])
+        self.assertEqual({k: doc["bidi"][k] for k in ("voice", "speed", "style")},
+                         {"voice": "arbor", "speed": 1, "style": ["casual"]})
+        self.assertFalse(set(doc["bidi"]) & {"voices", "length", "rules"})  # no Realtime/Grok picks, no length
+        self.assertTrue(all(s.startswith('"Agent Final Message":\n\nOn the next GPT-Live phone call, ')
+                            for s in self.spoken(c)))
+
+    def test_bidi_reset_keeps_desktop_length_rules_and_realtime_voice(self):
+        self.seed_desktop()
+        c, d = self.call()
+        c.receive(turn("user", "Use Cove.", "u0"))
+        c.receive(delegation("item_0", "Use Cove", "u0"))
+        c.receive(turn("user", "Talk slower.", "u1"))
+        c.receive(delegation("item_1", "Talk slower", "u1"))
+        self.assertEqual(live.voice(), "cove")
+        c.receive(turn("user", "Restore your default voice.", "u2"))
+        c.receive(delegation("item_2", "Restore default voice", "u2"))
+        doc = self.saved()
+        self.assertEqual(doc["primary"], self.DESKTOP["primary"])  # coral, concise, the ID-number rule all kept
+        self.assertFalse(set(doc["bidi"]) & {"voice", "speed", "style"})
+        self.assertEqual(doc["bidi"]["history"][-1]["said"], "Restore your default voice.")
+        self.assertEqual((live.voice(), bidi_voice.next_call_note()), ("sol", ""))
+        say = self.spoken(c)[-1]
+        self.assertIn("On the next GPT-Live phone call, I'll use Sol at the usual pace and style.", say)
+        self.assertIn("Desktop voice settings didn't change.", say)
+        p = bidi_voice.prefs()
+        self.assertEqual((p.voice("realtime", self.voices), p.voice("gpt-live", self.voices)), ("coral", "juniper"))
+
+    def test_desktop_reset_and_undo_do_not_touch_bidi(self):
+        bidi_voice.prefs().save(lambda doc: {**doc, "bidi": {"voice": "cove", "speed": -1}})
+        p = bidi_voice.prefs()
+        p.apply("Use Cedar.", "realtime", path=self.voices)
+        p.apply("Restore your default voice.", "realtime", path=self.voices)
+        p.apply("Undo that voice change.", "realtime", path=self.voices)
+        self.assertEqual(self.saved()["bidi"], {"voice": "cove", "speed": -1})
+        self.assertEqual(live.voice(), "cove")
+        self.assertIn("a little slower", bidi_voice.next_call_note())
+
+    def test_query_reports_only_phone_settings(self):
+        self.seed_desktop()
+        c, d = self.call()
+        c.receive(turn("user", "Which voice are you using?", "u1"))
+        c.receive(delegation("item_1", "Which voice?", "u1"))
+        say = self.spoken(c)[0]
+        self.assertIn("On the next GPT-Live phone call, I'll use Sol.", say)
+        self.assertNotIn("formal", say)
+        self.assertEqual(self.saved(), self.DESKTOP)  # a query writes nothing
+
+    def test_a_realtime_only_voice_is_refused_on_the_phone(self):
+        c, d = self.call()
+        c.receive(turn("user", "Use Cedar.", "u1"))
+        c.receive(delegation("item_1", "Use Cedar", "u1"))
+        self.assertIn("Cedar isn't a phone call voice", self.spoken(c)[0])
+        self.assertFalse(self.voices.exists())
 
     # -- preview --------------------------------------------------------------------------------------
     def test_preview_plays_one_sentence_without_writing_or_touching_the_call(self):

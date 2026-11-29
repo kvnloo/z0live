@@ -9,11 +9,17 @@ Supported here: a GPT-Live preset (named or described), pace, style, reset, "whi
 and a one-sentence preview. Everything else the shared store knows (clips, delivery rules, answer
 length, undo) is declined on this transport without a write. Nothing changes the current call: the
 voice, pace and style apply when the next Bidi call is signaled (live.voice / next_call_note).
+
+Scope: these settings live under their own top-level `bidi` key of the shared voices.json. Bidi reads
+and writes only that key, so a desktop/Realtime change never alters a phone call and a phone change or
+reset never touches desktop voices, pace, style, length or rules (`primary`). Every receipt names only
+the next GPT-Live phone call, and that is all it changes.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import re
 import threading
 import time
@@ -22,14 +28,16 @@ from pathlib import Path
 LOG = logging.getLogger("z0live.bidi_voice")
 
 ENGINE = "gpt-live"
+SCOPE = "bidi"  # top-level key in voices.json; never `primary` (desktop/Realtime and the adapter path)
 NEXT_CALL = "next GPT-Live phone call"
+ON_NEXT = "On the " + NEXT_CALL + ","
 # How long a voice-like delegation waits for its finalized user turn, and how long a finalized voice
 # command waits for the model's delegation before the broker speaks the receipt on its own.
 TRANSCRIPT_WAIT_S = 2.5
 DELEGATION_GRACE_S = 1.5
 TURN_MAX_AGE_S = 30.0
 PREVIEW_CAPABILITY = "voice_preview"
-SET_KEYS = {"voice", "speed", "style"}
+HISTORY = 20
 # Gate only: which delegations are worth holding for their transcript. Never a reason to write.
 VOICE_WORDS = re.compile(
     r"\b(voices?|pace|speed|faster|slower|quicker|slow down|speed up|casual|formal|preview|let me hear)\b",
@@ -39,42 +47,145 @@ VOICE_WORDS = re.compile(
 NOT_CONFIRMED = "I couldn't confirm what you said, so no voice setting changed."
 NOT_OWNER = "Only Kevin's paired phone can change my voice. Nothing changed."
 SAVE_FAILED = "I couldn't save that voice setting. Nothing changed."
+UNSUPPORTED = "Phone calls can change my voice, pace or style. That setting isn't supported here, so nothing changed."
 
 
 def prefs():
-    """voice-adapter/voice_prefs.py, shared with the desktop Realtime path."""
+    """voice-adapter/voice_prefs.py, shared with the desktop Realtime path (helpers and locked save only)."""
     from .core import _voice_prefs
 
     return _voice_prefs()
 
 
+def scoped(path: Path | None = None) -> dict:
+    """The Bidi-only settings: {voice, speed, style, history, updated}. Never reads `primary`."""
+    p = prefs()
+    return p.as_dict(p.load(path).get(SCOPE))
+
+
+def default_voice() -> str:
+    """The deployment default when nothing is saved for phone calls: Z0LIVE_LIVE_VOICE, else Sol."""
+    from . import bidi_protocol as bp
+
+    value = os.environ.get("Z0LIVE_LIVE_VOICE", bp.DEFAULT_VOICE)
+    return value if value in bp.VOICES else bp.DEFAULT_VOICE
+
+
 def saved_voice(path: Path | None = None) -> str | None:
-    """The GPT-Live preset Kevin explicitly saved, or None (the deployment default then applies)."""
+    """The GPT-Live preset Kevin explicitly saved for phone calls, or None (the deployment default applies)."""
     try:
-        p = prefs()
-        chosen = p.as_dict(p.primary(path).get("voices")).get(ENGINE)
-        return chosen if isinstance(chosen, str) and chosen in p.VOICES[ENGINE] else None
+        chosen = scoped(path).get("voice")
+        return chosen if isinstance(chosen, str) and chosen in prefs().VOICES[ENGINE] else None
     except Exception:  # a broken preference file must never block a call
         return None
 
 
+def _delivery(p, pref: dict) -> list[str]:
+    parts = []
+    level = p._speed(pref)
+    if p.SPEEDS[level]:
+        parts.append(f"speak {p.SPEEDS[level]} than your default pace")
+    styles = [s for s in p.list_value(pref.get("style")) if s in p.STYLES][-3:]
+    if styles:
+        parts.append("sound " + ", ".join(styles))
+    return parts
+
+
 def next_call_note(path: Path | None = None) -> str:
-    """Pace and style for the Bidi persona (the delivery preferences this transport supports)."""
+    """Pace and style saved for phone calls, for the Bidi persona. Desktop delivery settings never apply."""
     try:
         p = prefs()
-        pref = p.primary(path)
-        parts = []
-        level = p._speed(pref)
-        if p.SPEEDS[level]:
-            parts.append(f"speak {p.SPEEDS[level]} than your default pace")
-        styles = [s for s in p.list_value(pref.get("style")) if s in p.STYLES][-3:]
-        if styles:
-            parts.append("sound " + ", ".join(styles))
+        parts = _delivery(p, scoped(path))
     except Exception:
         return ""
     if not parts:
         return ""
     return "- Kevin's standing voice preferences (he set these by voice; follow them): " + "; ".join(parts) + "."
+
+
+def apply(transcript: str, cmd: dict, *, path: Path | None = None, offer_preview: bool = False,
+          now: float | None = None) -> dict:
+    """Run one supported Bidi command (set voice/speed/style, reset, query, choose). Writes only `bidi`.
+
+    Returns {ok, kind, say, voice, changed?}. The caller has already checked owner, binding and support.
+    """
+    p = prefs()
+    kind = cmd["kind"]
+    current = saved_voice(path) or default_voice()
+    if kind == "query":
+        parts = [f"{ON_NEXT} I'll use {current.capitalize()}. Available voices: {p.options(ENGINE)}."]
+        delivery = _delivery(p, scoped(path))
+        if delivery:
+            parts.append("Saved for phone calls: " + "; ".join(delivery) + ".")
+        return {"ok": True, "kind": kind, "voice": current, "say": " ".join(parts)}
+    if kind == "choose":
+        return {"ok": True, "kind": kind, "voice": current,
+                "say": f"Sure. Pick one: {p.options(ENGINE)}. Or say deeper, brighter, calmer or warmer."}
+    stamp = now or time.time()
+
+    def record(doc, changed):
+        pref = p.as_dict(doc.get(SCOPE))
+        doc[SCOPE] = pref
+        history = p.list_value(pref.get("history"))
+        pref["history"] = (history + [{"at": stamp, "said": transcript, "by": "bidi", "changed": changed}])[-HISTORY:]
+        pref["updated"] = stamp
+        return pref
+
+    if kind == "reset":
+        def reset(doc):
+            pref = record(doc, {"reset": True})
+            for key in ("voice", "speed", "style"):
+                pref.pop(key, None)
+            return doc
+        p.save(reset, path=path, now=stamp)
+        back = default_voice()
+        return {"ok": True, "kind": kind, "voice": back, "changed": {"reset": True},
+                "say": f"Back to normal. {ON_NEXT} I'll use {back.capitalize()} at the usual pace and style. "
+                       "Desktop voice settings didn't change."}
+
+    if kind != "set":
+        return {"ok": False, "kind": kind, "say": UNSUPPORTED}
+    changed: dict = {}
+    if cmd.get("name") or cmd.get("desc"):
+        chosen = p.pick(cmd, ENGINE)  # this engine only: never fan out to Realtime or Grok picks
+        if not chosen:
+            return {"ok": False, "kind": kind, "error": "unknown voice for engine",
+                    "say": f"{str(cmd.get('name') or 'That').capitalize()} isn't a phone call voice. "
+                           f"Try {p.options(ENGINE)}."}
+        changed["voice"] = chosen
+    if "style" in cmd:
+        changed["style"] = cmd["style"]
+
+    def update(doc):
+        if "speed" in cmd:
+            level = p._speed(p.as_dict(doc.get(SCOPE)))
+            changed["speed"] = 0 if cmd["speed"] == "normal" else max(-2, min(2, level + cmd["speed"]))
+        pref = record(doc, changed)
+        if "voice" in changed:
+            pref["voice"] = changed["voice"]
+        if "speed" in changed:
+            if changed["speed"]:
+                pref["speed"] = changed["speed"]
+            else:
+                pref.pop("speed", None)
+        if "style" in changed:
+            styles = [s for s in p.list_value(pref.get("style")) if s in p.STYLES and s != changed["style"]]
+            pref["style"] = (styles + [changed["style"]])[-3:]
+        return doc
+    p.save(update, path=path, now=stamp)
+
+    parts = []
+    if "voice" in changed:
+        parts.append(f"{ON_NEXT} I'll use {p._say_voice(ENGINE, changed['voice'])}.")
+    if "speed" in changed:
+        level = changed["speed"]
+        parts.append(f"{ON_NEXT} I'll talk " + (f"{p.SPEEDS[level]}." if level else "at my usual pace."))
+    if "style" in changed:
+        parts.append(f"{ON_NEXT} I'll sound {changed['style']}.")
+    if "voice" in changed and offer_preview:
+        parts.append("Want to hear it? Say preview.")
+    return {"ok": True, "kind": kind, "voice": changed.get("voice", current), "changed": changed,
+            "say": " ".join(parts)}
 
 
 def is_owner(device) -> bool:
@@ -229,32 +340,28 @@ class VoiceGate:
         return True
 
     def _apply(self, transcript, cmd, turn_id) -> dict:
-        p = prefs()
         kind = cmd["kind"]
         unsupported = (kind in {"clip", "undo"}
                        or (kind == "set" and any(k in cmd for k in ("length", "rule"))))
         if unsupported:
-            return {"say": "Phone calls can change my voice, pace or style. That setting isn't supported here, "
-                           "so nothing changed.", "write": False, "why": "unsupported"}
+            return {"say": UNSUPPORTED, "write": False, "why": "unsupported"}
         writes = kind in {"set", "reset"}
         if writes and not self.owner:
             return {"say": NOT_OWNER, "write": False, "why": "not_owner"}
         if kind == "preview":
-            return self._preview(p, cmd, turn_id)
+            return self._preview(cmd, turn_id)
         try:
-            result = p.apply(transcript, ENGINE, by="bidi", cmd=cmd, path=self.path,
-                             next_call=NEXT_CALL, offer_preview=self.capable)
+            result = apply(transcript, cmd, path=self.path, offer_preview=self.capable)
         except OSError:
             return {"say": SAVE_FAILED, "write": False, "why": "save_failed"}
-        if result is None:
-            return {"say": NOT_CONFIRMED, "write": False, "why": "not_a_command"}
         return {**result, "write": writes and bool(result.get("ok"))}
 
-    def _preview(self, p, cmd, turn_id) -> dict:
-        result = p.apply("", ENGINE, cmd=cmd, path=self.path, next_call=NEXT_CALL)
-        if not result or not result.get("ok"):
-            return {**(result or {"say": NOT_CONFIRMED}), "write": False, "why": "preview_unknown_voice"}
-        voice = result["voice"]
+    def _preview(self, cmd, turn_id) -> dict:
+        p = prefs()
+        voice = (saved_voice(self.path) or default_voice()) if cmd.get("pending") else p.pick(cmd, ENGINE)
+        if not voice:
+            return {"ok": False, "say": f"{str(cmd.get('name') or 'That').capitalize()} isn't a phone call voice. "
+                                        f"Try {p.options(ENGINE)}.", "write": False, "why": "preview_unknown_voice"}
         if not self.owner:
             return {"say": NOT_OWNER.replace("change my voice", "play voice samples"), "write": False,
                     "why": "not_owner"}
