@@ -41,6 +41,7 @@ import numpy as np
 
 LOG = logging.getLogger("hermes.mobile.subscription_voice")
 import chat_continuity  # noqa: E402 - sibling module (voice turns land in the owner's open chat)
+import chat_notes  # noqa: E402 - sibling module (the bound chat is told when a call starts and ends)
 import call_brief  # noqa: E402 - sibling module (context packet in the session instructions)
 import grok_leg  # noqa: E402 - sibling module (Grok Voice as the voice model)
 import tiers  # noqa: E402 - sibling module (fast/medium/slow model lanes)
@@ -53,6 +54,7 @@ import voice_approvals  # noqa: E402 - sibling module (N230: Hermes approval pro
 import guest_voice  # noqa: E402
 import guest_join  # noqa: E402 - sibling module ("add Tek to the call": a second agent for this call only)
 import answer_delivery  # noqa: E402 - sibling module (what each voice has actually said)
+import live_env  # noqa: E402 - sibling module (the call's live environment: engine, model, plugin, time, TV, lanes)
 from subscription_leg import Speaker, SubscriptionLeg  # noqa: E402
 import av  # noqa: E402
 from aiortc.contrib.media import MediaRelay  # noqa: E402
@@ -212,6 +214,13 @@ UPSTREAM_HOST = os.environ.get("HERMES_DASHBOARD_UPSTREAM", "127.0.0.1:9119")
 UPSTREAM = f"http://{UPSTREAM_HOST}"
 SIGNALING = "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas"
 MODEL = "gpt-live-1-codex"
+GPT_VOICE = "sol"
+# A live-environment change goes to GPT-Live as a session.update (new instructions) beside a developer context note.
+# The subscription endpoint is not documented to honour session.update (11-16: it ignored signaling instructions),
+# so the context note is the delivery that is known to land; a provider error answering the update turns it off for
+# the call and never reaches the phone. Z0LIVE_GPT_SESSION_UPDATE=0 sends the note alone.
+GPT_SESSION_UPDATE = os.environ.get("Z0LIVE_GPT_SESSION_UPDATE", "1") != "0"
+ENV_UPDATE_ERROR_WINDOW = 5.0  # seconds after a session.update in which a provider error is attributed to it
 MAX_CALL_SECONDS = max(1, int(os.environ.get("HERMES_VOICE_MAX_CALL_SECONDS", "14400")))
 PROVIDER_CAP_SECONDS = max(10, int(os.environ.get("HERMES_VOICE_PROVIDER_CAP_SECONDS", "7200")))
 MAX_CALLS = 2
@@ -248,7 +257,10 @@ def opens_promise(text: str) -> bool:
     return bool(PROMISE_OPENER.search(text) or PROMISE.search(text))
 
 
-PERSONA = owner_identity.fill("""You are Hermes, speaking with the user in the official Hermes mobile app.
+PERSONA = owner_identity.fill("""You are Hermes, the owner's own agent, speaking with him on a live z0live voice call.
+A "Live environment" note says how z0live sits in his Hermes and which device, voice engine, model,
+Hermes profile and chat model this call runs on, when it started, the time, the TV, lanes and guests; answer those
+questions from the newest such note and never from memory or a guess. A fact it marks unknown is unknown.
 Be natural, brief and direct. Do not speak until the user speaks. While the user tells a longer
 story or thinks out loud, stay quiet and let them keep going: do not fill their pauses with "mm-hm",
 "yeah" or "right". Start answering as soon as the user is clearly done; do not wait for a long silence. Listen while speaking
@@ -459,7 +471,8 @@ if covered is None:  # a pure text check the tier lanes need even with the core 
 ENGINES = {"voice_plan": "gpt-live", "grok_voice": "grok", "on_device": "chained"}
 
 
-def voice_engine() -> str:
+def configured_engine() -> str | None:
+    """The engine setting as written (HERMES_VOICE_ENGINE, else the lanes config); None when it can't be read."""
     forced = os.environ.get("HERMES_VOICE_ENGINE", "").strip()
     if forced:
         return forced
@@ -468,8 +481,12 @@ def voice_engine() -> str:
     try:
         from z0live_desktop import lanes as lanes_mod
         return ENGINES.get(lanes_mod.Lanes().get()["lanes"]["voice"]["actor"], "gpt-live")
-    except Exception:  # noqa: BLE001 - no z0live checkout or a bad config: the subscription voice
-        return "gpt-live"
+    except Exception:  # noqa: BLE001 - no z0live checkout or a bad config
+        return None
+
+
+def voice_engine() -> str:
+    return configured_engine() or "gpt-live"  # no readable setting: the subscription voice
 
 
 def profile_name(raw) -> str:
@@ -936,7 +953,7 @@ class AudioBridge(MediaStreamTrack):
         return frame
 
 
-async def start_subscription(http, peer, persona, voice, trace):
+async def start_subscription(http, peer, persona, voice, trace, leg=None):
     await peer.setLocalDescription(await peer.createOffer())
     payload = {"sdp": peer.localDescription.sdp,
                "session": {"model": MODEL, "instructions": persona,
@@ -953,7 +970,8 @@ async def start_subscription(http, peer, persona, voice, trace):
             if resp.status == 429:
                 raise RuntimeError("The ChatGPT subscription voice quota is exhausted")
             raise RuntimeError(f"Subscription voice signaling failed (HTTP {resp.status})")
-        context_sent(trace, {"type": "signaling.session", "session": payload["session"]}, 0, leg="primary" if persona == PERSONA else "guest")
+        context_sent(trace, {"type": "signaling.session", "session": payload["session"]}, 0,
+                     leg=leg or ("primary" if persona.startswith(PERSONA) else "guest"))
         answer = await resp.text()
         if not answer.startswith("v=0"):
             raise RuntimeError("Subscription voice returned an invalid SDP answer")
@@ -1809,6 +1827,17 @@ class Call:
         self.haiku = None  # WarmHaiku, started once chat context is known
         self.chat = ""   # stored id of the chat Live Voice was started from ('' = hidden voice session)
         self.output_loud_at = self.input_loud_at = float("-inf")
+        # The live environment (live_env): read at call start and re-read every live_env.POLL_SECONDS; a change (engine
+        # setting, lanes, TV, guests, dispatch) goes to the live voice engine and every later lane/Hermes prompt.
+        self.started_wall = time.time()
+        self.client: str | None = None  # phone/desktop, from what the client sent (live_env.client_surface); None = unknown
+        self.env_facts: dict | None = None
+        self.env_key = ""
+        self.env_sent_at = float("-inf")
+        self.env_dirty = asyncio.Event()
+        self.tv_state: dict | None = None  # the TV server's /api/needs `tv` verdict (needs_voice), None = not read yet
+        self.gpt_session_update = GPT_SESSION_UPDATE  # off for the rest of the call once the endpoint rejects it
+        self.env_update_at = float("-inf")  # when a GPT session.update was last sent (its error is attributed to it)
         self.engine = voice_engine()
         if self.engine not in ("gpt-live", "grok"):  # on_device (STT -> model -> TTS) is not built yet
             self.trace("engine.unavailable", wanted=self.engine, using="gpt-live")
@@ -1938,6 +1967,12 @@ class Call:
         if not isinstance(event, dict):
             return
         kind = str(event.get("type", ""))[:80]
+        if from_provider and kind == "error" and self.env_update_rejected(event):
+            return  # the endpoint refused the environment session.update: the context note carries it instead
+        if (from_provider and kind == "session.updated"
+                and time.monotonic() - self.__dict__.get("env_update_at", float("-inf")) <= ENV_UPDATE_ERROR_WINDOW):
+            self.counts["env_session_update_ok"] += 1
+            self.trace("env.session_update_accepted")
         heard, readback_final = None, False
         if from_provider and self.approvals:  # N230: his words while a prompt waits are its answer, not a turn
             try:
@@ -2035,7 +2070,7 @@ class Call:
                     self.protocol.asked.clear()
                     self.protocol.last_request = final_action
             if not handled and live_status.topics(final_action):
-                self.spawn(self.status_answer(did, final_action))
+                self.spawn(self.status_answer(did, final_action, turn=self.card_turn))
         if self.relay and from_provider and heard is None and not self.approvals and not handled:
             if kind == "input_transcript.added" and self.protocol.turn_text["user"]:
                 self.spawn(self.relay.transcript(self.protocol.turn_text["user"], False))
@@ -2074,6 +2109,10 @@ class Call:
         self.trace("call.start", history_items=len(history) if isinstance(history, list) else None)
         try:
             await self.mobile.setRemoteDescription(RTCSessionDescription(sdp=sdp, type="offer"))
+            try:  # local files only (the TV page follows from the watcher's first read, a moment later)
+                await self.read_environment(tv=False)
+            except Exception as exc:  # noqa: BLE001 - the call opens without the block, never fails for it
+                self.trace("env.read_failed", error=type(exc).__name__)
             if self.leg and uplink_drain():
                 drained = install_uplink_drain(self.mobile.getTransceivers())
                 self.uplink_jitter.extend(drained)
@@ -2093,17 +2132,20 @@ class Call:
                     changed = sum(set_uplink_prefetch(t.receiver, prefetch)
                                   for t in self.mobile.getTransceivers() if t.kind == "audio")
                     self.trace("uplink.prefetch", prefetch=prefetch, receivers=changed)
+
             if self.leg:  # Grok Voice: a WebSocket, no provider peer; its speech is our own track
                 if not any(t.kind == "audio" for t in self.mobile.getTransceivers()):
                     raise ValueError("An audio track is required")
                 self.trace("signaling.request", engine="grok")
+                self.leg.persona = self.voice_persona()  # start() sends it as the session's instructions
                 await self.leg.start()
                 self.trace("signaling.answer", status="grok")
                 self.mobile.addTrack(AudioBridge(self.leg.output, self, "output"))  # same level/frame trace
             else:
                 if not any(t.kind == "audio" for t in self.provider.getTransceivers()):
                     raise ValueError("An audio track is required")
-                await start_subscription(self.manager.http, self.provider, PERSONA, "sol", self.trace)
+                await start_subscription(self.manager.http, self.provider, self.voice_persona(), GPT_VOICE, self.trace,
+                                         leg="primary")
             answer = await self.mobile.createAnswer()
             await self.mobile.setLocalDescription(answer)
             context = self.read_history(history)
@@ -2119,7 +2161,7 @@ class Call:
             brief = call_brief.build(history, self.chat, note=self.call_note, cross=self.cross_brief)
             self.brief = brief
             grok = self.guest if isinstance(self.guest, guest_voice.GuestVoice) else None
-            opening = PERSONA + "\n" + (grok.config.grok_primary_note if grok else brief)
+            opening = self.voice_persona() + "\n" + (grok.config.grok_primary_note if grok else brief)
             self.opening_context = self.brief_events(opening, channel)
             snapshot = self.guest_context() if grok else ""
             if self.guest:
@@ -2133,9 +2175,13 @@ class Call:
             self.spawn(self.watchdog())
             self.spawn(self.audio_health())
             self.spawn(needs_voice.run(self))  # blockers out loud while the TV is away (the owner 11-28)
+            self.env_sent_at, self.env_stamp = time.monotonic(), time.time()  # the opening carried the block
+            self.env_dirty.set()  # first full read (TV page) at once, then every live_env.POLL_SECONDS
+            self.spawn(self.watch_environment())
             if self.relay:
                 self.spawn(self.relay_start())
             self.trace("call.negotiated", setup_s=round(time.monotonic() - self.created, 3), context_items=len(context))
+            self.spawn(self.note_chat_start())  # off the setup path: the bound chat learns the call is live
             live_picture()  # warm the cache so the first question already sees the TV and the lanes
             LOG.info("subscription voice negotiated id=%s", self.id)
             return {"ok": True, "session": {"id": self.id},
@@ -2214,7 +2260,8 @@ class Call:
         ledger = self.ledger_brief(max_chars=2500, proof_rule=False)
         parts = ["Shared call background (latest snapshot; not a new request). Stay silent until addressed. "
                  "Use live facts over historical notes; do not repeat prior actions or read this aloud.",
-                 self.brief[:6000], recent,
+                 # stamped at the last delivery, so a turn's refresh only re-sends when something changed
+                 Call.environment_text(self, self.__dict__.get("env_stamp")), self.brief[:6000], recent,
                  "Live right now:\n" + live[:1500] if live else "", ledger]
         return "\n\n".join(p for p in parts if p)
 
@@ -2239,6 +2286,166 @@ class Call:
         except Exception as exc:  # noqa: BLE001 - no lanes for this call; the call itself goes on
             LOG.warning("lanes relay start failed id=%s: %s", self.id, type(exc).__name__)
             self.relay = None
+
+    # ---- the live environment (live_env): what this call runs on, from live sources ----
+    def voice_facts(self) -> tuple[str, str | None, str | None]:
+        """(engine, model, voice) of the leg this call actually runs, never the engine setting."""
+        if self.leg:
+            return "grok", self.leg.model, self.leg.voice
+        return "gpt-live", MODEL, GPT_VOICE
+
+    def guest_facts(self) -> list[str]:
+        out = []
+        guest = self.guest
+        if isinstance(guest, guest_voice.GuestVoice):
+            out.append(f"{guest.config.name} as the second voice ({live_env.ENGINE_LABEL['grok']}, model "
+                       f"{grok_leg.model_id() or live_env.UNKNOWN})")
+        elif isinstance(guest, GPTGuest) and guest.config and not guest.closed:
+            out.append(f"{guest.config.name} as the second voice (Hermes profile {guest.config.profile or 'default'}, "
+                       f"GPT-Live voice {guest.config.voice})")
+        if self.people > 1:
+            out.append(f"{self.people} people sharing the caller's phone (from the chat history)")
+        return out
+
+    def lane_facts(self) -> dict:
+        layout = lane_layout.load()
+        if layout:
+            text = lane_layout.describe(layout)
+        elif TIERS_ON:
+            text = "Answer tiers: " + "; ".join(f"{t} {', '.join(b.get('model', '?') for b in bs)}"
+                                                for t, bs in tiers.load().items()) + "."
+        else:
+            text = "no lane layout saved."
+        if not TIERS_ON:
+            text = ("Saved lane layout: " + text + " The answer-tier lanes do not run on this voice adapter "
+                    "(Z0LIVE_TIERS is off).")
+        if self.relay:
+            text += " The z0live lanes relay is attached."
+        try:
+            mode = json.loads(tiers.CONDUCTOR_STATE.read_text()).get("mode") or None
+        except (OSError, ValueError, AttributeError):
+            mode = None
+        return {"layout": text, "running": lane_layout.running(), "mode": mode}
+
+    def environment_facts(self, tv: bool = True) -> dict:
+        """Every environment fact read now from its owner (files, read-only sqlite and, with tv, one loopback read of
+        the TV server): run it in a thread. A source that does not answer leaves its fact None (unknown)."""
+        engine, model, voice = self.voice_facts()
+        root = Path(__file__).resolve().parents[1]
+        chat_model = None
+        if (used := live_env.session_model(self.profile, self.chat)):
+            chat_model = {"model": used, "source": "session"}
+        elif (cfg := live_env.profile_model(self.profile)):
+            chat_model = {**cfg, "source": "config"}
+        state = self.tv_state
+        screen = live_env.tv_now(0.8) if tv else None
+        if not tv and self.env_facts:  # the setup read skips the TV: keep the page an earlier read found
+            screen = {"page": (self.env_facts.get("tv") or {}).get("page")}
+        return {
+            # A release directory is named for its commit; a dev checkout's name is not one (unknown, not a guess).
+            "release": RELEASE if re.fullmatch(r"[0-9a-f]{7,40}", RELEASE) else None, "rev": ADAPTER_REV,
+            "plugin": live_env.plugin_info(root),
+            "plugin_enabled": live_env.plugin_enabled(self.profile), "profile": self.profile or "default",
+            "client": self.client, "engine": engine, "model": model, "voice": voice,
+            "next_engine": configured_engine(), "chat_model": chat_model, "chat": self.chat or None,
+            "started": self.started_wall, "now": time.time(),
+            "tv": {"present": state.get("present") if isinstance(state, dict) else None,
+                   "why": state.get("why") if isinstance(state, dict) else None,
+                   "page": (screen or {}).get("page")},
+            "lanes": self.lane_facts(), "guests": self.guest_facts(),
+            "dispatch": live_env.dispatch_state(self.profile),
+            "board": live_env.board_counts(live_status.kanban_db()), "disk": live_env.disk_free(),
+        }
+
+    def environment_text(self, now: float | None = None) -> str:
+        """The block from the last read, re-stamped to `now` (no source is re-read). '' before the first read or in
+        an offline replay (live_records off)."""
+        facts = self.__dict__.get("env_facts")  # tests build bare Calls (Call.__new__)
+        if not facts or not self.__dict__.get("live_records", True):
+            return ""
+        return live_env.render(facts, time.time() if now is None else now)
+
+    def env_changed(self):
+        """Something the block names changed (a guest, the TV): re-read and deliver now, not at the next poll."""
+        if "env_dirty" in self.__dict__:
+            self.env_dirty.set()
+
+    def voice_persona(self) -> str:
+        env = Call.environment_text(self)
+        return PERSONA + ("\n\n" + env if env else "")
+
+    async def read_environment(self, tv: bool = True) -> bool:
+        """Re-read every fact; True when something other than the clock changed."""
+        facts = await asyncio.to_thread(self.environment_facts, tv)
+        key = live_env.stable(facts)
+        changed, self.env_facts, self.env_key = key != self.env_key, facts, key
+        return changed
+
+    def deliver_environment(self, reason: str):
+        """The newest block to whichever engine runs this call: Grok gets new instructions (session.update, only
+        `instructions`); GPT-Live gets a session.update (while the endpoint accepts it) and a silent developer
+        note; a second voice gets it too. Lanes and Hermes prompts read environment_text() when they are built."""
+        self.env_stamp = time.time()
+        text = Call.environment_text(self, self.env_stamp)
+        if not text or self.closed:
+            return
+        self.env_sent_at = time.monotonic()
+        engine = self.voice_facts()[0]
+        if self.leg:
+            sent = self.leg.refresh(self.voice_persona())
+            self.trace("env.sent", reason=reason, engine=engine, via="session.update" if sent else "pending", chars=len(text))
+        else:
+            via = ["context"]
+            if self.gpt_session_update and self.provider_ready:
+                self.env_update_at = time.monotonic()
+                self.send({"type": "session.update", "session": {"instructions": self.voice_persona()}}, True,
+                          turn_id=self.trace.turn_id)
+                via.insert(0, "session.update")
+            for event in self.brief_events("Live environment update. " + text):
+                self.send(event, True, turn_id=self.trace.turn_id)
+            self.trace("env.sent", reason=reason, engine=engine, via="+".join(via), chars=len(text))
+        if isinstance(self.guest, guest_voice.GuestVoice):
+            self.refresh_guest_context()
+        elif isinstance(self.guest, GPTGuest) and self.guest.config and not self.guest.closed:
+            self.guest.note(text)
+
+    def env_update_rejected(self, event) -> bool:
+        """A provider error just after a GPT session.update is that update's: swallow it (never the phone's), and
+        send the environment as context only for the rest of the call."""
+        if (time.monotonic() - self.__dict__.get("env_update_at", float("-inf")) > ENV_UPDATE_ERROR_WINDOW
+                or not self.__dict__.get("gpt_session_update")):
+            return False
+        err = event.get("error") if isinstance(event.get("error"), dict) else {}
+        detail = " ".join(str(x) for x in (err.get("message"), err.get("type"), err.get("code"), err.get("param"),
+                                           event.get("message")) if x)
+        if not re.search(r"session\.update|unknown|unsupported|invalid|not (allowed|supported)", detail, re.I):
+            return False
+        self.gpt_session_update = False
+        self.env_update_at = float("-inf")
+        self.counts["env_session_update_rejected"] += 1
+        self.trace("env.session_update_rejected", detail=detail[:300])
+        return True
+
+    async def watch_environment(self):
+        """One per call: re-read the environment every live_env.POLL_SECONDS (or at once when something marks it
+        dirty) and deliver it when it changed, or every live_env.CLOCK_REFRESH so the clock stays near."""
+        while not self.closed:
+            try:
+                await asyncio.wait_for(self.env_dirty.wait(), live_env.POLL_SECONDS)
+            except TimeoutError:
+                pass
+            self.env_dirty.clear()
+            if self.closed:
+                return
+            try:
+                changed = await self.read_environment()
+            except Exception as exc:  # noqa: BLE001 - a bad read never touches the call
+                self.trace("env.read_failed", error=type(exc).__name__)
+                continue
+            if changed:
+                self.deliver_environment("changed")
+            elif time.monotonic() - self.env_sent_at >= live_env.CLOCK_REFRESH:
+                self.deliver_environment("clock")
 
     def speak_for(self, did, text, lane=False):
         if getattr(self, "speak_mode", False):
@@ -2587,12 +2794,15 @@ class Call:
             self.speak_for(did, speech)
         return True
 
+    def owner_features_allowed(self) -> bool:
+        return self.profile != "guest"
+
     def bot_ask(self, did, request, *, final=False):
         """A spoken "ask @pc to list the drive" / "ask the PC bot ..." goes straight to that profile's own Hermes host
         (ask_bot.py; GPT-Live has no tools, so the words are the command). The ask, its delivery id (receipt kind ask)
         and the answer land on this call's ledger item; the answer is spoken when it comes. Never on a guest-profile
         call. One utterance is one ask: the same words again within 20 s are swallowed. True when it was an ask."""
-        if self.profile == "guest":
+        if not Call.owner_features_allowed(self):
             return False
         user = str(self.protocol.turn_text.get("user") or "") if hasattr(self.protocol, "turn_text") else ""
         names = ask_bot.hosts()
@@ -2721,6 +2931,7 @@ class Call:
         duplex.note(duplex.persona)
         self.guest_note(config.primary_note)
         self.spawn(self.renew_subscription(duplex))
+        Call.env_changed(self)  # a guest joined: the environment block names it
         # The guest says hello in its own voice once Hermes's "One sec." is off the phone.
         end = time.monotonic() + 8
         while time.monotonic() < end and not self.closed and (
@@ -2746,6 +2957,7 @@ class Call:
         guest.leave(f"{name} is off the call now.")
         self.guest = None
         self.guest_note(f"{name} has left the call. You are the only voice again; ignore earlier notes about {name}.")
+        Call.env_changed(self)
 
     # ---- N230: Hermes approval prompts on the call ----
     def phrase_profile(self) -> str:
@@ -2880,7 +3092,7 @@ class Call:
     async def status_read(self, topics, request=""):
         return await asyncio.to_thread(live_status.read, topics, self.status_reader(), self.status_clock(), request)
 
-    async def status_answer(self, did, request) -> bool:
+    async def status_answer(self, did, request, *, turn=None) -> bool:
         """N216: a status question (lanes running, hill climbs, blockers, a card or job, latency) is answered from the
         live records read now, with the read time, never by a model or a cached snapshot. Before delegation.start, so
         asking "how many lanes" never starts lanes. The answer is the request's ledger result; the voice is told to say
@@ -2891,11 +3103,15 @@ class Call:
         if self.background_owns(did, request):  # F2: one voice per ask; the delegation's answer is the answer
             self.trace("status.yield", did=did, topics=topics, why="background_owns")
             return False
-        # One utterance is one answer: the owner's turn.done answers it at once, and the voice's delegation of the same
-        # question (if it sends one) within 20 s is swallowed. Probe 11-28 03:16: the voice said "Let me check.", sent
-        # no delegation, and 70 s later said "Three lanes are active right now." (0 TV lanes, 1 card were running).
-        now, key = time.monotonic(), " ".join(sorted(topics)) + "\0" + " ".join(live_status.CARD_ID.findall(request))
+        # Deduplicate a provider's sidecar for this utterance, not a caller's next status check. The same records
+        # can change between consecutive turns, even when the question is identical.
+        now = time.monotonic()
+        key = (self.card_turn if turn is None else turn, tuple(sorted(topics)),
+               tuple(sorted(live_status.CARD_ID.findall(request))))
         recent = self.__dict__.setdefault("status_done", {})
+        for k, checked_at in list(recent.items()):
+            if now - checked_at >= 20:
+                del recent[k]
         if now - recent.get(key, -99) < 20:
             self.trace("status.repeat", did=did, topics=topics)
             return True
@@ -2999,7 +3215,8 @@ class Call:
         if mode != "normal":
             self.trace("lanes.mode", did=did, mode=mode, fast=[b["model"] for b in cfg.get("fast", [])])
 
-        context = tiers.snapshot(self.context_text, list(self.protocol.exchanges), live=live_picture(),
+        live = "\n\n".join(x for x in (Call.environment_text(self), live_picture()) if x)  # in the user turn: SYSTEM stays
+        context = tiers.snapshot(self.context_text, list(self.protocol.exchanges), live=live,
                                  ledger=self.ledger_brief(did, 2500, proof_rule=False))
 
 
@@ -3029,6 +3246,11 @@ class Call:
     def observe_tv_presence(self, tv):
         # serve.py owns the heartbeat freshness threshold (and checks power and manual away).
         self.tv_present = isinstance(tv, dict) and tv.get("present") is True
+        before = self.__dict__.get("tv_state")
+        self.tv_state = tv if isinstance(tv, dict) else None  # None: the TV server didn't answer (unknown)
+        seen = lambda s: s.get("present") if isinstance(s, dict) else None  # noqa: E731
+        if seen(before) != seen(self.tv_state):
+            Call.env_changed(self)  # TV on/off is an environment change: tell the voice now, not at the next poll
 
     def route_readback(self, did, text):
         if lane_cards.away_requested(text):
@@ -3327,8 +3549,9 @@ class Call:
         tv = await asyncio.to_thread(tv_screen)
         said = "\n".join(f"{owner_identity.LABEL if role == 'user' else 'Voice'}: {' '.join(text.split())[:300]}"
                          for role, text in list(self.protocol.exchanges)[-6:])
-        ask = (f"Said on this call so far:\n{said}\n\n" if said else "") + (f"{tv}\n\n" if tv else "") + \
-            f"{owner_identity.LABEL} now asks: {ask}"
+        env = Call.environment_text(self)  # per question, in the user turn: the warm Haiku's system prompt never changes
+        ask = (f"{env}\n\n" if env else "") + (f"Said on this call so far:\n{said}\n\n" if said else "") + \
+            (f"{tv}\n\n" if tv else "") + f"{owner_identity.LABEL} now asks: {ask}"
         text = ""
         if self.haiku:
             began = time.monotonic()
@@ -3456,6 +3679,58 @@ class Call:
             self.trace("chat.anchor", chat=self.anchor, why=why)
         return self.anchor
 
+    async def note_chat_start(self):
+        """Tell the chat this call is bound to (the one its requests land in: the matched chat, else the anchor)
+        that a call started (chat_notes; the z0live plugin's pre_llm_call hook delivers it at that chat's next
+        turn). No binding or no access to owner features: no note. A reconnect joins the open call."""
+        if not (CHAT_CONTINUITY and self.token and Call.owner_features_allowed(self)) or self.closed:
+            return
+        sid = ""
+        if self.chat_lookup and not self.chat:
+            try:
+                self.chat = await asyncio.wait_for(asyncio.shield(self.chat_lookup), 5)
+            except Exception:  # noqa: BLE001 - no matched chat; the anchor may still bind the call
+                self.chat = ""
+        try:
+            sid = self.chat or await self.anchor_chat()
+            if not sid:
+                self.trace("chat.note", phase="start", skipped="no_binding")
+                return
+            routed = "topics" if topic_sessions.ENABLED and not CHAT_TURNS else "chat"
+            got = await asyncio.to_thread(chat_notes.call_started, self.profile, sid, self.id, self.engine,
+                                          requests_here=routed == "chat")
+        except Exception as exc:  # noqa: BLE001 - a note must never break a call
+            self.trace("chat.note", phase="start", chat=sid, error=type(exc).__name__)
+            return
+        if got:
+            self.noted_chat = sid
+        self.trace("chat.note", phase="start", chat=sid, joined=bool(got.get("joined")), written=bool(got))
+
+    async def note_chat_end(self, reason):
+        """The call ended: a facts-only summary file and the end record for the chat noted at start (once; a
+        reconnect's other leg still open keeps the call live). Calls whose start was never noted write nothing."""
+        sid = self.__dict__.get("noted_chat")
+        if not sid:
+            return
+        seconds = round(time.monotonic() - self.created, 1)
+        requests = sum(1 for path in self.hermes_path.values() if path != "host")
+        lines = [f"# z0live call {self.id}", "",
+                 f"- engine: {chat_notes.engine_name(self.engine)}",
+                 f"- started: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time() - seconds))}",
+                 f"- ended: {time.strftime('%Y-%m-%d %H:%M:%S')} ({reason})",
+                 f"- length: {seconds} s",
+                 f"- requests sent to Hermes: {len(self.hermes_path)} ({requests} to this chat or beside it)",
+                 f"- failed requests: {self.counts.get('host_delegation_failed', 0)}",
+                 f"- trace: {getattr(self.trace, 'path', '')}"]
+        try:
+            summary = await asyncio.to_thread(chat_notes.write_summary, self.profile, self.id, lines)
+            ended = await asyncio.to_thread(chat_notes.call_ended, self.profile, sid, self.id, reason=reason,
+                                            requests=requests, summary=summary)
+        except Exception as exc:  # noqa: BLE001 - a note must never break a close
+            self.trace("chat.note", phase="end", chat=sid, error=type(exc).__name__)
+            return
+        self.trace("chat.note", phase="end", chat=sid, ended=ended)
+
     async def ask_chat_slot(self, did, request, sid=None):
         """One admitted request on the chat path: a background agent beside the chat (the fast path: 35k tokens a
         call against the chat's 489k on 11-27), or the chat's own turn when the dashboard says no turn runs in it
@@ -3511,6 +3786,10 @@ class Call:
         self.topic_primed.add(group.key)
 
         def compose(created: bool) -> str:
+            told = self.__dict__.setdefault("env_told", {})
+            key = self.__dict__.get("env_key", "")
+            if created or not primed:  # these carry the block (host_context): the group's chat knows this one
+                told[group.key] = key
             if created:  # a new chat starts empty: the anchored chat's memory and the call's brief, once
                 memory = chat_continuity.chat_memory(self.profile, sid)
                 self.trace("delegation.memory", did=did, chat=sid, chars=len(memory))
@@ -3521,7 +3800,13 @@ class Call:
             said = "\n".join(f"{'Caller' if role == 'user' else 'Voice'}: {' '.join(text.split())[:400]}"
                              for role, text in list(self.protocol.exchanges)[-4:])
             led = self.ledger_brief(did)
+            # A follow-up repeats the environment only when it changed since this chat last saw it: the chat keeps
+            # one copy per change, not one per request.
+            env = Call.environment_text(self) if told.get(group.key) != key else ""
+            if env:
+                told[group.key] = key
             return (stream_rule + f"the owner asked this on the same live voice call; answer in a few short spoken sentences."
+                    + (f"\n\n{env}" if env else "")
                     + (f"\n\nSaid on the call since:\n{said}" if said else "") + (f"\n\n{led}" if led else "")
                     + f"\n\nRequest: {request}")
 
@@ -3594,8 +3879,9 @@ class Call:
         up in the wrong repo (11-22 film call, take 7)."""
         led = self.ledger_brief(did) if ledger else ""
         cross = self.__dict__.get("cross_brief") or ""
+        env = Call.environment_text(self)  # the request's own text (a user turn), so the chat's cached prefix is untouched
         if not (self.context_text or self.call_note or cross):
-            return led
+            return "\n\n".join(x for x in (env, led) if x)
         # The written brief the primary voice opened with (without its voice-only framing): it can name what the
         # chat's lines do not ("PR 28" is kvnloo/hermes-android#28). Without one, the primary's brief is a digest of
         # the same chat lines, which follow in full.
@@ -3604,7 +3890,7 @@ class Call:
         chat += f"\n\n{cross}" if cross else ""
         said = "\n".join(f"{'Caller' if role == 'user' else 'Voice'}: {' '.join(text.split())[:400]}"
                          for role, text in list(self.protocol.exchanges)[-6:])
-        return (f"{CALL_CONTEXT}{note}{chat}"
+        return (f"{CALL_CONTEXT}{note}{chat}" + (f"\n\n{env}" if env else "")
                 + (f"\n\nSaid on the call so far:\n{said}" if said else "")
                 + (f"\n\n{led}" if led else ""))
 
@@ -3631,8 +3917,10 @@ class Call:
             return context + (f"\n\n{led}" if led else "") + "\n\nRequest: " + request
         said = "\n".join(f"{owner_identity.LABEL if role == 'user' else 'Voice'}: {text[:400]}"
                          for role, text in list(self.protocol.exchanges)[-6:])
+        env = Call.environment_text(self)
         return (owner_identity.fill("The owner asked this on a live voice call.") + f" Answer it on its own, in a few short spoken sentences."
-                f"\n\nRecent call:\n{said or '(none)'}" + (f"\n\n{led}" if led else "") + f"\n\nRequest: {request}")
+                + (f"\n\n{env}" if env else "")
+                + f"\n\nRecent call:\n{said or '(none)'}" + (f"\n\n{led}" if led else "") + f"\n\nRequest: {request}")
 
     async def sleep(self, seconds):  # the replay runs this on its own clock
         await asyncio.sleep(seconds)
@@ -3786,8 +4074,8 @@ class Call:
         trace = guest.trace if guest else self.trace
         try:
             candidate.attach(self.subscribe_mic())
-            await start_subscription(self.manager.http, candidate.peer, guest.persona if guest else PERSONA,
-                                     guest.config.voice if guest else "sol", trace)
+            await start_subscription(self.manager.http, candidate.peer, guest.persona if guest else self.voice_persona(),
+                                     guest.config.voice if guest else GPT_VOICE, trace, leg=source)
             await candidate.ready.wait()
             # Prefer a quiet boundary. A job that outlasts the deadline can still enqueue its answer.
             while time.monotonic() < deadline - 2 and not owner.closed and (
@@ -3808,6 +4096,9 @@ class Call:
             opening = self.brief_events(guest.persona) if guest else self.opening_context
             if not guest and duplex and duplex.floor.available:
                 opening = opening + self.brief_events(duplex.config.primary_note)
+            env = Call.environment_text(self)
+            if env:  # the opening's block is as old as the call: the renewed session gets the newest one
+                opening = opening + self.brief_events("Live environment update. " + env)
             for event in opening + self.brief_events(summary):
                 candidate.channel.send(json.dumps(event))
                 if not guest:
@@ -3893,6 +4184,7 @@ class Call:
                                     "seconds": round(time.monotonic() - self.created, 1),
                                     "counts": dict(self.counts)})
         await self.maybe_handoff(reason)
+        await self.note_chat_end(reason)
         self.trace("call.closed", reason=reason, seconds=round(time.monotonic() - self.created, 1),
                    counts=dict(self.counts))
         self.trace.close()
@@ -3963,6 +4255,7 @@ async def session(request):
     except (ValueError, AttributeError):
         raise web.HTTPBadRequest(text="A valid SDP offer is required") from None
     call = Call(manager, profile_name(request.headers.get("X-Hermes-Profile") or request.query.get("profile")))
+    call.client = live_env.client_surface(request.headers, data)  # phone/desktop only from what the client sent
     auth = request.headers.get("Authorization", "")
     call.token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
     manager.calls[call.id] = call
