@@ -18,6 +18,7 @@ from pathlib import Path
 from aiohttp import ClientTimeout
 
 import brief_compress
+import owner
 import lane_layout
 
 CLAUDE = "claude-subscription-directsdk-experimental"
@@ -37,11 +38,13 @@ URL = os.environ.get("Z0LIVE_LANE_URL", "http://127.0.0.1:8646/v1/ask")
 SKIP = re.compile(r"(\bSKIP\b|^\W*(model guard|the hook flagged))")
 # v2 (11-19): v1 said "any lookup you cannot do from the text below" and Gemma 4 E4B / Qwen3.5-9B / LFM3 then
 # skipped general knowledge ("What's the capital of Canada?" -> SKIP) while Haiku did not.
-SYSTEM = ("You are the {tier} lane on Kevin's live voice call; what you write may be spoken aloud. Answer in one or "
+SYSTEM = owner.fill("You are the {tier} lane on the owner's live voice call; what you write may be spoken aloud. Answer in one or "
           "two short spoken sentences, most important fact first. Answer general knowledge, math and reasoning "
-          "yourself. For Kevin's own plans and facts use only the conversation and context below. Reply with exactly "
+          "yourself. For the owner's own plans and facts use only the conversation and context below. Reply with exactly "
           "SKIP and nothing else when the request needs his phone, screen, apps, files, messages, email or any "
-          "action; needs live data such as weather, news or the state of his builds; or asks a personal fact that "
+          "action; needs live data such as weather, news or the state of his builds, devices, installs, IP addresses, "
+          "services or settings (the context below is history and can be hours old, so never state those from it); "
+          "or asks a personal fact that "
           "is not in the context. Never say you can't do something; reply SKIP instead (his Hermes chat, which has "
           "the tools, is already on it). Never invent numbers or claim something worked. Exception: when the context "
           "below includes 'Live lanes' or what his TV shows, that IS live data: answer questions about running lanes, "
@@ -67,6 +70,37 @@ def load() -> dict:
 
 
 CONDUCTOR_STATE = Path(os.environ.get("Z0LIVE_CONDUCTOR", str(Path.home() / ".local/share/z0live/conductor"))) / "state.json"
+
+# Semantic-router fast lane (the owner, call 11-28: "we have hundreds of models via Semantic Router ... you're not using
+# any of them"). Measured 11-28 on 12 neutral asks with this tier prompt: vllm-sr/turbo (Groq gpt-oss) 0.4 s p50
+# vs luna 1.3 s / terra 1.4 s, same answers and the same SKIPs. Its hosts are third-party free tiers, so policy/RULES.md
+# decides when it may run: "anything that sees the owner's message text ... runs on Claude or local models only", except
+# "Turbo mode stacks ... sr:free" when the owner turns turbo on. So the router lane races only while the TV conductor is
+# in turbo/ultra (his spoken switch), and gets the bare request (race() never sends it the brief, TV or call). In
+# normal mode any router binding, even one written into the layout, is dropped. Z0LIVE_SR_FAST=off disables it.
+SR_FAST = {"provider": "custom", "model": os.environ.get("Z0LIVE_SR_FAST_MODEL", "vllm-sr/turbo")}
+SR_MODES = ("turbo", "ultra")
+
+
+def conductor_mode(path: Path | None = None) -> str:
+    """The TV conductor's lane mode (normal / turbo / ultra); "normal" when the state file can't be read."""
+    try:
+        mode = json.loads((path or CONDUCTOR_STATE).read_text()).get("mode")
+    except (OSError, ValueError, AttributeError):
+        return "normal"
+    return mode if mode in ("normal",) + SR_MODES else "normal"
+
+
+def for_request(cfg: dict, mode: str | None = None) -> dict:
+    """The tiers one request races: `cfg` with the router lane added to the fast tier in turbo/ultra, and every router
+    (base_url) binding removed otherwise. Never mutates `cfg`."""
+    mode = conductor_mode() if mode is None else mode
+    allow = bool(lane_layout.SR_URL) and mode in SR_MODES and os.environ.get("Z0LIVE_SR_FAST", "auto") != "off"
+    out = {t: [b for b in bs if not is_router(b) or (allow and b.get("base_url") == lane_layout.SR_URL)]
+           for t, bs in cfg.items()}
+    if allow and not any(b.get("base_url") for b in out.get("fast", [])):
+        out["fast"] = [dict(SR_FAST, base_url=lane_layout.SR_URL)] + list(out.get("fast", []))
+    return {t: bs for t, bs in out.items() if bs}
 
 
 def live_facts(now: float | None = None, path: Path | None = None) -> str:
@@ -101,7 +135,7 @@ BRIEF_BUDGET = 2810  # C56-live-compress: halves cold lane first answer vs the 6
 def snapshot(brief: str, exchanges, live: str = "", ledger: str = "") -> str:
     """The one context every lane sees: what is live now, the chat brief, the call's request ledger (earlier answers,
     promises, proof), then the call so far."""
-    turns = "\n".join(f"{'Kevin' if role == 'user' else 'You'}: {text}" for role, text in exchanges)
+    turns = "\n".join(f"{owner.LABEL if role == 'user' else 'You'}: {text}" for role, text in exchanges)
     return (f"{live}\n\n" if live else "") + \
            (f"Context from his Hermes chat:\n{brief_compress.compress_brief(brief, BRIEF_BUDGET)}\n\n" if brief else "") + \
            (f"{ledger}\n\n" if ledger else "") + \
@@ -112,7 +146,7 @@ async def ask_router(http, binding, system, user, timeout):
     """A semantic-router lane (vllm-sr on the mbp, OpenAI-compatible): it picks a free upstream per request, so the
     adapter calls it directly; lane_server stays Hermes-logins only. Only lane_layout.SR_URL is allowed."""
     import time
-    if binding.get("base_url") != lane_layout.SR_URL:
+    if not lane_layout.SR_URL or binding.get("base_url") != lane_layout.SR_URL:
         raise RuntimeError("base_url not allowed")
     began = time.monotonic()
     body = {"model": binding["model"], "max_tokens": 300, "temperature": 0,
@@ -126,8 +160,12 @@ async def ask_router(http, binding, system, user, timeout):
     return {"text": text, "first_s": round(time.monotonic() - began, 3)}
 
 
+def is_router(binding):
+    return binding.get("provider") == "custom" or bool(binding.get("base_url"))
+
+
 async def ask(http, binding, system, user, timeout):
-    if binding.get("base_url"):
+    if is_router(binding):
         return await ask_router(http, binding, system, user, timeout)
     body = {**binding, "system": system, "user": user, "max_tokens": 300, "timeout": timeout}
     async with http.post(URL, json=body, timeout=ClientTimeout(total=timeout + 2)) as resp:
@@ -142,7 +180,7 @@ async def race(http, tier, bindings, context, request):
     system = SYSTEM.format(tier=tier) + ("\n\n" + context if context else "")
     # A router lane goes to third-party free hosts: it gets the request only, never the chat brief, TV or call.
     bare = SYSTEM.format(tier=tier)
-    jobs = {asyncio.ensure_future(ask(http, b, bare if b.get("base_url") else system, request, DEADLINE[tier])):
+    jobs = {asyncio.ensure_future(ask(http, b, bare if is_router(b) else system, request, DEADLINE[tier])):
             b["model"] for b in bindings}
     errors, pending = {}, set(jobs)
     try:

@@ -1,7 +1,9 @@
 """jobs.py with a fake `hermes` (a script that reads a state file) and a stub ledger module. Made-up briefs only."""
 import json
 import os
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -59,6 +61,7 @@ def items(call=None, open_only=False):
 class JobsTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
         hermes = self.tmp / "hermes"
         hermes.write_text(FAKE_HERMES)
         hermes.chmod(hermes.stat().st_mode | stat.S_IEXEC)
@@ -269,6 +272,19 @@ class JobsTest(unittest.TestCase):
         self.assertEqual(self.jobs.stop(r["id"])["state"], "dropped")
         time.sleep(0.3)
         self.assertEqual(self.jobs._read(r["id"])["synced"], "dropped")
+
+
+class NoTmpLeakTest(unittest.TestCase):
+    """One JobsTest run under a fresh TMPDIR must leave that TMPDIR empty (it used to leave one dir per test)."""
+
+    def test_suite_leaves_no_tmp_dirs(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        env = dict(os.environ, TMPDIR=str(root), PYTHONDONTWRITEBYTECODE="1")
+        p = subprocess.run([sys.executable, "-m", "unittest", "-q", "test_jobs.JobsTest"], cwd=HERE, env=env,
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+        self.assertEqual(sorted(x.name for x in root.iterdir()), [])
 
 
 if __name__ == "__main__":

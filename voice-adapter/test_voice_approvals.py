@@ -1,4 +1,5 @@
 """Approval notices have no microphone authorization path."""
+import asyncio
 import json
 import os
 import unittest
@@ -52,9 +53,11 @@ class CallTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("authenticated Hermes approval interface", call.speak_for.call_args.args[1])
             self.assertNotIn("touch", repr(call.trace.call_args_list))
             with mock.patch.object(va.RunsClient, "_json") as rpc:
-                for _ in range(2):
+                for idx, text in enumerate(("Approved.", "I think I approve?", "Blue harbor lantern",
+                                            "Blue harbor lantern", "Do not approve")):
                     call.message(json.dumps({"type": "turn.done", "turn": {
-                        "role": "user", "transcript": "Blue harbor lantern"}}), True)
+                        "id": f"fixture-{idx}", "role": "user", "transcript": text}}), True)
+                await asyncio.sleep(0)
                 rpc.assert_not_called()
             self.assertEqual(set(call.approvals), {("example", "run-1", "request-1")})
             call.profile = "guest"

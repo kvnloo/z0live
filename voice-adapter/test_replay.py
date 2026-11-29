@@ -56,7 +56,7 @@ class ReplayContract(unittest.TestCase):
         self.assertEqual(report["unanswered"], [])
 
     def test_a_request_past_the_side_bound_is_queued_not_folded_into_the_running_turn(self):
-        # Take 7 of the 11-22 film call, chat path: Kevin's long-run ask waited behind a running turn while the voice
+        # Take 7 of the 11-22 film call, chat path: the owner's long-run ask waited behind a running turn while the voice
         # said "Got it, I'll handle that". With the chat turn and SIDE_MAX background agents busy, the next request
         # was still submitted into the busy chat: the dashboard redirected the running turn, so that request had no
         # answer of its own and the first request was answered with the redirect's words. Now it waits for a free
@@ -122,7 +122,7 @@ class ReplayContract(unittest.TestCase):
         self.assertEqual([text.rsplit("Request: ", 1)[-1] for _, _, text in sent],
                          ["Can you look at my studio and tell me how much disk space is free right now"])
 
-    def test_one_lane_answer_per_request_then_hermes(self):
+    def test_only_hermes_answers_the_request(self):
         # 11-20 15:17 call: three lane answers and Hermes landed within 4.4 s; the voice spoke a garbled merge
         # and the listener asked "can you repeat the question, you kinda cut off".
         rows = (turn(25.0, 33.6, "user", "He is an intern, ask him an easy first question about the dashboard", "u1")
@@ -134,7 +134,8 @@ class ReplayContract(unittest.TestCase):
                 + turn(36.6, 56.85, "assistant", "Okay, hey Vinay, easy start.", "a2")
                 + turn(60.0, 63.4, "user", "Thanks, that works", "u2"))
         report = run(rows)
-        self.assertEqual(report["max_finals_per_delegation"], 2)  # the first lane answer, then Hermes (it adds)
+        self.assertEqual(report["max_finals_per_delegation"], 1)
+        self.assertIn("first thing you would change", report["answers"]["d1"])
 
     def test_a_long_hermes_turn_does_not_hold_a_later_request(self):
         # 11-20 10:42 call: a usage check ran 95 s in the chat. Requests made meanwhile joined that turn
@@ -150,7 +151,7 @@ class ReplayContract(unittest.TestCase):
         self.assertLess(report["own_answer_s"]["d2"], 10)  # its own work (6 s), not the long turn's 95 s
         self.assertLess(report["own_answer_s"]["d1"], 100)  # the long work still lands, spoken when it does
 
-    def test_a_long_hermes_request_gets_a_spoken_receipt_within_seconds(self):
+    def test_a_long_hermes_request_stays_quiet_until_its_answer(self):
         # A0190: "On it", then minutes of silence (8 of 23 delegations ran over 60 s on 11-20). Task I (11-27): the
         # voice's ack is the call's first status line, so a receipt 8 s after it was a burst; a request the voice never
         # acked still hears the receipt within seconds, an acked one hears its first status line one gap after the ack.
@@ -158,13 +159,14 @@ class ReplayContract(unittest.TestCase):
                 + delegation(9.8, "d1", "usage left")
                 + hermes("d1", 95, "You have about forty percent left on the main account."))
         report = run(rows)
-        self.assertLessEqual(report["receipt_s"].get("d1", 999), 12)
+        self.assertEqual(report["receipt_s"], {})
+        self.assertIn("forty percent", report["answers"]["d1"])
         self.assertEqual(report["duplicate_finals"], {})
         import mobile_live
         r, report = replay_rows(rows[:2] + turn(10, 11, "assistant", "On it.", "a1") + rows[2:])
         status = [t for t, x in said_to(r, "d1") if mobile_live.status_line(x)]
-        self.assertGreaterEqual(report["receipt_s"]["d1"], mobile_live.STATUS_GAP, "no receipt right after the ack")
-        self.assertTrue(status and 11 + mobile_live.STATUS_GAP <= status[0] <= 11 + mobile_live.STATUS_GAP + 5, status)
+        self.assertEqual(status, [])
+        self.assertIn("forty percent", report["answers"]["d1"])
 
     def test_a_failed_background_agent_is_spoken_not_silent(self):
         rows = (turn(5, 10, "user", "Check every server we run", "u1") + delegation(9.8, "d1", "servers")
@@ -296,11 +298,11 @@ def guest_speech(t0, t1, text, tid):
     return [{**row, "src": "guest"} for row in speech(t0, t1, text, tid)]
 
 
-# Two people at one phone (Kevin and a friend) and two bots (Hermes, Tek). Take 7 of the 11-22 film call: timing and
+# Two people at one phone (the owner and a friend) and two bots (Hermes, Tek). Take 7 of the 11-22 film call: timing and
 # event order from its trace, words made up.
 PEOPLE = [{"role": "user", "content": [{"type": "input_text", "text": "status on the laptop beta?"}]},
           {"role": "assistant", "content": [{"type": "output_text", "text": "This call has two people at the desk, "
-                                             "Kevin and his friend Sam, and two bots: Hermes and Tek. When Kevin and "
+                                             "The owner and his friend Sam, and two bots: Hermes and Tek. When the owner and "
                                              "Sam talk to each other, stay quiet."}]}]
 
 
@@ -308,7 +310,7 @@ def take7(handoff="Got it, I'll handle that and keep receipts."):
     """Take 7 of the 11-22 film call, both legs; `handoff` is the voice's own line as it hands line 3 to Hermes. Lines 0, 1 and 5 are the people talking to each other; 2 and 3 are
     to Hermes (by name, then the next request in that exchange); 4 is to Tek by name."""
     return (GUEST
-                # 0. friend -> Kevin
+                # 0. friend -> the owner
                 + heard(6.2, 12.3, "Hey, wait, is the dark mode on your laptop yet? I don't see it on mine", "g0", "guest")
                 + heard(6.8, 12.9, "Hey, wait, is the dark mode on your laptop yet? I don't see it on mine", "p0")
                 + guest_delegation(11.75, "gd0", "Hey, wait, is the dark mode on your laptop yet?")
@@ -316,13 +318,13 @@ def take7(handoff="Got it, I'll handle that and keep receipts."):
                 + hermes("d0", 40, "Your laptop is on last night's build.")
                 + guest_speech(12.0, 14.6, "Yeah, let me check that quickly.", "ga0")
                 + speech(12.95, 14.7, "I'll check your laptop quickly.", "a0")
-                # 1. Kevin -> friend
+                # 1. The owner -> friend
                 + heard(13.4, 17.8, "No. I think it's still last night's build", "p1")
                 + heard(13.0, 19.0, "No. I think it's still last night's build", "g1", "guest")
                 + guest_delegation(18.7, "gd1", ". I think it's still last night's build")
                 + speech(17.9, 23.6, "Mm-hm. Yeah, it's still on the older build.", "a1")
                 + guest_speech(19.1, 22.0, "Thanks, checking that now.", "ga1")
-                # 2. Kevin -> Hermes, by name
+                # 2. The owner -> Hermes, by name
                 + heard(23.2, 27.8, "Hermes, what's actually on my laptop right now versus the beta", "p2")
                 + heard(22.6, 27.9, "Hermes, what's actually on my laptop right now versus the beta", "g2", "guest")
                 + delegation(27.0, "d2", "Hermes, what's actually on my laptop right now versus the beta")
@@ -330,7 +332,7 @@ def take7(handoff="Got it, I'll handle that and keep receipts."):
                 + hermes("d2", 12, "Your laptop runs build 9. The beta has twenty newer changes.")
                 + speech(28.0, 40.9, "I'll take a quick look. Your laptop runs build 9. The beta has twenty newer "
                                      "changes.", "a2")
-                # 3. Kevin -> Hermes, the next request in that exchange (no name)
+                # 3. The owner -> Hermes, the next request in that exchange (no name)
                 + heard(40.2, 52.6, "Yeah. Shipped isn't done. Get all of it onto my laptop, prove each one, and "
                                     "make it update itself. Take as long as you need, just send receipts", "p3")
                 + heard(41.6, 52.7, "Yeah. Shipped isn't done. Get all of it onto my laptop, prove each one, and "
@@ -365,8 +367,8 @@ def replayed(rows, history=PEOPLE):
 
 class PeopleOnTheCall(unittest.TestCase):
     def test_bots_stay_quiet_while_the_people_talk_to_each_other(self):
-        # Take 7: the friend's "Is the glass theme on your phone yet?" (to Kevin) ran a Hermes job that checked the
-        # phone, Tek drafted a reply, and Kevin's "No, I think it's still last night's build" got bot speech too.
+        # Take 7: a question from the friend to the owner ran a Hermes job that checked the
+        # phone, Tek drafted a reply, and the owner's reply got bot speech too.
         r = replayed(take7())
         self.assertEqual([did for did, _ in r.requests], ["d2", "d3"], "Hermes runs only the two requests to it")
         self.assertEqual(len(r.guest_asked), 1, "Tek's Hermes runs only the question to Tek")
@@ -377,8 +379,8 @@ class PeopleOnTheCall(unittest.TestCase):
         self.assertNotIn("I'll check", after_tek)
 
     def test_with_hermes_the_only_bot_it_stays_quiet_while_the_people_talk_to_each_other(self):
-        # Take 7's lines with no second voice on the call (Kevin, a friend and Hermes). The people gate lived only in
-        # the two-voice path, so here Hermes still ran the friend's question to Kevin and answered Kevin's reply.
+        # Take 7's lines with no second voice on the call (the owner, a friend and Hermes). The people gate lived only in
+        # the two-voice path, so here Hermes still ran the friend's question to the owner and answered the owner's reply.
         r = replayed([row for row in take7() if row.get("src") != "guest"])
         self.assertEqual([did for did, _ in r.requests], ["d2", "d3"],
                          "Hermes runs its named request and the next request in that exchange, nothing else")
@@ -390,7 +392,7 @@ class PeopleOnTheCall(unittest.TestCase):
         self.assertEqual(after, "", "the friend's reaction to Tek gets no reply from Hermes")
 
     def test_with_one_person_on_the_call_an_unnamed_question_still_goes_to_hermes(self):
-        # Control: the gate is for calls with more than one person. Alone with Hermes, Kevin never says its name.
+        # Control: the gate is for calls with more than one person. Alone with Hermes, the owner never says its name.
         r = replayed([row for row in take7() if row.get("src") != "guest"], history=None)
         self.assertIn("d0", [did for did, _ in r.requests])
         self.assertTrue("".join(text for t, text in r.heard if t < 27.8), "Hermes answers out loud")
@@ -422,7 +424,7 @@ class PeopleOnTheCall(unittest.TestCase):
         self.assertFalse([text for text in about if mobile_live.promises_new_work(text)])
 
     def test_a_request_the_bot_talks_over_is_judged_on_the_whole_utterance(self):
-        # Take 10: Kevin began his long-run ask 12 ms after Hermes's answer ended; 1.4 s in, Hermes's voice said
+        # Take 10: The owner began his long-run ask 12 ms after Hermes's answer ended; 1.4 s in, Hermes's voice said
         # "Right" over him. That output committed his turn as final at "Yeah, merged isn't" (no request in it yet), so
         # it was taken for people talk and the ask never reached Hermes. His turn.done came 8 s later with all of it.
         ask = "Yeah, merged isn't done. Get all of it onto my laptop, prove each one, and make it update itself"
@@ -446,7 +448,7 @@ class PeopleOnTheCall(unittest.TestCase):
                 + [{"t": 52.3, "src": "provider", "rx": {"type": "turn.done", "turn": {
                     "id": "p3", "role": "user", "transcript": ask, "start_ms": 41800, "end_ms": 51400}}}]
                 + hermes("d3", 20, "That run is already going as card 7.")
-                # Kevin's mic stayed loud through his ask while its words trailed (the trace's input spans)
+                # The owner's mic stayed loud through his ask while its words trailed (the trace's input spans)
                 + [{"t": 42.4, "input_loud": True}, {"t": 51.4, "input_loud": False}])
         r = replay.Replay([{"t": 0.5, "src": "provider", "rx": {"type": "session.started"}}] + rows, history=PEOPLE)
         import asyncio
@@ -454,11 +456,11 @@ class PeopleOnTheCall(unittest.TestCase):
         # On the call the voice obeyed the people note sent at 44.0 s and never delegated; the replay's recorded voice
         # delegates anyway, so the contract is that no such note goes out while the ask is still being spoken.
         notes = [t for t, event in r.sent if "talking to each other" in json.dumps(event)]
-        self.assertEqual(notes, [], "no people-talk note while Kevin's request to Hermes is still being spoken")
+        self.assertEqual(notes, [], "no people-talk note while the owner's request to Hermes is still being spoken")
         self.assertEqual([did for did, _ in r.requests], ["d2", "d3"], "the long-run ask reaches Hermes")
 
     def test_an_answer_waits_until_the_caller_has_finished_the_next_request(self):
-        # Take 11: Hermes's answer to line 2 reached the voice at 51.0 s, 8 s into Kevin's long-run ask (turn.done at
+        # Take 11: Hermes's answer to line 2 reached the voice at 51.0 s, 8 s into the owner's long-run ask (turn.done at
         # 52.1). The voice answered the ask from it and never handed the ask to Hermes.
         ask = "Yeah, merged isn't done. Get all of it onto my laptop, prove each one, and make it update itself"
         words = ask.split()
@@ -694,7 +696,7 @@ BOATS = "How many boat sandboxes are live right now?"
 
 
 def lane_card_call():
-    """A request whose TV lanes finish while Kevin talks and the voice answers, then one he moved on from."""
+    """A request whose TV lanes finish while the owner talks and the voice answers, then one he moved on from."""
     ask = {"id": "a1", "call": "{call}", "text": BOATS, "state": "running", "lanes": []}
     sol = card_lane("a1-1", "sol 6.2", "9 boat sandboxes live, all idle.")
     haiku = card_lane("a1-2", "haiku 5.5", "The oldest boat is three days old.")
@@ -711,7 +713,7 @@ def lane_card_call():
 class LaneCardsOnTheCall(unittest.TestCase):
     """Task E (11-27): the conductor's lane cards only reached the TV; none of them was heard on the call."""
 
-    def test_a_lane_card_is_spoken_after_the_floor_frees_and_stays_quiet_once_kevin_moved_on(self):
+    def test_a_lane_card_does_not_race_background_but_still_reaches_the_ledger(self):
         import asyncio
         with tempfile.TemporaryDirectory() as d:
             state = Path(d) / "state.json"
@@ -721,18 +723,11 @@ class LaneCardsOnTheCall(unittest.TestCase):
             asyncio.run(r.run())
         spoken = [(t, kw) for t, ev, kw in r.cards if ev == "lanes.card_spoken"]
         skipped = [(t, kw) for t, ev, kw in r.cards if ev == "lanes.card_skipped"]
-        self.assertEqual(len(spoken), 1, r.cards)
-        t, kw = spoken[0]
-        self.assertEqual((kw["did"], kw["lanes"], kw["text"]), ("d1", ["a1-1"], "Sol lane: 9 boat sandboxes live, all idle."))
-        self.assertGreaterEqual(t, 37)  # Kevin spoke 29-34 and the voice answered until 36: never over either
-        finals = [(at, e) for at, e in r.sent if "Sol lane:" in "".join(c.get("text", "") for c in e.get("content", []))]
-        self.assertEqual([(e["delegation_item_id"], e["channel"]) for _, e in finals], [("d1", "speakable")])
-        # Not dropped: the card of the request Kevin moved on from is one short "earlier lane" line and a ledger result.
-        self.assertEqual([(kw["reason"], kw["lanes"]) for _, kw in skipped], [("earlier", ["a1-2"])])
+        self.assertEqual(spoken, [], r.cards)
+        self.assertEqual([(kw["reason"], kw["lanes"]) for _, kw in skipped],
+                         [("background_owns", ["a1-1"]), ("background_owns", ["a1-2"])])
         earlier = [(t, kw) for t, ev, kw in r.cards if ev == "lanes.card_earlier_spoken"]
-        self.assertEqual([kw["lanes"] for _, kw in earlier], [["a1-2"]], r.cards)
-        self.assertIn("An earlier lane finished", earlier[0][1]["text"])
-        by_item = {i["text"]: i for i in r.ledger_items}
+        self.assertEqual(earlier, [], r.cards)
         self.assertTrue(any(res["by"].startswith("lane:") for i in r.ledger_items for res in i["results"]),
                         "every finished card is a result on its request's item")
 
@@ -772,7 +767,7 @@ class HermesPathNeverSilent(unittest.TestCase):
         import mobile_live
         with patch.object(mobile_live, "CHAT_TURNS", True, create=True):
             r, report = replay_rows(rows)
-        self.assertEqual(r.chat_submits, [], "a busy chat never gets a prompt.submit (it redirects Kevin's turn)")
+        self.assertEqual(r.chat_submits, [], "a busy chat never gets a prompt.submit (it redirects the owner's turn)")
         self.assertEqual(report["held"], [])
         self.assertLess(report["own_answer_s"]["d1"], 12)
 
@@ -789,8 +784,8 @@ class HermesPathNeverSilent(unittest.TestCase):
         self.assertEqual(report["held"], [])
         self.assertIn("210 gigabytes", report["answers"].get("d1", ""))
 
-    def test_a_long_request_hears_one_receipt_then_quiet_and_still_gets_its_answer(self):
-        # 120608 at 84.9 s: one receipt at 8 s, then 224 s of silence before the chat turn answered. Kevin, 11-27: after
+    def test_a_long_request_hears_no_stock_receipt_and_still_gets_its_answer(self):
+        # 120608 at 84.9 s: one receipt at 8 s, then 224 s of silence before the chat turn answered. The owner, 11-27: after
         # the kickoff the voice does not have to say anything: one receipt line, no progress or cap lines after it.
         rows = (turn(80, 84.5, "user", "Sort every photo from the trip into albums by day", "u1")
                 + delegation(84.9, "d1", "sort the trip photos") + turn(85, 86, "assistant", "Let me check.", "a1")
@@ -799,15 +794,12 @@ class HermesPathNeverSilent(unittest.TestCase):
         r, report = replay_rows(rows)
         lines = said_to(r, "d1")
         status = [(round(t - 84.9, 1), x) for t, x in lines if mobile_live.status_line(x)]
-        self.assertEqual(len(status), 1, status)
-        self.assertTrue(status[0][1].startswith("Still working on that"), status)
-        for _, x in status:
-            self.assertFalse(mobile_live.promises_new_work(x), x)
+        self.assertEqual(status, [])
         self.assertFalse([x for _, x in lines if "seconds so far" in x or x.startswith("No answer")], lines)
         self.assertIn("sorted into six albums", report["answers"].get("d1", ""), "the late answer is still spoken")
-        self.assertGreaterEqual(report["receipt_s"]["d1"], 45, "the ack was the receipt: the first status line waits a gap")
 
-    def test_no_progress_line_while_kevin_is_talking(self):
+
+    def test_no_progress_line_while_owner_is_talking(self):
         rows = (turn(5, 10, "user", "Check how much of my usage I have left across every account", "u1")
                 + delegation(9.8, "d1", "usage left") + turn(10, 11, "assistant", "On it.", "a1")
                 + hermes("d1", 120, "You have about forty percent left on the main account.")
@@ -820,10 +812,7 @@ class HermesPathNeverSilent(unittest.TestCase):
         r, _ = replay_rows(rows)
         status = [t for t, x in said_to(r, "d1") if mobile_live.status_line(x)]
         self.assertFalse([t for t in status if 14.0 <= t < 50.2], status)
-        # The ack at 11 s holds the gap to 56 s; the one receipt plays then, and nothing follows it.
-        self.assertTrue(any(50.2 <= t <= 11 + mobile_live.STATUS_GAP + 2 for t in status),
-                        ("the deferred line plays once he stops and the gap allows", status))
-        self.assertEqual(len(status), 1, status)
+        self.assertEqual(status, [])  # no factual partial in this tape, even after speech ends
 
     def test_a_quick_background_answer_hears_no_status_line(self):
         rows = (turn(5, 10, "user", "What is on my calendar today?", "u1") + delegation(9.8, "d1", "calendar")
@@ -863,11 +852,11 @@ class OneStatusBudget(unittest.TestCase):
         spoken = sorted([(t, "ack") for t in acks] + [(t, "status") for t in status])
         close = [(a, b) for a, b in zip(spoken, spoken[1:]) if b[1] == "status" and b[0] - a[0] < getattr(mobile_live, "STATUS_GAP", 45) - 1]
         self.assertEqual(close, [], ("a status line within the gap of an earlier ack/status line", spoken))
-        self.assertTrue(status, "the long request still hears something")
+        self.assertEqual(status, [])  # no factual partial in this tape
         self.assertEqual(report["unanswered"], [])
 
 
-    def test_concurrent_long_requests_hear_one_receipt_line_between_them_and_nothing_after(self):
+    def test_concurrent_long_requests_hear_no_stock_receipts(self):
         rows = (turn(8, 12, "user", "Re-index the photo library", "u1") + delegation(12.2, "dA", "re-index photos")
                 + turn(12.3, 14, "assistant", "Starting that.", "a1") + hermes("dA", 200, "The photo library is re-indexed.")
                 + turn(14.5, 17, "user", "And defrag the old backup disk", "u2") + delegation(17.2, "dB", "defrag disk")
@@ -875,7 +864,7 @@ class OneStatusBudget(unittest.TestCase):
         import mobile_live
         r, report = replay_rows(rows)
         lines = sorted((t, did, x) for did in ("dA", "dB") for t, x in said_to(r, did) if mobile_live.status_line(x))
-        self.assertEqual(len(lines), 1, lines)
+        self.assertEqual(lines, [])
         self.assertFalse([x for _, _, x in lines if "seconds" in x or x.startswith("No answer")], lines)
         self.assertEqual(report["unanswered"], [])
 
@@ -975,11 +964,10 @@ class RequestLedgerOnTheCall(unittest.TestCase):
         import mobile_live
         r, _ = replay_rows(rows)
         status = [(round(t - 9, 1), x) for t, x in said_to(r, "d1") if mobile_live.status_line(x)]
-        self.assertEqual(len(status), 2, status)
-        self.assertTrue(status[0][1].startswith("Still working"), status)
-        self.assertIn("no proof that one started", status[1][1])
-        self.assertTrue(120 <= status[1][0] <= 175, status)
-        self.assertFalse(mobile_live.promises_new_work(status[1][1]))
+        self.assertEqual(len(status), 1, status)
+        self.assertIn("no proof that one started", status[0][1])
+        self.assertTrue(120 <= status[0][0] <= 175, status)
+        self.assertFalse(mobile_live.promises_new_work(status[0][1]))
 
 
 

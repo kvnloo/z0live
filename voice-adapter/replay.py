@@ -110,6 +110,9 @@ class FakeChat:
     def __init__(self, replay):
         self.replay, self.turn, self.sockets, self.runner = replay, None, set(), None
         self.side: list[tuple[float, str, str]] = []  # (ends, task_id, answer) of running background agents
+        # Project group chats (topic_sessions): title -> id, and each one's turns in order [ends, answer, began].
+        self.titles: dict[str, str] = {}
+        self.topic_turns: dict[str, list[list]] = {}
 
     async def start(self):
         app = web.Application()
@@ -128,8 +131,33 @@ class FakeChat:
             async for msg in ws:
                 frame = json.loads(msg.data)
                 rid, method, params = frame["id"], frame["method"], frame.get("params") or {}
-                if method == "session.resume":
-                    # A live chat reports whether a turn runs in it, ours or one Kevin typed (session_registry.py).
+                if method == "session.list":  # exact-title lookup (methods_session._session_list_by_title)
+                    sid = self.titles.get(params.get("title", ""))
+                    await ws.send_json({"id": rid, "result": {"sessions": [{"id": sid, "resolved_id": sid}]
+                                                              if sid else []}})
+                elif method == "session.create":
+                    sid = f"topic-{len(self.titles) + 1}"
+                    self.titles[params["title"]] = sid
+                    self.topic_turns[sid] = []
+                    await ws.send_json({"id": rid, "result": {"session_id": sid, "stored_session_id": sid}})
+                elif method == "session.resume" and params["session_id"] in self.topic_turns:
+                    await ws.send_json({"id": rid, "result": {"session_id": params["session_id"],
+                                                              "running": bool(self.topic_turns[params["session_id"]])}})
+                elif method == "prompt.submit" and params["session_id"] in self.topic_turns:
+                    # A group chat's turn: idle -> it starts now; busy -> queued (queued: true) behind the running one.
+                    sid = params["session_id"]
+                    did = next((d for d, text in reversed(self.replay.requests) if text in params["text"]), None)
+                    self.replay.submitted.append((self.replay.now, did, params["text"]))
+                    self.replay.topic_submits.append((did, sid))
+                    work, answer = self.replay.hermes.get(did, (5.0, f"answer for {did}"))
+                    turns = self.topic_turns[sid]
+                    began = turns[-1][0] if turns else self.replay.now
+                    turns.append([began + work, answer, began])
+                    await ws.send_json({"id": rid, "result": {"status": "queued" if len(turns) > 1 else "streaming"}})
+                    if len(turns) == 1:
+                        await self.topic_event(sid, "message.start", "")
+                elif method == "session.resume":
+                    # A live chat reports whether a turn runs in it, ours or one the owner typed (session_registry.py).
                     await ws.send_json({"id": rid, "result": {"session_id": params["session_id"],
                                                               "running": self.busy()}})
                 elif method == "prompt.submit":
@@ -139,7 +167,7 @@ class FakeChat:
                     self.replay.chat_submits.append(did)
                     work, answer = self.replay.hermes.get(did, (5.0, f"answer for {did}"))
                     if self.replay.fold_submits or self.replay.now < self.replay.chat_busy_until:
-                        await ws.send_json({"id": rid, "result": {"status": "steered"}})  # joined a turn begun since
+                        status = "steered"  # joined a turn begun since
                     elif self.turn is None:
                         self.turn = Turn(self.replay.now + work, answer)
                         status = "streaming"
@@ -167,9 +195,21 @@ class FakeChat:
 
     def next_due(self, t):
         ends = [e for e, _, _ in self.side] + ([self.turn.ends] if self.turn else [])
+        ends += [turns[0][0] for turns in self.topic_turns.values() if turns]
         return min((e for e in ends if e <= t), default=None)
 
+    async def topic_event(self, sid, kind, text):
+        frame = {"method": "event", "params": {"type": kind, "session_id": sid, "payload": {"text": text}}}
+        for ws in list(self.sockets):
+            await ws.send_json(frame)
+
     async def tick(self, now):
+        for sid, turns in self.topic_turns.items():
+            while turns and turns[0][0] <= now:
+                _, answer, _ = turns.pop(0)
+                await self.topic_event(sid, "message.complete", answer)
+                if turns:
+                    await self.topic_event(sid, "message.start", "")
         for side in [s for s in self.side if s[0] <= now]:
             self.side.remove(side)
             frame = {"method": "event", "params": {"type": "background.complete", "session_id": "chat-1",
@@ -188,8 +228,11 @@ class FakeChat:
 
 
 class Replay:
-    def __init__(self, rows: list[dict], history: list | None = None, conductor: Path | None = None):
+    def __init__(self, rows: list[dict], history: list | None = None, conductor: Path | None = None,
+                 topics: bool | None = None):
         self.rows = sorted(rows, key=lambda r: r["t"])
+        self.topics = topics  # one chat per project group (topic_sessions); None: the adapter's own default
+        self.topic_submits: list[tuple[str, str]] = []  # (did, group chat id) of requests run in a group chat
         # The TV conductor's state.json the call watches for lane cards: never the owner's own (a missing file is
         # no conductor). `conductor` rows ({"t", "conductor": state}) write it at their time, with the call's id.
         self.conductor = conductor
@@ -232,7 +275,7 @@ class Replay:
         self.waiting: list[tuple[float, asyncio.Future, object]] = []
         self.backgrounded: list[str] = []  # delegations Hermes ran as background agents beside the chat's turn
         self.chat_submits: list[str] = []  # delegations submitted into the chat itself (prompt.submit)
-        # A turn Kevin started in the chat outside the call runs until this time (114034); fold_submits: every
+        # A turn the owner started in the chat outside the call runs until this time (114034); fold_submits: every
         # submit joins a turn that began after the resume said idle (the race).
         self.chat_busy_until = max((r["chat_busy_until"] for r in self.rows if "chat_busy_until" in r), default=0.0)
         self.fold_submits = any(r.get("chat_fold_submits") for r in self.rows)
@@ -294,6 +337,7 @@ class Replay:
     async def run(self):
         import mobile_live as live
         import tiers
+        import topic_sessions
 
         chat = FakeChat(self)
         url = await chat.start()
@@ -355,6 +399,7 @@ class Replay:
         guest = live.guest_voice.GuestConfig("gpt-live", "tek", "ember", "tek") if self.guest else None
         with tempfile.TemporaryDirectory() as traces, \
                 patch.dict(os.environ, {"Z0LIVE_LEDGER": str(Path(traces) / "ledger")}), \
+                patch.object(topic_sessions, "ENABLED", False), \
                 patch.object(tiers, "CONDUCTOR_STATE", self.conductor or Path(traces) / "no-conductor" / "state.json"), \
                 patch.object(live, "TRACE_DIR", Path(traces)), patch.object(live, "TIERS_ON", True), \
                 patch.object(live.chat_continuity, "WS", url), patch.object(tiers, "race", race), \
@@ -363,9 +408,14 @@ class Replay:
                 patch.object(live, "ask_guest_host", ask_guest_host), patch.object(live.Trace, "__call__", floor_trace), \
                 patch.object(live.GPTGuest, "message", from_guest), \
                 patch.object(live.GPTGuest, "later", lambda _, seconds, callback: self.call_later(seconds, callback)), \
-                patch.object(live.Call, "sleep", lambda call, seconds: replay.later(seconds, None), create=True):
+                patch.object(live.Call, "sleep", lambda call, seconds: replay.later(seconds, None), create=True), \
+                patch.object(live.topic_sessions, "ENABLED",
+                             live.topic_sessions.ENABLED if self.topics is None else self.topics), \
+                patch.object(live.topic_sessions, "load_groups", return_value=live.topic_sessions.DEFAULT_GROUPS):
             http = ClientSession()
             call = self.call = live.Call(live.Manager(http), profile="")
+            if hasattr(call.protocol, "fragments"):
+                call.protocol.fragments.clock = lambda: replay.now
             call.relay, call.chat, call.heard_user = None, "chat-1", True
             call.live_records = False  # N216: no records of the recorded call's minute (status answers, proof gate)
             call.subscription.ready.set()
@@ -467,6 +517,7 @@ def report(replay: Replay) -> dict:
     answer_s = sorted(round(min(t for t in sends if t >= began) - began, 3)
                       for began in replay.started.values() if any(t >= began for t in sends))
     repeats, lost = said_once(replay)
+    repeats += retellings(replay)
     # Own answer: the first final carrying this request's id. A request folded into another request's turn has none
     # ("held"): it hears that turn's answer whenever that turn ends.
     own_s = {did: round(own[did] - began, 3) for did, began in replay.started.items() if did in own}
@@ -529,6 +580,10 @@ def report(replay: Replay) -> dict:
                     and not any(abs(began - u["t"]) < 5 for u in unasked)):  # both legs hear the same words
                 unasked.append({"t": began, "said": text[:120]})
     return {"delegations": len(replay.started), "answer_s": answer_s, "own_answer_s": own_s,
+            # Hermes sessions the call's requests made: a bg_* per background agent, one per group chat (topic_sessions)
+            "sessions": {"background": len(replay.backgrounded), "chat_turns": len(replay.chat_submits),
+                         "group_chats": len({sid for _, sid in replay.topic_submits}),
+                         "group_turns": len(replay.topic_submits)},
             "held": [did for did in replay.started if did not in own],
             "receipt_s": {did: round(t - replay.started[did], 3) for did, t in receipts.items() if did in replay.started},
             "queued_s": {did: round(t - replay.started[did], 3) for did, t in queued.items() if did in replay.started},
@@ -727,16 +782,17 @@ def said_once(replay: Replay) -> tuple[list[dict], list[dict]]:
                 items = [(at, x, late) for at, x, late in handings[did] if at < t]
                 entry = ledger_entry(items, own, t, {at for d, at in lanes if d == did})
                 if entry.started and len(mine - more) >= 2:
-                    # A cut owes what follows the last sentence said, and, like a reply that ran its course, every
-                    # sentence naming something it never said (take 17: "I won't start another one" said sentence 3
-                    # of line 3's answer, and sentence 2, card t_0a96e2de, was jumped).
+                    # A cut owes what follows the last sentence said, and, as Entry.rest(named=True), every sentence
+                    # before it naming something it never said (take 17: "I won't start another one" said sentence 3
+                    # of line 3's answer, and sentence 2, card t_0a96e2de, was jumped). A jumped sentence that names
+                    # nothing is not owed (take 20: "The goal is what you just said.").
                     # Those it jumped, or skipped by running its course, are owed MAX_RETELLS times per answer: take
                     # 18's voice dropped card t_0a96e2de from the reply and again from the verbatim hand-back, so the
                     # reply to that hand-back owes it once more.
                     after = entry.rest() if cut else ""
                     named = [] if retold.get(did, 0) >= MAX_RETELLS else [
                         x for x in sentences(entry.skipped()) if x not in sentences(after)
-                        and (cut or not retold.get(did) or entry.unheard(x))]  # retold: only what names
+                        and (not (cut or retold.get(did)) or entry.unheard(x))]  # cut or retold: what names
                     if named:
                         retold[did] = retold.get(did, 0) + 1
                     rest = " ".join([after] + named).strip()
@@ -787,6 +843,34 @@ def said_once(replay: Replay) -> tuple[list[dict], list[dict]]:
                 elif voiced(p["words"], p["t"]):
                     lost.append({"leg": leg, "did": did, "t": p["t"], "muted": True})
     return repeats, lost
+
+
+def retellings(replay: Replay) -> list[dict]:
+    """Cross-leg retellings: the adapter handed one voice, under the resume cue, a sentence the phone had already
+    heard from the other voice, and that voice then said it. Take 20: at Hermes's turn.done Tek got "Hermes said ...,
+    starting: To finish what I was saying, that's already running, it's poteto's card t, ...", then its own hand-back
+    opening with the same cue, and Tek said Hermes's sentence. A replay speaks the recorded words, so it judges what the
+    adapter handed over: a voice that retells on its own is the live call's to show."""
+    from answer_delivery import RESUME_PREFIX, content, needed, sentences
+    cue = re.compile(re.escape(RESUME_PREFIX.rstrip(": ")) + r"\W*", re.I)
+    heard = list(zip(replay.heard, replay.heard_from))
+    out = []
+    for leg, sent in (("primary", replay.sent), ("guest", replay.sent_guest)):
+        other = "guest" if leg == "primary" else "primary"
+        for t, e in sent:
+            text = "".join(c.get("text", "") for c in e.get("content", []))
+            theirs = [content(s) - content(RESUME_PREFIX) for s in
+                      sentences("".join(x for (at, x), by in heard if by == other and at < t))]
+            for m in cue.finditer(text):
+                first = sentences(text[m.end():])[:1]
+                own = content(first[0]) - content(RESUME_PREFIX) if first else set()
+                said = [(at, content(x)) for (at, x), by in heard if by == leg and at >= t]
+                # Two thirds of its words in one sentence the other voice said, and this voice said them after.
+                if (len(own) >= 3 and any(3 * len(own & s) >= 2 * len(own) for s in theirs)
+                        and len(own & set().union(*(w for _, w in said))) >= needed(len(own))):
+                    at = next(at for at, w in said if w & own)
+                    out.append({"leg": leg, "t": round(at, 3), "sent": round(t, 3), "from": other, "retold": first[0][:80]})
+    return out
 
 
 def ledger_entry(items: list[tuple[float, str, bool]], speech: list[tuple[float, str]], t: float,
