@@ -1,16 +1,25 @@
 """Exercise the voice auth boundary with an isolated, synthetic Hermes runtime."""
+import asyncio
 import base64
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import sys
 import tempfile
 import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from aiohttp import ClientSession
+from aiohttp.test_utils import TestServer
+
+import dashboard_proxy
 import mobile_live as live
+import rolling_restart
+from test_rolling_restart import InProcessJobs
+from voice_slots import Route, Slots
 
 
 def jwt(seconds):
@@ -33,16 +42,21 @@ class OpenAILoginTests(unittest.IsolatedAsyncioTestCase):
         (package / "__init__.py").touch()
         (self.root / "hermes_bootstrap.py").touch()
         (package / "profiles.py").write_text(
-            "def resolve_profile_env(name):\n    assert name == 'voice-fixture'\n    return '/fixture/profile'\n")
+            "import os\n"
+            "def resolve_profile_env(name):\n"
+            "    assert name == os.environ.get('FIXTURE_PROFILE', 'voice-fixture'), name\n"
+            "    return '/fixture/profile'\n")
         (package / "auth.py").write_text('''
-import json, os
+import json, os, sys
 
 def resolve_codex_runtime_credentials(*, refresh_if_expiring):
     assert refresh_if_expiring and os.environ['HERMES_HOME'] == '/fixture/profile'
     assert not os.path.exists(os.path.join(os.environ['CODEX_HOME'], 'auth.json'))
     state = json.loads(os.environ['FIXTURE_LOGIN'])
+    print('sensitive-provider-diagnostic', file=sys.stderr)
     if not state:
         raise RuntimeError('missing login: sensitive-provider-diagnostic')
+    print(state['token'])
     return {'api_key': state.get('refreshed', state['token']), 'provider': 'openai-codex',
             'base_url': state.get('base_url', 'https://chatgpt.com/backend-api/codex'),
             'refresh_token': 'must-not-leave-the-helper'}
@@ -73,6 +87,24 @@ def resolve_codex_runtime_credentials(*, refresh_if_expiring):
         os.environ["FIXTURE_LOGIN"] = json.dumps({"token": jwt(10), "refreshed": fresh})
         self.assertEqual(live.codex_headers()["Authorization"], "Bearer " + fresh)
 
+    def test_unset_override_uses_signed_in_primary_profile(self):
+        del os.environ["Z0LIVE_OPENAI_HERMES_PROFILE"]
+        token = jwt(3600)
+        os.environ.update(Z0LIVE_PRIMARY_HOST_PROFILE="poteto", FIXTURE_PROFILE="poteto",
+                          FIXTURE_LOGIN=json.dumps({"token": token}))
+        self.assertEqual(live.codex_headers()["Authorization"], "Bearer " + token)
+
+    def test_explicit_override_wins_over_primary(self):
+        os.environ.update(Z0LIVE_PRIMARY_HOST_PROFILE="poteto", FIXTURE_LOGIN=json.dumps({"token": jwt(3600)}))
+        self.assertEqual(live.codex_headers()["chatgpt-account-id"], "fixture-workspace")
+
+    def test_missing_host_profile_fails_even_if_legacy_fallback_is_enabled(self):
+        os.environ.pop("Z0LIVE_PRIMARY_HOST_PROFILE", None)
+        del os.environ["Z0LIVE_OPENAI_HERMES_PROFILE"]
+        os.environ["Z0LIVE_CODEX_CLI_FALLBACK"] = "1"
+        with self.assertRaisesRegex(RuntimeError, "Z0LIVE_OPENAI_HERMES_PROFILE or Z0LIVE_PRIMARY_HOST_PROFILE"):
+            live.codex_headers()
+
     async def test_missing_hermes_login_returns_profile_specific_503_without_legacy(self):
         async def start(*_args):
             await live.asyncio.to_thread(live.codex_headers)
@@ -98,3 +130,72 @@ def resolve_codex_runtime_credentials(*, refresh_if_expiring):
         os.environ["FIXTURE_LOGIN"] = json.dumps({"token": jwt(3600), "base_url": "https://gateway.example"})
         with self.assertRaisesRegex(RuntimeError, "voice-fixture"):
             live.codex_headers()
+
+    async def test_readiness_checks_the_primary_login_without_exposing_credentials(self):
+        del os.environ["Z0LIVE_OPENAI_HERMES_PROFILE"]
+        os.environ.update(Z0LIVE_PRIMARY_HOST_PROFILE="poteto", FIXTURE_PROFILE="poteto",
+                          Z0LIVE_CODEX_CLI_FALLBACK="1")
+        server = await self.enterAsyncContext(TestServer(live.make_app()))
+        http = await self.enterAsyncContext(ClientSession())
+
+        async def ready():
+            async with http.get(server.make_url("/_z0live/ready")) as response:
+                return response.status, await response.json()
+
+        with (self.assertLogs(live.LOG, level="WARNING") as logs,
+              patch.object(live, "codex_headers") as headers,
+              patch.object(live, "time", wraps=time) as clock):
+            self.assertEqual(await ready(), (503, {"ready": False, "pid": os.getpid()}))
+            token = jwt(3600)
+            os.environ["FIXTURE_LOGIN"] = json.dumps({"token": token})
+            self.assertEqual(await ready(), (200, {"ready": True, "pid": os.getpid()}))
+            os.environ["FIXTURE_LOGIN"] = "{}"
+            self.assertEqual(await ready(), (200, {"ready": True, "pid": os.getpid()}))
+            clock.monotonic.side_effect = lambda: time.monotonic() + 60
+            self.assertEqual(await ready(), (503, {"ready": False, "pid": os.getpid()}))
+            headers.assert_not_called()
+        text = "\n".join(logs.output)
+        self.assertIn("profile 'poteto'", text)
+        self.assertNotIn("sensitive-provider-diagnostic", text)
+        self.assertNotIn(token, text)
+
+    async def test_rolling_restart_keeps_old_slot_when_staged_login_is_missing(self):
+        sockets = {}
+        for _ in range(2):
+            sock = self.enterContext(socket.socket())
+            sock.bind(("127.0.0.1", 0))
+            sockets[sock.getsockname()[1]] = sock
+        old, new = sockets
+        slots = Slots(self.root, (old, new))
+        slots.write(Route(old))
+        jobs = InProcessJobs(asyncio.get_running_loop(), sockets)
+        jobs.start(old)
+
+        async def stop_jobs():
+            for port in jobs.tasks:
+                jobs.stop(port)
+            await asyncio.gather(*(asyncio.wrap_future(task) for task in jobs.tasks.values()))
+
+        self.addAsyncCleanup(stop_jobs)
+        proxy = await self.enterAsyncContext(TestServer(dashboard_proxy.make_app(slots)))
+        http = await self.enterAsyncContext(ClientSession())
+        async with asyncio.timeout(5):
+            while "manager" not in jobs.apps[old]:
+                await asyncio.sleep(0.02)
+
+        release = self.root / "prepared-release"
+        python = release / "voice-adapter/.venv/bin/python"
+        python.parent.mkdir(parents=True)
+        python.symlink_to(sys.executable)
+        (release / "voice-adapter/mobile_live.py").touch()
+        (release / "desktop").mkdir()
+
+        wait_for = rolling_restart.wait_for
+        with patch.object(rolling_restart, "wait_for", side_effect=lambda check, _, error: wait_for(check, 1.5, error)):
+            with self.assertRaisesRegex(RuntimeError, f"Slot {new} is not ready; route unchanged"):
+                await asyncio.to_thread(rolling_restart.roll, slots, jobs, release, proxy.port)
+        self.assertEqual(slots.read(), Route(old, "staging"))
+        self.assertFalse(jobs.stops[old].is_set())
+        async with http.get(proxy.make_url("/api/audio/voice-live/status")) as response:
+            self.assertEqual(response.status, 401)
+            self.assertEqual(response.headers["X-Z0Live-Voice-Port"], str(old))

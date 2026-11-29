@@ -633,9 +633,17 @@ def _hermes_openai_login(profile: str) -> tuple[str, str]:
         raise RuntimeError(f"Hermes openai-codex login unavailable for profile {profile!r}") from None
 
 
-def codex_headers() -> dict[str, str]:
+def _openai_hermes_profile() -> str:
     # This is host configuration, not the mobile caller's chat/delegation profile.
-    profile = os.environ.get("Z0LIVE_OPENAI_HERMES_PROFILE", "").strip() or "default"
+    profile = (os.environ.get("Z0LIVE_OPENAI_HERMES_PROFILE", "").strip()
+               or os.environ.get("Z0LIVE_PRIMARY_HOST_PROFILE", "").strip())
+    if not profile:
+        raise RuntimeError("Set Z0LIVE_OPENAI_HERMES_PROFILE or Z0LIVE_PRIMARY_HOST_PROFILE for GPT-Live")
+    return profile
+
+
+def codex_headers() -> dict[str, str]:
+    profile = _openai_hermes_profile()
     try:
         token, account = _hermes_openai_login(profile)
     except RuntimeError as exc:
@@ -4226,6 +4234,32 @@ class Manager:
         self.calls = {}
         self.recent = deque(maxlen=10)
         self.draining = False
+        self._login_ready_until = 0.0
+        self._login_probe: asyncio.Task[bool] | None = None
+        self._login_error: str | None = None
+
+    async def openai_login_ready(self) -> bool:
+        if time.monotonic() < self._login_ready_until:
+            return True
+        if self._login_probe is None or self._login_probe.done():
+            self._login_probe = asyncio.create_task(self._check_openai_login())
+        # Rollout polls with a short HTTP timeout; don't restart credential refresh
+        # on every poll or cancel it when one client disconnects.
+        return await asyncio.shield(self._login_probe)
+
+    async def _check_openai_login(self) -> bool:
+        try:
+            # Discard credentials. The legacy CLI fallback cannot qualify a release.
+            await asyncio.to_thread(_hermes_openai_login, _openai_hermes_profile())
+        except RuntimeError as exc:
+            # Both helpers report sanitized errors, never child stdout or stderr.
+            if str(exc) != self._login_error:
+                self._login_error = str(exc)
+                LOG.warning("GPT-Live not ready: %s", self._login_error)
+            return False
+        self._login_error = None
+        self._login_ready_until = time.monotonic() + 60
+        return True
 
     async def close(self):
         self.draining = True
@@ -4314,8 +4348,14 @@ async def resources(app):
 
 
 async def health(request):
-    # Direct loopback startup check. This does not authenticate to a provider.
+    # Liveness only, so a broken active login does not prevent rolling a fix.
     ready = not request.app["manager"].draining
+    return web.json_response({"ready": ready, "pid": os.getpid()}, status=200 if ready else 503)
+
+
+async def readiness(request):
+    manager = request.app["manager"]
+    ready = not manager.draining and await manager.openai_login_ready() and not manager.draining
     return web.json_response({"ready": ready, "pid": os.getpid()}, status=200 if ready else 503)
 
 
@@ -4331,7 +4371,7 @@ def make_app():
     app.cleanup_ctx.append(resources)
     app.router.add_post(PATH, progress)
     app.router.add_post(passthru.PATH, passthru.control)
-    app.router.add_get("/_z0live/ready", health)
+    app.router.add_get("/_z0live/ready", readiness)
     app.router.add_get("/health", health)
     app.router.add_get("/_z0live/version", version)
     app.router.add_get("/api/audio/voice-live/status", status)
