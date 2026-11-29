@@ -18,6 +18,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+import weakref
 
 from .work_schema import TOOLS as WORK_TOOLS
 
@@ -361,6 +362,13 @@ class Store:
                     "ALTER TABLE sessions ADD COLUMN transport TEXT NOT NULL DEFAULT 'realtime'"
                 )
         self.path.chmod(0o600)
+        # Closing the last connection checkpoints and unlinks -wal/-shm, and the next connect()
+        # re-creates them; per-call connections made that ~2 GB/h of SSD writes. One idle
+        # connection held for the Store's life keeps the pair in place. It runs no statements
+        # after this read, so it never holds a snapshot or blocks checkpoints.
+        self._keeper = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
+        self._keeper.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        self._release_keeper = weakref.finalize(self, self._keeper.close)
         self.export_lock = threading.Lock()
         self.work_lock = threading.Lock()
         self._work = None
@@ -441,6 +449,12 @@ class Store:
         db = sqlite3.connect(self.path, timeout=30)
         db.row_factory = sqlite3.Row
         return Connection(db)
+
+    def close(self):
+        """Release the WAL keeper; SQLite then checkpoints and removes -wal/-shm. Idempotent."""
+        release = getattr(self, "_release_keeper", None)
+        if release is not None:
+            release()  # weakref.finalize runs at most once
 
     def pair(self, name):
         name = text(name, 100)
