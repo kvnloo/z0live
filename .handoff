@@ -1,0 +1,4 @@
+owner: tek, kanban t_aeb79220 (N16 z0live PR backlog), 11-24
+purpose: throwaway clone used to simulate merges and build the staging->main merge (PR #126, merged b107468).
+state: everything is pushed; branches trial/pr61 and merge/staging-into-main-20261124 are local only or already merged.
+safe to remove: yes (Kevin/cleanup job): git -C ~/workspace/wt worktree-free clone, `rm -rf ~/workspace/wt/z0live-n16` (~4 MB)
