@@ -232,8 +232,12 @@ async def run_arm(http, mod, cfg, case):
             "t": out[spoken]["s"] if spoken else None}
 
 
+def load_cases(path=HERE / "lane-replay-synthetic.json"):
+    return json.loads(Path(path).read_text())
+
+
 async def run(args):
-    cases = json.loads(Path(args.cases).read_text())
+    cases = load_cases(args.cases)
     if args.ids:
         keep = set(args.ids.split(","))
         cases = [c for c in cases if c["id"] in keep]

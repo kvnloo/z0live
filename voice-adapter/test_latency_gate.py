@@ -3,6 +3,7 @@ Python per call, call.start -> signaling.request 0.0 s -> 4.5-14.8 s, and CI, re
 through). Numbers below are timings only; no call content."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -81,6 +82,39 @@ class CurrentTreeBench(unittest.TestCase):
         # was flushed and counted (not audible voice; see docs/LATENCY-GATE.md)
         self.assertIsNotNone(m["start_to_provider_ready_s"], m)
         self.assertGreater(m["pre_turn_context_events"], 0, m)
+
+
+class ReplayGateTests(unittest.TestCase):
+    def test_replays_catch_delays_in_the_release_code(self):
+        for group, metric, hot_path, delay in (
+            ("lanes", "deleg_first_answer_s", "            self.watch_lane_cards(did, request)\n", 1.2),
+            ("ttfw", "turn_to_audio_s", "                    self.trace.finish_turn(text or self.protocol.turn_text[\"user\"])\n", 0.25),
+        ):
+            with self.subTest(group=group), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                candidate = root / "candidate"
+                shutil.copytree(HERE, candidate / "voice-adapter", ignore=shutil.ignore_patterns(".venv", "__pycache__"))
+                receipt = root / "receipt.json"
+                cmd = [sys.executable, "-B", str(HERE / "latency_gate.py"), "gate", "--axes", group,
+                       "--base-dir", str(HERE.parent), "--candidate-dir", str(candidate),
+                       "--rounds", "1", "--calls", "1", "--receipt", str(receipt)]
+
+                def verdict(code):
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+                    return json.loads(receipt.read_text())
+
+                clean = verdict(0)
+                self.assertEqual(clean["verdict"], "pass")
+                self.assertEqual([row["axis"] for row in clean["axes"]], [metric])
+                if group == "lanes":
+                    self.assertLess(clean["axes"][0]["candidate"], 5, "the card should beat the Hermes fallback")
+                path = candidate / "voice-adapter/mobile_live.py"
+                source = path.read_text()
+                self.assertEqual(source.count(hot_path), 1)
+                indent = hot_path[:len(hot_path) - len(hot_path.lstrip())]
+                path.write_text(source.replace(hot_path, f"{indent}time.sleep({delay})\n{hot_path}"))
+                self.assertEqual(verdict(1)["regressed"], [metric])
 
 
 def ctx(kind, turn=0, leg="primary", texts=("x" * 500,), **extra):
