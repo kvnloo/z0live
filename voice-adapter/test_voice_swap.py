@@ -1,4 +1,5 @@
 """Replay finalized turns into the phone adapter; replace only provider signaling/media."""
+import array
 import asyncio
 import json
 import os
@@ -15,14 +16,19 @@ import av
 import mobile_live as live
 
 
+ACK_S = .03  # fixture: the provider acknowledges each context item this long after it arrives
+
+
 class Wire:
     readyState = 'open'
 
     def __init__(self):
         self.events = []
+        self.sent_at = []
 
     def send(self, raw):
         self.events.append(json.loads(raw))
+        self.sent_at.append(time.monotonic())
 
 
 class Leg:
@@ -36,12 +42,19 @@ class Leg:
         self.active = False
         self.closed = False
         self.sample = 800
+        self.reply_open = False  # the candidate's own unprompted reply (GPT-Live does this after context lands)
+        self.activated_at = None
 
     def attach(self, mic):
         self.mic = mic
 
+    def settled(self):
+        now = time.monotonic()
+        return not self.reply_open and all(now - at >= ACK_S for at in self.channel.sent_at)
+
     def activate(self):
         self.active = True
+        self.activated_at = time.monotonic()
 
     async def close(self):
         self.active = False
@@ -207,3 +220,166 @@ class VoiceSwapReplay(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(old.active)
         self.assertTrue(self.candidates[0].closed)
         self.assertFalse(self.path.exists())
+
+
+def peak(frame):
+    return max((abs(s) for s in array.array('h', bytes(frame.planes[0]))), default=0)
+
+
+def texts_of(events, channel=None):
+    return [c['text'] for e in events if channel in (None, e.get('channel')) for c in e.get('content', [])]
+
+
+class SwapAgainstRealProviderBehaviour(VoiceSwapReplay):
+    """Behaviour seen on the real GPT-Live endpoint (isolated loopback run, 11-28): the old voice answers a
+    delegated "Switch to Ember" with its own "One sec." whose turn.done lands ~2.4 s later; the candidate
+    acknowledges each context item and may start an unprompted reply after context lands; a recap that already
+    holds "This is the new voice." plus "stay silent" kept the third confirmation from being spoken."""
+
+    test_three_voice_swaps_keep_one_call_and_one_confirmation_each = None
+    test_signaling_failure_keeps_active_leg_and_does_not_save = None
+    test_ready_without_audio_keeps_old_leg_and_takes_next_turn = None
+    test_mute_during_signaling_cancels_the_swap = None
+
+    async def until(self, predicate, timeout):
+        deadline = time.monotonic() + timeout
+        while not predicate():
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(.005)
+        return True
+
+    def assistant(self, kind, text, turn_id='a1'):
+        if kind == 'output_transcript.added':
+            event = {'type': kind, 'item': {'text': text}}
+        else:
+            event = {'type': kind, 'turn': {'id': turn_id, 'role': 'assistant', 'transcript': text}}
+        self.call.message(json.dumps(event), True)
+
+    async def slow_signal(self, *args, **kw):
+        await asyncio.sleep(.1)
+        await self.signal(*args, **kw)
+
+    async def test_old_leg_swap_ack_is_hushed_and_does_not_hold_cutover(self):
+        call = self.call
+        old = call.subscription
+        old.sample = 0
+        bridge = live.AudioBridge(call.primary_audio, call, 'output')
+        self.turn('user', 'Remember the code word plum.')
+        self.turn('assistant', 'Plum.')
+        with patch.object(live, 'start_subscription', self.signal):
+            began = time.monotonic()
+            self.turn('user', 'Switch to Ember.')
+            self.assistant('turn.created', ' One sec')
+            self.assistant('output_transcript.added', ' One sec.')
+            old.sample = 9000  # the old provider speaks its automatic acknowledgement
+            heard = [peak(await bridge.recv()) for _ in range(3)]
+            cut = await self.until(lambda: old.closed, 1.0)
+            cut_s = time.monotonic() - began
+        self.assertEqual(heard, [0, 0, 0], 'the swap-only acknowledgement reached the phone')
+        self.assertTrue(cut, 'an open swap-only acknowledgement held the cutover')
+        self.assertLess(cut_s, .5)
+        seed = ''.join(texts_of(self.candidates[0].channel.events))
+        self.assertNotIn('One sec', seed)
+        self.assertNotIn(('assistant', 'One sec.'), call.protocol.exchanges)
+        shown = [e.get('delta') for e in call.mobile_dc.events if e['type'] == 'session.output_transcript.delta']
+        self.assertNotIn(' One sec.', shown)
+        self.assertEqual(sum('This is the new voice.' in t for t in texts_of(self.candidates[0].channel.events,
+                                                                                'speakable')), 1)
+
+    async def test_candidate_is_seeded_and_settled_before_cutover(self):
+        call = self.call
+        old = call.subscription
+        released = {}
+
+        async def signal(*args, **kw):
+            await self.signal(*args, **kw)
+            candidate = self.candidates[-1]
+            candidate.reply_open = True  # GPT-Live's unprompted "Mm-h" after the persona lands
+
+            async def finish():
+                await asyncio.sleep(.15)
+                candidate.reply_open = False
+                released['at'] = time.monotonic()
+            asyncio.get_running_loop().create_task(finish())
+
+        with patch.object(live, 'start_subscription', signal):
+            self.turn('user', 'Switch to Ember.')
+            self.assertTrue(await self.until(lambda: old.closed, 2.0))
+        cand = self.candidates[0]
+        events, sent = cand.channel.events, cand.channel.sent_at
+        confirm = next(i for i, e in enumerate(events) if e.get('channel') == 'speakable')
+        persona = [i for i, e in enumerate(events[:confirm]) if 'Fixture persona' in ''.join(texts_of([e]))]
+        self.assertTrue(persona, 'persona not seeded before the confirmation')
+        self.assertLess(sent[persona[0]], cand.activated_at - ACK_S, 'persona not seeded during prewarm')
+        self.assertGreaterEqual(sent[confirm] - max(sent[i] for i in persona), ACK_S,
+                                'confirmation requested before the persona context was acknowledged')
+        self.assertGreaterEqual(cand.activated_at, released['at'], "cut over during the candidate's own reply")
+
+    async def test_swap_seed_omits_swap_turns_and_lets_the_confirmation_speak(self):
+        call = self.call
+        self.turn('user', 'Remember the code word plum.')
+        self.turn('assistant', 'Plum.')
+        with patch.object(live, 'start_subscription', self.signal):
+            for voice in ['ember', 'cove', 'ember']:
+                old = call.subscription
+                self.turn('user', f'Switch to {voice}.')
+                self.assertTrue(await self.until(lambda: old.closed, 2.0))
+                await call.voice_swap_task
+                self.turn('assistant', 'This is the new voice.')
+        self.assertEqual(len(self.candidates), 3)
+        for cand in self.candidates:
+            developer = ''.join(texts_of(cand.channel.events, 'developer'))
+            self.assertIn('Plum.', developer)
+            self.assertNotIn('Switch to', developer)
+            self.assertNotIn('This is the new voice', developer)
+            self.assertNotIn('Stay silent until the owner speaks again', developer)
+            self.assertEqual(texts_of(cand.channel.events, 'speakable'),
+                             ['"Agent Final Message":\n\nThis is the new voice.'])
+
+    async def test_result_landing_during_prewarm_stays_audible_and_holds_cutover(self):
+        call = self.call
+        old = call.subscription
+        old.sample = 0
+        bridge = live.AudioBridge(call.primary_audio, call, 'output')
+        with patch.object(live, 'start_subscription', self.slow_signal):
+            self.turn('user', 'Switch to Ember.')
+            await asyncio.sleep(.03)
+            call.speak_for('d9', 'Your build passed.')  # a Hermes worker result lands while the candidate warms up
+            self.assistant('turn.created', ' Your build', 'b1')
+            old.sample = 9000
+            heard = [peak(await bridge.recv()) for _ in range(3)]
+            await asyncio.sleep(.4)
+            self.assertFalse(old.closed, 'cut over inside a bona fide reply')
+            self.assistant('turn.done', ' Your build passed.', 'b1')
+            old.sample = 0
+            for _ in range(20):
+                await bridge.recv()
+            self.assertTrue(await self.until(lambda: old.closed, 2.0))
+        self.assertTrue(all(h >= 9000 for h in heard), heard)
+        said = [t for t in texts_of(old.channel.events, 'speakable') if 'Your build passed.' in t]
+        self.assertEqual(len(said), 1)
+        cand = self.candidates[0]
+        self.assertFalse([t for t in texts_of(cand.channel.events, 'speakable') if 'Your build' in t])
+        self.assertIn('Your build passed.', ''.join(texts_of(cand.channel.events, 'developer')))
+
+    async def test_new_question_during_prewarm_is_answered_audibly_by_the_old_voice(self):
+        call = self.call
+        old = call.subscription
+        old.sample = 0
+        bridge = live.AudioBridge(call.primary_audio, call, 'output')
+        with patch.object(live, 'start_subscription', self.slow_signal):
+            self.turn('user', 'Switch to Ember.')
+            self.assistant('turn.created', ' One sec')
+            self.assistant('turn.done', ' One sec.')
+            self.turn('user', 'What is the code word?')
+            self.assistant('turn.created', ' Plum', 'c1')
+            old.sample = 9000
+            heard = [peak(await bridge.recv()) for _ in range(3)]
+            self.assistant('turn.done', ' Plum.', 'c1')
+            old.sample = 0
+            for _ in range(20):
+                await bridge.recv()
+            self.assertTrue(await self.until(lambda: old.closed, 2.0))
+        self.assertTrue(all(h >= 9000 for h in heard), heard)
+        self.assertIn(('assistant', 'Plum.'), call.protocol.exchanges)
