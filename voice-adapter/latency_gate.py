@@ -44,14 +44,24 @@ STUB_LOGIN_COST = float(os.environ.get("Z0LIVE_BENCH_LOGIN_COST", "1.0"))
 # Gated axes: (metric, absolute margin s, relative margin). A candidate regresses on an axis when its median is above
 # base_median * (1 + rel) + abs. The absolute part absorbs scheduler noise on a ~0.01 s base; the relative part
 # keeps a 25 % slowdown of a multi-second axis from hiding inside a fixed margin.
+CONTEXT_AXES = {"pre_turn_context_events": (0, 0.0), "pre_turn_context_bytes": (256, 0.05)}
 AXES = {
     "stub": {"start_to_signaling_s": (0.15, 0.25), "start_to_negotiated_s": (0.25, 0.25),
-             "status_s": (0.25, 0.25), "session_post_s": (0.25, 0.25)},
+             "start_to_provider_ready_s": (0.25, 0.25), "status_s": (0.25, 0.25), "session_post_s": (0.25, 0.25),
+             **CONTEXT_AXES},
     "real": {"start_to_signaling_s": (0.5, 0.25), "start_to_negotiated_s": (0.75, 0.25),
-             "status_s": (0.75, 0.25), "session_post_s": (0.75, 0.25)},
+             "start_to_provider_ready_s": (0.75, 0.25), "status_s": (0.75, 0.25), "session_post_s": (0.75, 0.25),
+             **CONTEXT_AXES},
 }
+# Pre-first-turn context budget (poteto t_cc327b33, from t_b940a112's real GPT-Live repro: 28 appends / 12.8 KB
+# before the first turn -> 0/5 first replies decoded; no initial burst -> 5/5). Data-channel appends from the
+# primary leg only; server-side instructions are outside it. Ratchet: once the live release is within budget a
+# candidate must stay within it; while the live release is over, a candidate may not grow (the margin rule).
+BUDGET = {"pre_turn_context_events": 2, "pre_turn_context_bytes": 1000}
 # Post-roll, real calls: the first call on the new release against the previous release's recent real calls.
-WATCH_AXES = {"start_to_signaling_s": 0.5, "start_to_unmute_s": 1.0}
+WATCH_AXES = {"start_to_signaling_s": 0.5, "start_to_unmute_s": 1.0,
+              # real calls carry chat/brief context the bench does not: 28-37 appends, 17-24 KB on 11-29
+              "pre_turn_context_events": 3, "pre_turn_context_bytes": 2048}
 WATCH_BASELINE_CALLS = 8
 
 
@@ -66,12 +76,22 @@ def median(xs):
     return round(statistics.median(xs), 4) if xs else None
 
 
+def worst(xs):
+    xs = [x for x in xs if x is not None]
+    return max(xs) if xs else None
+
+
 def compare(base: dict, cand: dict, override_text: str = "", mode: str | None = None) -> dict:
     """Verdict for one candidate bench against one base bench (both from `bench`)."""
     mode = mode or cand.get("login", "stub")
     rows, regressed = [], []
     for axis, (abs_m, rel_m) in AXES[mode].items():
-        b, c = median(base["samples"].get(axis, [])), median(cand["samples"].get(axis, []))
+        # Context size is a worst case, not a typical case: c6496b8 re-delivers the environment once or twice
+        # after negotiation depending on a read race (13 or 16 appends for the same code), so compare maxima.
+        agg = worst if axis in CONTEXT_AXES else median
+        b, c = agg(base["samples"].get(axis, [])), agg(cand["samples"].get(axis, []))
+        if c is None and b is None and axis not in base["samples"] and axis not in cand["samples"]:
+            continue  # neither bench has this axis (a bench file from an older gate version)
         if c is None:
             rows.append({"axis": axis, "base": b, "candidate": None, "limit": None, "ok": False,
                          "why": "candidate produced no measurement"})
@@ -82,9 +102,15 @@ def compare(base: dict, cand: dict, override_text: str = "", mode: str | None = 
                          "why": "base has no measurement (new axis)"})
             continue
         limit = round(b * (1 + rel_m) + abs_m, 4)
-        ok = c <= limit
-        rows.append({"axis": axis, "base": b, "candidate": c, "limit": limit, "ok": ok})
-        if not ok:
+        row = {"axis": axis, "base": b, "candidate": c, "limit": limit, "ok": c <= limit}
+        budget = BUDGET.get(axis)
+        if budget is not None and c > budget:
+            if b <= budget:
+                row.update(ok=False, limit=budget, why=f"over the pre-first-turn budget {budget}")
+            else:
+                row["why"] = f"over budget {budget} (live release is too)"
+        rows.append(row)
+        if not row["ok"]:
             regressed.append(axis)
     reasons = overrides(override_text)
     verdict = "pass" if not regressed else ("override" if reasons else "fail")
@@ -150,19 +176,64 @@ def _stub_login(root: Path, cost: float) -> dict:
             "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
 
 
-def _trace_times(trace_dir: Path, call_id: str) -> dict:
-    files = glob.glob(str(trace_dir / "*" / f"*{call_id}*.jsonl"))
-    first = {}
-    for path in files:
+APPEND_TYPES = ("session.context.append", "delegation.context.append", "conversation.item.create")
+
+
+def pre_turn_context(events) -> tuple[int, int]:
+    """(appends, UTF-8 text bytes) the primary leg sends over the data channel before the caller's first turn
+    (trace context.sent, turn_id 0). Server-side instructions (signaling.session, session.update) are not counted.
+    11-29 c6496b8: 28 appends, 12.8 KB, and real GPT-Live then answered 0/5 synthetic first turns (t_b940a112)."""
+    n = size = 0
+    for e in events:
+        if (e.get("ev") == "context.sent" and e.get("turn_id") == 0 and e.get("leg", "primary") == "primary"
+                and e.get("type") in APPEND_TYPES):
+            n += 1
+            size += sum(len(str(t).encode()) for t in e.get("texts") or [])
+    return n, size
+
+
+def _trace_events(trace_dir: Path, call_id: str) -> list[dict]:
+    out = []
+    for path in glob.glob(str(trace_dir / "*" / f"*{call_id}*.jsonl")):
         for line in open(path, errors="replace"):
             try:
-                e = json.loads(line)
+                out.append(json.loads(line))
             except ValueError:
                 continue
-            first.setdefault(e.get("ev"), e.get("t"))
+    return out
+
+
+def _trace_times(trace_dir: Path, call_id: str) -> dict:
+    events = _trace_events(trace_dir, call_id)
+    first = {}
+    for e in events:
+        name = e.get("ev")
+        if name == "rx":
+            name = f"rx:{e.get('src')}:{e.get('type')}"
+        first.setdefault(name, e.get("t"))
     start = first.get("call.start")
     rel = lambda k: round(first[k] - start, 4) if start is not None and first.get(k) is not None else None
-    return {"start_to_signaling_s": rel("signaling.request"), "start_to_negotiated_s": rel("call.negotiated")}
+    n, size = pre_turn_context(events)
+    return {"start_to_signaling_s": rel("signaling.request"), "start_to_negotiated_s": rel("call.negotiated"),
+            "start_to_provider_ready_s": rel("rx:provider:session.started"),
+            "pre_turn_context_events": n, "pre_turn_context_bytes": size}
+
+
+async def _settle(trace_dir: Path, call_id: str, quiet: float = 0.5, cap: float = 8.0):
+    """Wait for the provider's session.started and then for the startup context flush to go quiet, so the
+    pre-first-turn context is complete before the call is closed (control-plane talk-ready, not audible voice)."""
+    import asyncio
+    deadline, last, seen = time.monotonic() + cap, 0.0, None
+    while time.monotonic() < deadline:
+        events = _trace_events(trace_dir, call_id)
+        started = any(e.get("ev") == "rx" and e.get("type") == "session.started" for e in events)
+        count = sum(1 for e in events if e.get("ev") == "context.sent")
+        if started:
+            if count != seen:
+                seen, last = count, time.monotonic()
+            elif time.monotonic() - last >= quiet:
+                return
+        await asyncio.sleep(0.05)
 
 
 async def _bench(release: Path, login: str, calls: int, work: Path) -> dict:
@@ -183,9 +254,14 @@ async def _bench(release: Path, login: str, calls: int, work: Path) -> dict:
 
         @peer.on("datachannel")
         def channel(ch):
-            @ch.on("open")
-            def opened():
+            # On the answering side the channel arrives already open, so greet at once (an "open" handler never
+            # fires): the adapter flushes its startup context on session.started, like the real endpoint.
+            def started():
                 ch.send(json.dumps({"type": "session.started", "session": {"id": "bench"}}))
+            if ch.readyState == "open":
+                started()
+            else:
+                ch.on("open", started)
 
         await peer.setRemoteDescription(RTCSessionDescription(sdp=data["sdp"], type="offer"))
         await peer.setLocalDescription(await peer.createAnswer())
@@ -208,7 +284,8 @@ async def _bench(release: Path, login: str, calls: int, work: Path) -> dict:
     app = live.make_app()
     server = TestServer(app)
     await server.start_server()
-    samples = {k: [] for k in ("ready_s", "status_s", "session_post_s", "start_to_signaling_s", "start_to_negotiated_s")}
+    samples = {k: [] for k in ("ready_s", "status_s", "session_post_s", "start_to_signaling_s", "start_to_negotiated_s",
+                               "start_to_provider_ready_s", "pre_turn_context_events", "pre_turn_context_bytes")}
     errors = []
     headers = {"Authorization": "Bearer bench"}
     try:
@@ -235,9 +312,17 @@ async def _bench(release: Path, login: str, calls: int, work: Path) -> dict:
                     body = await r.json()
                 samples["session_post_s"].append(round(time.monotonic() - t0, 4))
                 call_id = (body.get("session") or {}).get("id")
+                answer = (body.get("transport") or {}).get("sdp")
+                if answer:  # the phone takes the answer, so both legs connect like a real call
+                    await phone.setRemoteDescription(RTCSessionDescription(sdp=answer, type="answer"))
                 if r.status != 200 or not call_id:
                     errors.append(f"session: HTTP {r.status}")
                     continue
+                await _settle(trace_dir, call_id)
+                if os.environ.get("Z0LIVE_BENCH_DEBUG"):  # event names and timings only, for bench debugging
+                    print(json.dumps([[round(e.get("t") or 0, 3), e.get("ev"), e.get("src"), e.get("type"),
+                                       e.get("state"), e.get("error"), e.get("reason")] for e in _trace_events(trace_dir, call_id)]),
+                          file=sys.stderr)
                 for k, v in _trace_times(trace_dir, call_id).items():
                     samples[k].append(v)
                 call = app["manager"].calls.get(call_id)
@@ -418,7 +503,7 @@ def adapter_rev(release: Path) -> str:
 
 def trace_row(path: str) -> dict | None:
     """Start timings of one real call trace (profile tek), or None for test/probe traces."""
-    first, head = {}, None
+    first, head, context = {}, None, []
     try:
         with open(path, errors="replace") as f:
             for line in f:
@@ -426,6 +511,8 @@ def trace_row(path: str) -> dict | None:
                     e = json.loads(line)
                 except ValueError:
                     continue
+                if e.get("ev") == "context.sent":
+                    context.append(e)
                 if head is None:
                     head = e
                     if e.get("ev") != "call.created" or e.get("profile") != "tek":
@@ -444,6 +531,7 @@ def trace_row(path: str) -> dict | None:
     return {"file": os.path.basename(path), "rev": head.get("rev"), "wall": first["call.start"][1],
             "start_to_signaling_s": rel("signaling.request"),
             "start_to_unmute_s": rel("rx:session.input_audio.unmute"),
+            **dict(zip(("pre_turn_context_events", "pre_turn_context_bytes"), pre_turn_context(context))),
             "closed": "call.closed" in first, "age_s": round(time.time() - os.path.getmtime(path), 1)}
 
 

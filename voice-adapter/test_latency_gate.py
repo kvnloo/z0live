@@ -77,12 +77,52 @@ class CurrentTreeBench(unittest.TestCase):
         self.assertLess(m["start_to_signaling_s"], 0.2, m)
         self.assertLess(m["start_to_negotiated_s"], 0.3, m)
         self.assertLess(m["status_s"], 0.3, m)
+        # control-plane talk-ready: the provider's session.started reached the adapter and the startup context
+        # was flushed and counted (not audible voice; see docs/LATENCY-GATE.md)
+        self.assertIsNotNone(m["start_to_provider_ready_s"], m)
+        self.assertGreater(m["pre_turn_context_events"], 0, m)
 
 
-def trace(path, profile, rev, sig, unmute, wall=1000.0):
+def ctx(kind, turn=0, leg="primary", texts=("x" * 500,), **extra):
+    return {"ev": "context.sent", "type": kind, "turn_id": turn, "leg": leg, "texts": list(texts), **extra}
+
+
+class ContextBudgetTests(unittest.TestCase):
+    """t_b940a112: c6496b8 sent 28 appends / 12.8 KB before the first turn and real GPT-Live answered 0/5 first
+    turns. Budget (poteto t_cc327b33): <= 2 developer appends, <= 1000 text bytes; server-side instructions excluded."""
+
+    def test_counts_only_first_turn_data_channel_appends_of_the_primary_leg(self):
+        events = [{"ev": "context.sent", "type": "signaling.session", "turn_id": 0, "leg": "primary",
+                   "instructions_bytes": 3858},  # server-side: outside the budget
+                  ctx("session.context.append"), ctx("session.context.append", texts=("é" * 10,)),
+                  ctx("session.context.append", leg="guest"), ctx("session.context.append", turn=1),
+                  {"ev": "tx", "type": "session.context.append"}]
+        self.assertEqual(gate.pre_turn_context(events), (2, 520))
+
+    def ctx_bench(self, release, events, size):
+        return bench(release, start_to_signaling_s=0.01, start_to_negotiated_s=0.02, status_s=0.001,
+                     session_post_s=0.02, pre_turn_context_events=events, pre_turn_context_bytes=size)
+
+    def test_within_budget_live_release_holds_the_candidate_to_the_budget(self):
+        live = self.ctx_bench("fixed", 2, 900)
+        self.assertEqual(gate.compare(live, self.ctx_bench("ok", 2, 950))["verdict"], "pass")
+        result = gate.compare(live, self.ctx_bench("burst", 3, 1100))
+        self.assertEqual(result["verdict"], "fail")
+        self.assertEqual(result["regressed"], ["pre_turn_context_events", "pre_turn_context_bytes"])
+
+    def test_over_budget_live_release_may_not_grow_but_does_not_block_other_releases(self):
+        live = self.ctx_bench("c6496b8", 16, 7301)  # the bench on the Studio, 11-29
+        self.assertEqual(gate.compare(live, self.ctx_bench("same", 16, 7301))["verdict"], "pass")
+        self.assertEqual(gate.compare(live, self.ctx_bench("fix", 2, 990))["verdict"], "pass")
+        self.assertEqual(gate.compare(live, self.ctx_bench("more", 17, 7400))["regressed"],
+                         ["pre_turn_context_events"])
+
+
+def trace(path, profile, rev, sig, unmute, wall=1000.0, appends=0):
     rows = [{"t": 0.01, "wall": wall, "ev": "call.created", "profile": profile, "rev": rev},
             {"t": 0.01, "wall": wall, "ev": "call.start"},
             {"t": 0.01 + sig, "wall": wall + sig, "ev": "signaling.request"}]
+    rows += [dict(ctx("session.context.append"), t=0.5, wall=wall + 0.5) for _ in range(appends)]
     if unmute is not None:
         rows.append({"t": 0.01 + unmute, "wall": wall + unmute, "ev": "rx", "type": "session.input_audio.unmute"})
     rows.append({"t": 30, "wall": wall + 30, "ev": "call.closed"})
@@ -112,6 +152,12 @@ class WatchTests(unittest.TestCase):
         trace(self.root / "2026-11-29/120012-c.jsonl", "tek", "new", 0.013, 1.0, wall=2000.0)
         calls = gate.real_calls(self.root)
         self.assertEqual(gate.watch_verdict(gate.baseline_for(calls, 1500.0, "old"), calls[-1])["verdict"], "keep")
+
+    def test_first_real_call_with_a_bigger_startup_context_rolls_back(self):
+        trace(self.root / "2026-11-29/120012-d.jsonl", "tek", "new", 0.013, 1.0, wall=2000.0, appends=28)
+        calls = gate.real_calls(self.root)
+        result = gate.watch_verdict(gate.baseline_for(calls, 1500.0, "old"), calls[-1])
+        self.assertEqual(result["slow"], ["pre_turn_context_events", "pre_turn_context_bytes"])
 
     def test_watch_once_dry_run_reports_and_never_rolls_back(self):
         releases = self.root / "releases"
