@@ -50,6 +50,7 @@ import lane_layout  # noqa: E402 - sibling module (the lanes attached to the con
 import ledger as request_ledger  # noqa: E402 - sibling module (the request ledger: asks, promises, proof, results)
 import ask_bot  # noqa: E402 - sibling module ("ask @pc to ...": another bot profile answers, outside the agent sandbox)
 import live_status  # noqa: E402 - sibling module (status answers and the proof gate, from the live records)
+import radar_feedback
 import voice_approvals  # noqa: E402 - sibling module (N230: Hermes approval prompts spoken on the call, pass-phrase answers)
 import guest_voice  # noqa: E402
 import guest_join  # noqa: E402 - sibling module ("add Tek to the call": a second agent for this call only)
@@ -1018,7 +1019,8 @@ class AudioBridge(MediaStreamTrack):
         # "He Hey") ~0.4 s into the session while the persona context lands. Silence its audio until he speaks.
         overlap = (self.direction == "output" and call.protocol.user_open
                    and time.monotonic() - call.input_loud_at < 0.25)
-        if (self.direction == "input" and call.muted) or (self.direction == "output" and not call.heard_user) or overlap:
+        if (self.direction == "input" and call.muted) or (self.direction == "output" and (
+                not call.heard_user or getattr(call, "radar_quiet", False) or getattr(call, "radar_pending", False))) or overlap:
             if self.direction == "output":
                 call.counts["output_gated"] += 1
             for plane in frame.planes:
@@ -2105,6 +2107,11 @@ class Call:
         if from_provider:
             if kind == "input_transcript.added" or (kind == "turn.created" and (event.get("turn") or {}).get("role") == "user"):
                 self.controlled_final = False
+                self.radar_quiet = False
+                self.radar_pending = False
+            elif getattr(self, "radar_quiet", False) and (kind == "output_transcript.added" or (
+                    kind in {"turn.created", "turn.done"} and (event.get("turn") or {}).get("role") == "assistant")):
+                return
             elif kind == "delegation.created" and getattr(self, "controlled_final", False):
                 self.trace("delegation.joined", did=(event.get("item") or {}).get("id"), reason="spoken_action")
                 return  # a late provider paraphrase belongs to the already handled caller turn
@@ -2112,14 +2119,37 @@ class Call:
                 text = (event.get("item") or {}).get("text")
                 if isinstance(text, str) and text.strip():
                     self.trace.begin_turn()
+                    self.radar_pending = bool(self.profile != "guest" and not self.muted and not self.approvals
+                        and time.monotonic() >= self.approval_quiet_until
+                        and radar_feedback.parse(self.protocol.turn_text["user"] + text)
+                        and radar_feedback.active(self.trace))
+            elif getattr(self, "radar_pending", False) and kind == "delegation.created":
+                self.protocol.user_open = True  # let the completed utterance decide, not the provider's fragment
+            elif getattr(self, "radar_pending", False) and (kind == "output_transcript.added" or (
+                    kind in {"turn.created", "turn.done"} and (event.get("turn") or {}).get("role") == "assistant")):
+                return
             elif kind == "turn.done":
                 turn = event.get("turn") or {}
                 text = turn.get("transcript", "")
                 if turn.get("role") == "user" and isinstance(text, str):
+                    self.radar_pending = False
                     self.trace.finish_turn(text or self.protocol.turn_text["user"])
                     said = text or self.protocol.turn_text["user"]
                     if heard is not None:
                         pass  # N230: an approval answer (approval_mask decided it); never a status question
+                    elif (self.profile != "guest" and not self.muted and not self.approvals
+                          and time.monotonic() >= self.approval_quiet_until
+                          and (intent := radar_feedback.parse(said)) and radar_feedback.active(self.trace)
+                          and radar_feedback.dispatch(self.trace, intent)):
+                        self.radar_quiet = self.controlled_final = True
+                        self.protocol.turn_text["user"] = self.protocol.turn_text["assistant"] = ""
+                        self.protocol.user_open = self.protocol.assistant_open = False
+                        self.protocol.deferred.clear()
+                        self.protocol.pending_host.clear()
+                        self.protocol.last_user = self.protocol.last_request = ""
+                        self.protocol.asked.clear()
+                        self.trace("radar.feedback", op=intent["op"])
+                        return
                     elif said:
                         final_action = said
                         final_id = str(turn.get("id") or uuid.uuid4().hex[:8])
