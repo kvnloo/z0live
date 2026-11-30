@@ -276,6 +276,11 @@ class ConcurrentHostTurnTests(unittest.IsolatedAsyncioTestCase):
 
     async def call(self):
         call = live.Call(live.Manager(None), profile='main')
+        fixture = tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        missing = Path(fixture.name) / 'no-status-data'
+        call.status_sources = live.live_status.Sources(
+            conductor=missing, cron=[], rubric=missing, kanban=lambda: [], jobs=lambda: [])
         sent = []
         call.send = lambda event, to_provider=False, **kw: sent.append(event)
         self.addAsyncCleanup(call.close, 'test')
