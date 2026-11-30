@@ -1,5 +1,5 @@
 name: Studio rubric refresh dispatch
-# Kevin's rule: the Studio rubric refreshes on every main merge, event-driven, no timer (t_332bf9bc / t_297df9f2).
+# Owner rule: the Studio rubric refreshes on every main merge, event-driven, no timer (t_332bf9bc / t_297df9f2).
 # This public repo gets no self-hosted runner. This GitHub-hosted job asks the private kvnloo/home workflow
 # z0live-rubric-refresh.yml to run on the Studio runner. That job runs deploy/macos/release.sh --rubric-only
 # (canonical origin/main, read-only export, no voice slots) and writes a receipt.
