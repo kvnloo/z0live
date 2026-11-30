@@ -3,6 +3,7 @@ import asyncio
 import os
 import unittest
 from fractions import Fraction
+from types import SimpleNamespace
 
 import av
 import numpy as np
@@ -15,6 +16,7 @@ class FakeCall:
 
     def __init__(self):
         self.traces, self.sent = [], []
+        self.protocol = SimpleNamespace(exchanges=[])
 
     def trace(self, ev, **kw):
         self.traces.append(ev)
@@ -51,6 +53,20 @@ class GuestTest(unittest.IsolatedAsyncioTestCase):
     async def settle(self):
         await asyncio.sleep(0)
         await asyncio.sleep(0)
+
+    async def test_context_update_preserves_guest_persona_and_opening_brief(self):
+        self.guest.ws = SimpleNamespace(closed=False)
+        self.guest.brief = "Opening brief"
+        sent = []
+
+        async def raw(event):
+            sent.append(event)
+
+        self.guest.raw = raw
+        await self.guest.update_context("Refreshed summary")
+        self.assertEqual(sent, [{"type": "session.update", "session": {
+            "instructions": guest_voice.PERSONA + "\n\nOpening brief\n\nRefreshed summary",
+        }}])
 
     async def test_name_claims_floor_but_asks_only_at_turn_end(self):
         self.guest.observe({"type": "input_transcript.added"}, "Grok, what's your")

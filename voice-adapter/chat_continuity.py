@@ -11,6 +11,7 @@ from __future__ import annotations
 import itertools
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 WS = "ws://127.0.0.1:9119/api/ws"
@@ -50,7 +51,7 @@ def find_chat(history, profile: str, db_path: Path | None = None) -> str:
             rows = db.execute(
                 "SELECT m.session_id, substr(m.content,1,400) FROM messages m JOIN sessions s ON s.id=m.session_id "
                 "WHERE m.id > (SELECT max(id) FROM messages) - ? AND m.role='user' "
-                f"AND s.source NOT IN {NOT_A_CHAT} ORDER BY m.id DESC", (RECENT,))
+                f"AND s.source NOT IN {NOT_A_CHAT} AND s.id NOT LIKE 'local-%' ORDER BY m.id DESC", (RECENT,))
             sid = next((s for s, c in rows if isinstance(c, str) and _key(c) in keys), "")
             if not sid:  # 11-27: two days of lanes pushed a live chat's turns ~80k rows back; search recent chats instead
                 rows = db.execute(
@@ -58,16 +59,19 @@ def find_chat(history, profile: str, db_path: Path | None = None) -> str:
                     f"(SELECT id FROM sessions WHERE source NOT IN {NOT_A_CHAT} AND id NOT LIKE 'local-%' "
                     "ORDER BY started_at DESC LIMIT 80) ORDER BY m.id DESC")
                 sid = next((s for s, c in rows if isinstance(c, str) and _key(c) in keys), "")
-            while sid:  # newest continuation: a GUI chat rolls over to a child at each handoff
-                # a subagent is also a child of the chat, but it is the chat's helper, never its continuation
-                child = db.execute(f"SELECT id FROM sessions WHERE parent_session_id=? AND source NOT IN {NOT_A_CHAT} "
-                                   "ORDER BY started_at DESC LIMIT 1", (sid,)).fetchone()
-                if not child:
-                    break
-                sid = child[0]
-            return sid
+            return _continuation(db, sid)
     except sqlite3.Error:
         return ""
+
+
+def _continuation(db, sid: str) -> str:
+    while sid:
+        child = db.execute(f"SELECT id FROM sessions WHERE parent_session_id=? AND source NOT IN {NOT_A_CHAT} "
+                           "AND id NOT LIKE 'local-%' ORDER BY started_at DESC LIMIT 1", (sid,)).fetchone()
+        if not child:
+            break
+        sid = child[0]
+    return sid
 
 
 def newest_chat(profile: str, db_path: Path | None = None) -> str:
@@ -87,7 +91,7 @@ SUMMARY_MARK = "CONTEXT COMPACTION"
 
 
 def chat_memory(profile: str, sid: str, db_path: Path | None = None, summary_cap: int = 24000,
-                tail_cap: int = 16000) -> str:
+                tail_cap: int = 16000, *, follow_continuation: bool = False) -> str:
     """What a background agent beside chat `sid` needs to know about it: the chat's newest compaction summary (the
     whole project state, ~29k chars on 11-27) and Kevin's and the assistant's turns since, newest kept first. A
     background agent does not see the chat (ask_background), and the 6,000-char tail it had was two status replies,
@@ -96,7 +100,9 @@ def chat_memory(profile: str, sid: str, db_path: Path | None = None, summary_cap
     if not sid:
         return ""
     try:
-        with sqlite3.connect(f"file:{db_path or _db(profile)}?mode=ro", uri=True, timeout=2) as db:
+        with closing(sqlite3.connect(f"file:{db_path or _db(profile)}?mode=ro", uri=True, timeout=2)) as db:
+            if follow_continuation:
+                sid = _continuation(db, sid)
             # Only a real compaction row: it STARTS with the marker (or the [PRIOR CONTEXT wrapper around it) and is
             # a user/assistant/system row. A tool row or a reply that merely quotes the marker is not one (11-27: a
             # patch diff holding test text was picked as "the summary").
@@ -108,7 +114,7 @@ def chat_memory(profile: str, sid: str, db_path: Path | None = None, summary_cap
             since, summary = (row[0], row[1]) if row else (0, "")
             turns = db.execute("SELECT role, content FROM messages WHERE session_id=? AND id>? "
                                "AND role IN ('user','assistant') AND length(content)>0 ORDER BY id DESC LIMIT 400",
-                               (sid, since)).fetchall()
+                               (sid, since)).fetchall() if tail_cap else []
     except sqlite3.Error:
         return ""
     if summary:

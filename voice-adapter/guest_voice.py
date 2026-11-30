@@ -91,23 +91,33 @@ class GuestVoice(grok_leg.GrokLeg):
         self.seen = 0            # chars of the running user transcript that belong to earlier turns
         self.running = ""        # the primary's running user transcript (it may span turns it stayed silent on)
         self.muted = False       # the primary started a reply on Grok's floor: keep it off the phone to its end
+        self.brief = ""
         self.notes = []          # "Grok said" notes, sent to the primary once its muted reply is over
         self.asked = False       # response.create sent for this turn
         self.played = 0          # bytes of Grok speech sent to the phone, this reply
 
-    async def start(self):
+    async def start(self, brief=""):
+        self.brief = brief
         secret = await asyncio.to_thread(grok_leg.mint_secret)
         self.ws = await self.call.manager.http.ws_connect(grok_leg.URL, headers={"Authorization": f"Bearer {secret}"},
                                                           max_msg_size=4 * 1024 * 1024, heartbeat=20)
         await self.raw({"type": "session.update", "session": {
-            "voice": os.environ.get("Z0LIVE_GUEST_VOICE", "rex"), "instructions": PERSONA,
+            "voice": os.environ.get("Z0LIVE_GUEST_VOICE", "rex"), "instructions": self.instructions(),
             "turn_detection": {"type": "server_vad", "create_response": False, "interrupt_response": True},
             "audio": {"input": {"format": {"type": "audio/pcm", "rate": grok_leg.RATE_IN}},
                       "output": {"format": {"type": "audio/pcm", "rate": grok_leg.RATE_IN}}}}})
         self.tasks.append(asyncio.create_task(self.reader()))
 
+    def instructions(self, context=""):
+        return "\n\n".join(part for part in (self.persona, self.brief, context) if part)
+
+    async def update_context(self, context):
+        if self.ws is None or self.ws.closed:
+            raise ConnectionError("Grok socket closed")
+        await self.raw({"type": "session.update", "session": {"instructions": self.instructions(context)}})
+
     # --- what the primary hears (called from Call.message for provider events) -------------------------------
-    def observe(self, event: dict, user_text: str, turn_id=0):
+    def observe(self, event: dict, user_text: str, turn_id=0, *, assistant_audible=True):
         kind = event.get("type")
         if kind == "input_transcript.added":
             if len(user_text) < self.seen:  # the protocol started a fresh transcript
@@ -127,7 +137,7 @@ class GuestVoice(grok_leg.GrokLeg):
                 was_muted, self.muted = self.muted, False
                 if was_muted:
                     self.call.trace("guest.muted_primary", text=(turn.get("transcript") or "")[:200])
-                elif (turn.get("transcript") or "").strip():
+                elif assistant_audible and (turn.get("transcript") or "").strip():
                     text = "Hermes said: " + turn["transcript"].strip()[:1500]
                     self.tasks.append(asyncio.create_task(self.note(text, turn_id)))
                 self.flush_notes()
@@ -183,6 +193,7 @@ class GuestVoice(grok_leg.GrokLeg):
             said = (ev.get("transcript") or "").strip()
             self.call.trace("guest.said", text=said[:500], after_claim_s=round(time.monotonic() - self.claimed_at, 2))
             if said:
+                self.call.protocol.exchanges.append(("Grok", said))
                 self.notes.append("Grok said (to Kevin, already spoken; do not repeat it): " + said)
         elif ty == "response.done" and self.asked:
             self.addressed = self.asked = False
