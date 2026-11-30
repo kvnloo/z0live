@@ -665,6 +665,7 @@ class Protocol:
                 kind == "turn.done" and (event.get("turn") or {}).get("role") == "assistant")):
             if kind == "turn.done":
                 self.turn_text["assistant"] = ""
+                self.assistant_open = False
             elif isinstance(text := (event.get("item") or {}).get("text"), str):
                 # Muted words are never the phone's, even at the turn.done of a reply unmuted later (take 16:
                 # "Okay, I'll take that" reached the phone's transcript at 55.15 s, muted on its audio).
@@ -1599,6 +1600,7 @@ class Call:
         self.primary_audio: Speaker | None = None
         self.microphone: tuple[MediaRelay, AudioBridge] | None = None
         self.opening_context = []
+        self.shared_voice_context = ""
         self.pending_delegations = set()
         # One line of Hermes runs per call: host runs (no linked chat), or the chat turn plus its background agents.
         self.host_slots = turn_slots.TurnSlots(HOST_MAX, QUEUE_MAX)
@@ -1742,12 +1744,14 @@ class Call:
             else:
                 channel.send(json.dumps(item))
 
-    def send_provider(self, event, turn_id):
+    def send_provider(self, event, turn_id, private=False):
         self.provider_dc.send(json.dumps(event))
-        context_sent(self.trace, event, turn_id)
+        if not private:
+            context_sent(self.trace, event, turn_id)
 
-    def send(self, event, to_provider=False, *, turn_id=None):
-        self.trace("tx", to="provider" if to_provider else "mobile", type=event.get("type"), event=slim(event))
+    def send(self, event, to_provider=False, *, turn_id=None, private=False):
+        if not private:
+            self.trace("tx", to="provider" if to_provider else "mobile", type=event.get("type"), event=slim(event))
         if to_provider:
             if turn_id is None:
                 turn_id = self.trace.delegations.get(event.get("delegation_item_id"), self.trace.turn_id)
@@ -1758,14 +1762,14 @@ class Call:
         pending = self.to_provider if to_provider else self.to_mobile
         if channel is not None and channel.readyState == "open" and (not to_provider or self.provider_ready):
             if to_provider:
-                self.send_provider(event, turn_id)
+                self.send_provider(event, turn_id, private)
             else:
                 channel.send(json.dumps(event))
         else:
             if len(pending) == pending.maxlen:
                 self.spawn(self.close("event_buffer_full"))
                 return
-            pending.append((event, turn_id) if to_provider else event)
+            pending.append((event, turn_id, private) if to_provider else event)
 
     def message(self, raw, from_provider):
         if self.closed or not isinstance(raw, str) or len(raw) > 262144:
@@ -1824,6 +1828,8 @@ class Call:
         duplex = self.duplex
         if from_provider:
             audible = duplex.observe("primary", event) if duplex else True
+            if isinstance(self.guest, guest_voice.GuestVoice):
+                audible = self.heard_user and not self.guest.floor()
             translated = self.protocol.from_provider(event, assistant_audible=audible)
         else:
             translated = self.protocol.from_mobile(event)
@@ -1832,7 +1838,7 @@ class Call:
             if isinstance(did, str) and did in self.protocol.seen and did not in self.trace.delegations:
                 self.trace.bind_delegation(did)
         if from_provider and isinstance(self.guest, guest_voice.GuestVoice):
-            self.guest.observe(event, self.protocol.turn_text["user"], self.trace.turn_id)
+            self.guest.observe(event, self.protocol.turn_text["user"], self.trace.turn_id, assistant_audible=audible)
         if not from_provider and duplex and kind == "session.commentary.append" and translated:
             self.speak_for(event.get("delegation_id"), event["content"])
             return
@@ -1944,18 +1950,14 @@ class Call:
         if guest is None:
             return
         try:
-            await guest.start()
             if isinstance(guest, GPTGuest):
+                await guest.start()
                 guest.note(guest.persona)
                 self.guest_note(guest.config.primary_note)
                 self.spawn(self.renew_subscription(guest))
             else:
-                for _ in range(100):  # session.updated arrives within ~1 s
-                    if guest.ready or self.closed:
-                        break
-                    await asyncio.sleep(0.05)
-                if brief:
-                    await guest.note("Background on Kevin's chat (do not read aloud):\n" + brief[:6000])
+                await guest.start(brief)
+                self.spawn(self.refresh_shared_voice_context(guest))
         except Exception as exc:  # noqa: BLE001 - the call goes on with one voice
             if isinstance(guest, GPTGuest):
                 guest.failed("setup_" + type(exc).__name__)
@@ -1963,6 +1965,47 @@ class Call:
                 self.trace("guest.failed", error=type(exc).__name__, detail=str(exc)[:300])
                 self.guest = None
                 await guest.close()
+
+    async def refresh_shared_voice_context(self, guest):
+        # Only the chat matched to this call is eligible. A delegation's fallback chat may be unrelated.
+        if self.chat_lookup is None or self.profile == "guest":
+            return
+        try:
+            sid = await asyncio.shield(self.chat_lookup)
+        except (OSError, ValueError) as exc:
+            self.trace("call.shared_context_failed", error=type(exc).__name__)
+            return
+        if not sid:
+            return
+        previous = ""
+        while not self.closed and self.guest is guest:
+            memory = await asyncio.to_thread(chat_continuity.chat_memory, self.profile, sid,
+                                             tail_cap=0, follow_continuation=True)
+            # A missing read (e.g. the database is busy during compaction) does not erase the last snapshot.
+            if memory and memory != previous:
+                recap = self.voice_recap(self.protocol)
+                context = ("Background update for both voices. Use the latest summary for questions about this "
+                           "conversation. Wait for Kevin to speak and do not repeat earlier answers.\n\n"
+                           + memory + ("\n\n" + recap if recap else ""))
+                try:
+                    await guest.update_context(context)
+                except (OSError, aiohttp.ClientError) as exc:
+                    self.trace("guest.context_failed", error=type(exc).__name__)
+                else:
+                    if self.closed:
+                        return
+                    self.shared_voice_context = context
+                    for event in self.brief_events(context):
+                        self.send(event, True, turn_id=0, private=True)
+                    self.trace("call.shared_context", chars=len(context))
+                    previous = memory
+            await self.sleep(5)
+
+    @staticmethod
+    def voice_recap(protocol):
+        names = {"user": "Kevin", "assistant": "Hermes"}
+        lines = [f"{names.get(role, role)}: {' '.join(text.split())[:400]}" for role, text in protocol.exchanges]
+        return "Recent words on the call:\n" + "\n".join(lines) if lines else ""
 
     def guest_note(self, text):
         for part in chunks(text):
@@ -3178,13 +3221,20 @@ class Call:
             if (self.closed or owner.closed or not candidate.output or candidate.output.readyState != "live"
                     or candidate.peer.connectionState != "connected" or candidate.channel.readyState != "open"):
                 raise RuntimeError("Replacement voice transport disconnected")
-            recent = "\n".join(f"{role}: {' '.join(text.split())[:400]}" for role, text in protocol.exchanges)
+            recent = self.voice_recap(protocol)
             summary = ("Continuing the same call. This is a recap, not a new request. Stay silent until Kevin "
                        "speaks again; do not repeat prior actions or answers.\n" + recent)
             opening = self.brief_events(guest.persona) if guest else self.opening_context
             if not guest and duplex and duplex.floor.available:
                 opening = opening + self.brief_events(duplex.config.primary_note)
-            for event in opening + self.brief_events(summary):
+            for event in opening:
+                candidate.channel.send(json.dumps(event))
+                if not guest:
+                    context_sent(self.trace, event, 0)
+            if not guest:
+                for event in self.brief_events(self.shared_voice_context):
+                    candidate.channel.send(json.dumps(event))
+            for event in self.brief_events(summary):
                 candidate.channel.send(json.dumps(event))
                 if not guest:
                     context_sent(self.trace, event, 0)

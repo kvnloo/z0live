@@ -9,7 +9,8 @@ import unittest
 
 # Unit tests never spawn a real lane or driver: tests patch live.run_hermes and use fake relays.
 os.environ.setdefault('HERMES_MOBILE_VOICE_LIAISON', '0')
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import web, ClientSession
 from aiohttp.test_utils import TestServer
@@ -215,6 +216,45 @@ class SpeakFirstGateTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any("output_transcript" in str(m.get("type")) for m in call.to_mobile))
         finally:
             await call.close("test")
+
+
+class SharedVoiceContextTests(unittest.IsolatedAsyncioTestCase):
+    async def test_both_voices_get_same_summary_and_recap_only_when_summary_changes(self):
+        lookup = asyncio.get_running_loop().create_future()
+        lookup.set_result("matched-chat")
+        guest = SimpleNamespace(update_context=AsyncMock())
+        call = SimpleNamespace(
+            chat_lookup=lookup, profile="tek", closed=False, guest=guest, send=MagicMock(), trace=MagicMock(),
+            protocol=SimpleNamespace(exchanges=[("user", "Question"), ("assistant", "Answer"), ("Grok", "Follow-up")]),
+            brief_events=live.Call.brief_events, voice_recap=live.Call.voice_recap,
+        )
+
+        async def sleep(_):
+            if read.call_count == 4:
+                call.closed = True
+
+        call.sleep = sleep
+        with patch.object(live.chat_continuity, "chat_memory", side_effect=["Summary one", "", "Summary one",
+                                                                           "Summary two"]) as read:
+            await live.Call.refresh_shared_voice_context(call, guest)
+
+        self.assertEqual(guest.update_context.await_count, 2)
+        contexts = [entry.args[0] for entry in guest.update_context.await_args_list]
+        primary = "".join(entry.args[0]["content"][0]["text"] for entry in call.send.call_args_list)
+        self.assertEqual(primary, "".join(contexts))
+        self.assertTrue(all(entry.kwargs["private"] for entry in call.send.call_args_list))
+        self.assertIn("Kevin: Question\nHermes: Answer\nGrok: Follow-up", contexts[-1])
+        self.assertIn("Summary two", contexts[-1])
+        self.assertEqual(call.shared_voice_context, contexts[-1])
+        read.assert_called_with("tek", "matched-chat", tail_cap=0, follow_continuation=True)
+
+    async def test_missing_chat_match_never_reads_another_chat(self):
+        lookup = asyncio.get_running_loop().create_future()
+        lookup.set_result("")
+        call = SimpleNamespace(chat_lookup=lookup, profile="tek")
+        with patch.object(live.chat_continuity, "chat_memory") as read:
+            await live.Call.refresh_shared_voice_context(call, None)
+        read.assert_not_called()
 
 
 class VoiceSessionContinuityTests(unittest.TestCase):
@@ -714,6 +754,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 pass
             while not self.received.empty():
                 self.received.get_nowait()
+            call.shared_voice_context = 'Shared summary fixture is amber'
             await call.replace_subscription(live.time.monotonic() + 5)
             new = self.provider_channels[1]
             dc.send(json.dumps({'type': 'session.instructions.append', 'content': 'Phone is still connected'}))
@@ -724,6 +765,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(new.readyState, 'open')
             self.assertIn('Remember violet', context)
             self.assertIn('The call brief fixture is purple', context)
+            self.assertIn('Shared summary fixture is amber', context)
             self.assertIn('Continuing the same call', context)
             self.assertEqual(phone.connectionState, 'connected')
             self.assertEqual(dc.readyState, 'open')

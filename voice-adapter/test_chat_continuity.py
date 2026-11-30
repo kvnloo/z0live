@@ -51,6 +51,19 @@ class FindChat(unittest.TestCase):
                 {"role": "user", "content": [{"text": "a restated wrapper the db never stored"}]}]
         self.assertEqual(cc.find_chat(hist, "", self.db), "gui1c")
 
+    def test_summary_only_follows_the_matched_chats_new_continuation(self):
+        with sqlite3.connect(self.db) as db:
+            db.executescript("""INSERT INTO sessions VALUES ('gui1cc','gui','gui1c',4);
+                INSERT INTO messages(session_id,role,content) VALUES
+                    ('gui1c','user','[CONTEXT COMPACTION] Old summary'),
+                    ('gui1cc','user','[CONTEXT COMPACTION] Updated summary'),
+                    ('gui1cc','user','Unshared recent chat turn'),
+                    ('one','user','[CONTEXT COMPACTION] Unrelated summary');""")
+        memory = cc.chat_memory("", "gui1c", self.db, tail_cap=0, follow_continuation=True)
+        self.assertIn("Updated summary", memory)
+        self.assertNotIn("Unshared recent chat turn", memory)
+        self.assertNotIn("Unrelated summary", memory)
+
     def test_no_match_or_no_history_is_empty(self):
         self.assertEqual(cc.find_chat([{"role": "user", "content": [{"text": "never said"}]}], "", self.db), "")
         self.assertEqual(cc.find_chat(None, "", self.db), "")
