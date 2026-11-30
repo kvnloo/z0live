@@ -37,6 +37,7 @@ def run(rows):
     return asyncio.run(replay.Replay(rows).run())
 
 
+@patch("quiet_mode.enabled", lambda: False)  # backward-compatible behavior with the opt-out
 class ReplayContract(unittest.TestCase):
     def test_requests_made_while_a_chat_turn_runs_get_one_answer_each(self):
         # 11-20 09:43 call: 11 requests landed while one chat turn ran. Each socket took that turn's one
@@ -744,6 +745,7 @@ def replay_rows(rows, **kw):
     return r, asyncio.run(r.run())
 
 
+@patch("quiet_mode.enabled", lambda: False)
 class HermesPathNeverSilent(unittest.TestCase):
     """Task H, 11-27: the deep-answer path was slow or silent. Chat turns took 24.9, 232 and 338 s with one receipt
     and then silence; background agents answered in 5.5-16 s (calls 120608 and 121336). Call 114034 folded its one
@@ -822,6 +824,7 @@ class HermesPathNeverSilent(unittest.TestCase):
         self.assertEqual([x for _, x in said_to(r, "d1") if mobile_live.status_line(x)], [])
 
 
+@patch("quiet_mode.enabled", lambda: False)
 class OneStatusBudget(unittest.TestCase):
     """11-27 15:14 call: spoken status lines every few seconds. Each request ran its own receipt/progress/cap timer with
     only a 10 s progress-only guard, so concurrent requests each spoke (receipts 5 s apart), a deferred progress line
@@ -982,12 +985,27 @@ class RequestLedgerOnTheCall(unittest.TestCase):
                 + delegation(9.0, "d1", "install the new garden sensor driver") + turn(9.1, 10, "assistant", "On it.", "a1")
                 + hermes("d1", 300, "The driver is installed."))
         import mobile_live
-        r, _ = replay_rows(rows)
+        with patch.object(mobile_live.quiet_mode, "enabled", return_value=False):
+            r, _ = replay_rows(rows)
         status = [(round(t - 9, 1), x) for t, x in said_to(r, "d1") if mobile_live.status_line(x)]
         self.assertEqual(len(status), 1, status)
         self.assertIn("no proof that one started", status[0][1])
         self.assertTrue(120 <= status[0][0] <= 175, status)
         self.assertFalse(mobile_live.promises_new_work(status[0][1]))
+
+    def test_quiet_slow_answer_has_only_the_cap_then_the_answer(self):
+        rows = (turn(5, 9, "user", "Count the samples in the archive", "u1")
+                + delegation(9.0, "d1", "count the samples in the archive")
+                + turn(9.1, 10, "assistant", "I'll check.", "a1")
+                + hermes("d1", 150, "The archive has twelve samples."))
+        import mobile_live
+        with patch.object(mobile_live.quiet_mode, "enabled", return_value=True):
+            r, report = replay_rows(rows)
+        status = [(round(t - 9, 1), x) for t, x in said_to(r, "d1") if mobile_live.status_line(x)]
+        self.assertEqual(len(status), 1, status)
+        self.assertEqual(status[0][0], 90)
+        self.assertIn("No answer on that after 90 seconds", status[0][1])
+        self.assertEqual(report["answers"]["d1"], "The archive has twelve samples.")
 
 
 

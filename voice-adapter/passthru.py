@@ -40,6 +40,7 @@ from typing import Callable
 import numpy as np
 
 import owner
+from speech_scrub import scrub_speech
 
 HERE = Path(__file__).resolve().parent
 LEG_SCRIPT = HERE / "passthru" / "meeting_leg.mjs"
@@ -547,7 +548,7 @@ def say(call, text: str):
     """Have z0 tell the owner something short in its own voice (commentary for GPT-Live, note+response for Grok)."""
     if call.closed:
         return
-    line = owner.fill("Passthru update. Tell the owner in one short sentence: ") + text
+    line = owner.fill("Passthru update. Tell the owner in one short sentence: ") + scrub_speech(text)
     if getattr(call, "leg", None):
         call.spawn(call.leg.note(line, call.trace.turn_id))
         call.spawn(call.leg.raw({"type": "response.create"}))

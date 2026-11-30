@@ -19,6 +19,8 @@ from pathlib import Path
 
 from aiohttp import ClientTimeout
 
+from speech_scrub import scrub_speech
+
 LOG = logging.getLogger("hermes.mobile.needs_voice")
 URL = os.environ.get("Z0LIVE_NEEDS_URL", "http://127.0.0.1:8793/api/needs")
 POLL_S = float(os.environ.get("Z0LIVE_NEEDS_POLL_S", "20"))
@@ -120,6 +122,7 @@ async def fetch(http):
 
 
 async def speak(call, text):
+    text = scrub_speech(text)  # a row with no say/what falls back to its card id: never words for a voice
     if call.leg:
         if not call.leg.ready or call.leg.ws is None or call.leg.ws.closed:
             return False
