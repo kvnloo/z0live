@@ -83,7 +83,7 @@ class TvNavCall(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.pressed, ["view:stats"])
 
     async def test_a_command_with_more_after_it_still_asks_the_agent(self):
-        self.assertFalse(self.call.tv_nav("d1", "go to page one and tell me what is on it"))
+        self.assertFalse(await self.call.tv_nav_answer("d1", "go to page one and tell me what is on it"))
         await self.settle()
         self.assertEqual(self.pressed, ["view:home"])
 
@@ -94,15 +94,30 @@ class TvNavCall(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_guest_call_never_drives_the_owners_tv(self):
         self.call.profile = "guest"
-        self.assertFalse(self.call.tv_nav("d1", "go to page one"))
-        await self.settle()
+        self.assertFalse(await self.call.tv_nav_answer("d1", "go to page one"))
         self.assertEqual(self.pressed, [])
 
-    async def test_a_tv_that_does_not_answer_is_said(self):
+    async def test_a_tv_that_does_not_answer_falls_through_to_hermes_and_claims_nothing(self):
         self.answer = {"ok": False, "error": "URLError: refused", "ms": 1.0}
-        self.assertTrue(self.call.tv_nav("d1", "go to page one"))
-        await self.settle()
-        self.assertIn("The TV didn't take that", self.spoken())
+        self.assertFalse(await self.call.tv_nav_answer("d1", "go to page one"))
+        self.assertEqual(self.pressed, ["view:home"])
+        self.assertNotIn("Home.", self.spoken())  # 12:38 on 11-30: "switching the TV view now" before anything had
+
+    async def test_the_receipt_waits_for_the_tvs_200(self):
+        gate = __import__("threading").Event()
+        real = tv_link.press
+
+        def slow(act, timeout=0.8):
+            gate.wait(5)
+            return real(act, timeout)
+        with patch.object(tv_link, "press", slow):
+            job = asyncio.ensure_future(self.call.tv_nav_answer("d1", "go to page one"))
+            await asyncio.sleep(0.1)
+            self.assertNotIn("Home.", self.spoken(), "spoken before the TV answered")
+            self.assertFalse(self.call.tv_nav("d1", "go to page one"), "a final turn never claims a press in flight")
+            gate.set()
+            self.assertTrue(await asyncio.wait_for(job, 5))
+        self.assertEqual(self.spoken().count("Home."), 1)
 
     async def test_each_press_is_traced_with_its_latency(self):
         self.words(" go to page three")

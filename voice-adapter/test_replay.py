@@ -68,8 +68,8 @@ class ReplayContract(unittest.TestCase):
             rows += (turn(t - 5, t, "user", f"Question number {i} about the studio", f"u{i}")
                      + delegation(t - 0.2, f"d{i}", f"question {i}") + turn(t, t + 1, "assistant", "Checking.", f"a{i}")
                      + hermes(f"d{i}", 60 if i < 5 else 5, f"Answer number {i}."))
-        self.assertEqual(live.SIDE_MAX, 3, "fixture: d1-d4 fill the chat line (1 + SIDE_MAX agents), d5 is past the bound")
-        report = run(rows)
+        with patch.object(live, "SIDE_MAX", 3):  # fixture: d1-d4 fill the chat line (1 + 3 agents), d5 is past it
+            report = run(rows)
         self.assertEqual(report["held"], [], "a request past the bound was folded into the running turn")
         self.assertEqual(report["unanswered"], [])
         self.assertEqual(report["backgrounded"], 5, "d5 runs as its own background agent once one is free")
