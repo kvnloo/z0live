@@ -112,8 +112,8 @@ class CallPathTests(unittest.IsolatedAsyncioTestCase):
             release.set()
         self.assertEqual([("BLOCK" in seen[t]) for t in ("fast", "medium", "slow")], [False, False, False])
 
-    async def test_recall_off_or_a_guest_call_looks_nothing_up(self):
-        for over in ({"call_recall": False}, {"profile": "guest"}):
+    async def test_recall_off_guest_or_shared_room_looks_nothing_up(self):
+        for over in ({"call_recall": False}, {"profile": "guest"}, {"multi": object()}):
             def never(request):
                 raise AssertionError("looked up")
             seen = await self.lanes(self.call(**over), never)
