@@ -37,6 +37,7 @@ def run(rows):
     return asyncio.run(replay.Replay(rows).run())
 
 
+@patch("quiet_mode.enabled", lambda: False)  # backward-compatible behavior with the opt-out
 class ReplayContract(unittest.TestCase):
     def test_requests_made_while_a_chat_turn_runs_get_one_answer_each(self):
         # 11-20 09:43 call: 11 requests landed while one chat turn ran. Each socket took that turn's one
@@ -744,6 +745,7 @@ def replay_rows(rows, **kw):
     return r, asyncio.run(r.run())
 
 
+@patch("quiet_mode.enabled", lambda: False)
 class HermesPathNeverSilent(unittest.TestCase):
     """Task H, 11-27: the deep-answer path was slow or silent. Chat turns took 24.9, 232 and 338 s with one receipt
     and then silence; background agents answered in 5.5-16 s (calls 120608 and 121336). Call 114034 folded its one
@@ -822,6 +824,7 @@ class HermesPathNeverSilent(unittest.TestCase):
         self.assertEqual([x for _, x in said_to(r, "d1") if mobile_live.status_line(x)], [])
 
 
+@patch("quiet_mode.enabled", lambda: False)
 class OneStatusBudget(unittest.TestCase):
     """11-27 15:14 call: spoken status lines every few seconds. Each request ran its own receipt/progress/cap timer with
     only a 10 s progress-only guard, so concurrent requests each spoke (receipts 5 s apart), a deferred progress line

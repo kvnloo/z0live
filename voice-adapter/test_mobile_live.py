@@ -302,6 +302,7 @@ class ConcurrentHostTurnTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(first, 5)
         self.assertEqual(live.VOICE_SESSIONS['main'][0], 's1', "the voice session stays the first request's")
 
+    @patch("quiet_mode.enabled", lambda: False)
     async def test_past_the_bound_a_request_is_queued_and_the_voice_says_so(self):
         call, sent = await self.call()
         dids = [f'd{i}' for i in range(live.HOST_MAX + 1)]
