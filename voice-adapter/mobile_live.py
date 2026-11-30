@@ -50,6 +50,8 @@ import lane_layout  # noqa: E402 - sibling module (the lanes attached to the con
 import ledger as request_ledger  # noqa: E402 - sibling module (the request ledger: asks, promises, proof, results)
 import ask_bot  # noqa: E402 - sibling module ("ask @pc to ...": another bot profile answers, outside the agent sandbox)
 import live_status  # noqa: E402 - sibling module (status answers and the proof gate, from the live records)
+import tv_intent  # noqa: E402 - sibling module ("go to page one": the TV press the owner's words ask for)
+import tv_link  # noqa: E402 - sibling module (the TV server: its cached screen and one remote press)
 import voice_approvals  # noqa: E402 - sibling module (N230: Hermes approval prompts spoken on the call, pass-phrase answers)
 import guest_voice  # noqa: E402
 import guest_join  # noqa: E402 - sibling module ("add Tek to the call": a second agent for this call only)
@@ -2148,6 +2150,9 @@ class Call:
             did = (event.get("item") or {}).get("id")
             if isinstance(did, str) and did in self.protocol.seen and did not in self.trace.delegations:
                 self.trace.bind_delegation(did)
+        if from_provider and kind == "input_transcript.added" and heard is None and not self.approvals:
+            self.words_at = time.monotonic()  # "go to page one" presses the TV now, not after turn.done (~2 s later)
+            self.tv_nav(None, self.protocol.turn_text["user"], partial=True)
         if from_provider and isinstance(self.guest, guest_voice.GuestVoice):
             self.guest.observe(event, self.protocol.turn_text["user"], self.trace.turn_id)
         if not from_provider and duplex and kind == "session.commentary.append" and translated:
@@ -2173,8 +2178,8 @@ class Call:
                 handled = self.controlled_final = True
                 self.protocol.asked.clear()
             if not handled and not duplex and self.profile != "guest":  # duplex keeps its addressed-utterance path
-                handled = self.lane_command(action_did, final_action, final=True) or self.bot_ask(
-                    action_did, final_action, final=True)
+                handled = self.tv_nav(action_did, final_action) or self.lane_command(
+                    action_did, final_action, final=True) or self.bot_ask(action_did, final_action, final=True)
                 if handled:
                     self.controlled_final = True
                     self.protocol.asked.clear()
@@ -2665,6 +2670,8 @@ class Call:
         # Before delegation.start: the TV conductor turns every delegation.start into worker lanes.
         if self.route_readback(did, request):
             return
+        if self.tv_nav(did, request):  # "go to page one": the TV switches here, Hermes never runs
+            return
         if self.lane_command(did, request):  # "add two opus lanes": the layout changes here, Hermes never runs
             return
         if self.join_command(did, request):  # "add Tek to the call": a second voice joins, Hermes never runs
@@ -2922,6 +2929,44 @@ class Call:
         if not self.closed:
             self.speak_for(did, speech)
         return True
+
+    def tv_nav(self, did, text, *, partial=False):
+        """Spoken TV navigation ("go to page one", "next page", "the one that looks like a bar chart"): the owner's
+        words press the TV (tv_intent decides by rules, tv_link presses /api/tvact), no agent turn. Streaming words
+        (partial) press as soon as a command is complete; the final words and the voice's delegation of the same
+        turn press nothing new, they only speak the receipt once. True when nothing is left for the agent: a command
+        with more words after it ("... and tell me what's on it") presses the TV and still returns False."""
+        if not Call.owner_features_allowed(self):
+            return False
+        hit = tv_intent.decide(text, tv_link.screen(), partial=partial)
+        if hit is None:
+            return False
+        turn = self.trace.turn_id
+        state = self.__dict__.setdefault("tv_turn", {"turn": None, "acts": set(), "said": False})
+        if state["turn"] != turn:
+            state.update(turn=turn, acts=set(), said=False)
+        if hit.act not in state["acts"]:
+            state["acts"].add(hit.act)
+            began = time.monotonic()
+            self.counts["tv_nav"] += 1
+            self.spawn(self.tv_press(did, hit, partial, began, text))
+        if partial or not hit.only:
+            return False
+        if not state["said"] and did is not None:
+            state["said"] = True
+            self.speak_for(did, hit.say)
+        return True
+
+    async def tv_press(self, did, hit, partial, began, text):
+        result = await asyncio.to_thread(tv_link.press, hit.act)
+        words_at = self.__dict__.get("words_at", began)
+        self.trace("tv.nav", did=did, act=hit.act, partial=partial, only=hit.only, ok=result.get("ok"),
+                   press_ms=result.get("ms"), words_to_press_ms=round((time.monotonic() - words_at) * 1000, 1),
+                   heard=str(text or "")[-200:], error=result.get("error"))
+        if not result.get("ok"):
+            self.counts["tv_nav_failed"] += 1
+            if not self.closed:
+                self.speak_for(did, "The TV didn't take that. " + hit.say.rstrip(".") + " didn't open.")
 
     def owner_features_allowed(self) -> bool:
         return self.profile != "guest"
