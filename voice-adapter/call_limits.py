@@ -2,7 +2,7 @@
 
 The 12:32 call on 11-30 ran 4 Hermes runs at once (1 chat turn + SIDE_MAX 3) with 3 waiting, so asks #20-#24
 queued behind 45-240 s runs and #21-#24 were dropped at hang-up. Runs are I/O-bound waits on Hermes, not a local
-resource, so a call now runs 12 agents beside its chat turn and 8 may wait. Kevin 12:56: "Just run them in
+resource, so a call now runs 12 agents beside its chat turn and 8 may wait. The owner, 12:56: "Just run them in
 parallel. Why do you have to queue it."
 """
 from __future__ import annotations

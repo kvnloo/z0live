@@ -6,7 +6,7 @@ from call_limits import handoffs, queue_max, side_max
 
 class Caps(unittest.TestCase):
     def test_defaults_run_twelve_agents_beside_the_chat_and_queue_eight(self):
-        # Kevin 12:56 "Just run them in parallel": 4 runs per call queued asks #20-#24 on the 12:32 call
+        # The owner, 12:56: "Just run them in parallel": 4 runs per call queued asks #20-#24 on the 12:32 call
         self.assertEqual(side_max({}), 12)
         self.assertEqual(queue_max({}), 8)
 

@@ -316,7 +316,7 @@ DELEGATION_TIMEOUT_SECONDS = 600
 # own and the running request was answered with the redirect's words.
 RECEIPT_SECONDS = float(os.environ.get("Z0LIVE_RECEIPT_SECONDS", "8"))
 RECEIPT = "Still working on that in Hermes; ask anything else meanwhile."  # says what runs, promises nothing
-SIDE_MAX = call_limits.side_max(os.environ)  # 12 (Z0LIVE_SIDE_MAX): Kevin 11-30 "Just run them in parallel"
+SIDE_MAX = call_limits.side_max(os.environ)  # 12 (Z0LIVE_SIDE_MAX): the owner 11-30, "Just run them in parallel"
 # Task H (11-27): after that one receipt the voice went silent for up to 224 s (chat turns of 232 and 338 s; a fold
 # into a busy turn got no line at all for 184 s). A request still running hears its elapsed time at PROGRESS_AT, and at
 # CAP_SECONDS one honest line saying where its answer will land; the work goes on and its answer is still spoken if the
