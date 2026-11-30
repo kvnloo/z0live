@@ -25,6 +25,7 @@ import passthru  # noqa: E402
 
 class FakeCall:
     id = "e2e-" + str(int(time.time()))
+    closed = False
 
     def __init__(self):
         self.events, self.tasks = [], set()
@@ -81,7 +82,7 @@ async def main():
     port = site._server.sockets[0].getsockname()[1]
     base = f"http://127.0.0.1:{port}"
 
-    await p.start(base + "/room.html" + (sys.argv[1] if len(sys.argv) > 1 else ""), f"ws://127.0.0.1:{port}/passthru/ws")
+    assert await p.start(base + "/room.html" + (sys.argv[1] if len(sys.argv) > 1 else ""), f"ws://127.0.0.1:{port}/passthru/ws")
     peer = await asyncio.create_subprocess_exec("node", str(HERE / "testroom" / "peer.mjs"), base + "/peer.html", "26",
                                                 stdout=asyncio.subprocess.PIPE)
     last = {}
@@ -106,7 +107,7 @@ async def main():
         heard.append(passthru.to_mono_s16(mixed)); t0 += 960
         if not shared and time.monotonic() - start > 12:
             results["before_share"] = dict(last)
-            await p.share(base + "/share.html", "canvas"); shared = True
+            shared = await p.share(base + "/share.html", "url")
         await asyncio.sleep(0.02)
     results["after_share"] = dict(last)
     ears = np.concatenate(heard[-200:])

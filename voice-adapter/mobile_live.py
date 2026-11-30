@@ -4296,6 +4296,8 @@ class Call:
             self.haiku.close()
         self.send({"type": "session.closed", "reason": reason,
                    "usage": {"seconds": int(time.monotonic() - self.created)}})
+        if self.passthru:
+            await self.passthru.stop("call_closed", close=True)
         current = asyncio.current_task()
         for task in list(self.tasks):
             if task is not current:

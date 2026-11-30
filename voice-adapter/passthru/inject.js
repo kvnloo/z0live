@@ -116,16 +116,22 @@
     const g = c.getContext('2d'); g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height);
     const img = new Image(); let pending = false;
     img.onload = () => { const k = Math.min(c.width / img.width, c.height / img.height), w = img.width * k, h = img.height * k;
-      g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, (c.width - w) / 2, (c.height - h) / 2, w, h); pending = false; };
+      g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, (c.width - w) / 2, (c.height - h) / 2, w, h); pending = false;
+      state.frames = (state.frames || 0) + 1; };
     const stream = c.captureStream(15);
     // Chrome only emits canvas frames on draws; repaint a pixel so a static page still streams.
-    setInterval(() => { const p = g.getImageData(0, 0, 1, 1); g.putImageData(p, 0, 0); }, 200);
-    state.surface = { c, stream, push(b64) { if (pending) return; pending = true; img.src = 'data:image/jpeg;base64,' + b64; } };
+    const timer = setInterval(() => { const p = g.getImageData(0, 0, 1, 1); g.putImageData(p, 0, 0); }, 200);
+    const tracks = new Set(stream.getTracks());
+    state.surface = { c,
+      capture() { const track = stream.getVideoTracks()[0].clone(); tracks.add(track); return new MediaStream([track]); },
+      stop() { clearInterval(timer); img.onload = null; tracks.forEach(track => track.stop()); },
+      push(b64) { if (pending) return; pending = true; img.src = 'data:image/jpeg;base64,' + b64; },
+    };
     return state.surface;
   }
-  state.frame = b64 => { surface().push(b64); state.frames = (state.frames || 0) + 1; };
+  state.frame = b64 => surface().push(b64);
   state.startCameraShare = () => { state.share = true; };
-  state.stopShare = () => { state.share = false; if (state.surface) { state.surface.stream.getTracks().forEach(t => t.stop()); state.surface = null; } };
+  state.stopShare = () => { state.share = false; state.surface?.stop(); state.surface = null; state.frames = 0; };
 
   // ---- z0's camera: a small animated tile that pulses while z0 speaks
   let cam = null;
@@ -167,6 +173,6 @@
       { deviceId: 'z0-out', kind: 'audiooutput', label: 'z0 ears', groupId: 'z0', toJSON() { return this; } },
     ];
     // Screen share: whatever the app's own share button asks for, it gets z0's share surface.
-    md.getDisplayMedia = async () => { const st = surface().stream; state.share = false; return new MediaStream(st.getVideoTracks().map(t => t.clone())); };
+    md.getDisplayMedia = async () => { state.share = false; return surface().capture(); };
   }
 })(window.__Z0_PASSTHRU_CFG__ || {});

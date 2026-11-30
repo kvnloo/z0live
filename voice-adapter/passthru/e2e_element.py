@@ -32,7 +32,7 @@ async def main():
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
     share_url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/share.html"
-    await p.start("", create="element-call")
+    assert await p.start("", create="element-call")
     link = await p.wait_link(45)
     assert link, "no link from element-call create"
     guest = await asyncio.create_subprocess_exec("node", str(HERE / "testroom/element_guest.mjs"), link, "55",
@@ -53,8 +53,7 @@ async def main():
         t0 += 960
         if not shared and time.monotonic() - start > 32:
             res["before_share"] = {k: v for k, v in last.items() if k != "videos"}
-            await p.share(share_url, "canvas")
-            shared = True
+            shared = await p.share(share_url, "url")
         await asyncio.sleep(0.02)
     res["after_share"] = dict(last)
     ears = np.concatenate(heard[-200:])

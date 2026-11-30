@@ -40,6 +40,7 @@ from typing import Callable
 import numpy as np
 
 import owner
+from share_tv import READY_SECONDS, ShareTV, ShareUnavailable
 
 HERE = Path(__file__).resolve().parent
 LEG_SCRIPT = HERE / "passthru" / "meeting_leg.mjs"
@@ -47,6 +48,7 @@ FRAME = 960            # 20 ms at 48 kHz
 MAX_ROOM_FRAMES = 12   # 240 ms of room audio buffered at most; older frames are dropped, not delayed
 ROOM_GAIN = float(os.environ.get("Z0LIVE_PASSTHRU_ROOM_GAIN", "1.0"))
 REPLY_TAIL = 1.2       # seconds a released reply keeps flowing after turn.done (WebRTC audio drains late)
+SHARE_REFUSED = "I couldn't make the screen safe to share"
 
 MEETING_URL = re.compile(
     r"https?://(?:[\w-]+\.)*(?:meet\.google\.com|zoom\.us|teams\.microsoft\.com|teams\.live\.com|meet\.jit\.si|"
@@ -231,7 +233,7 @@ class Floor:
 class Passthru:
     """One call's meeting leg: the browser process, its loopback socket and the audio both ways."""
 
-    def __init__(self, call, *, node: str | None = None, script: Path = LEG_SCRIPT):
+    def __init__(self, call, *, node: str | None = None, script: Path = LEG_SCRIPT, tv: ShareTV | None = None):
         self.call = call
         self.node = node or os.environ.get("Z0LIVE_NODE") or shutil.which("node") or "node"
         self.script = script
@@ -250,38 +252,86 @@ class Passthru:
         self.base = ""        # http://127.0.0.1:PORT of this leg's loopback app
         self.mirror = None    # PhoneMirror while the phone screen is shared
         self.pending: Pending | None = None  # one command waiting for the owner's spoken "confirm"
+        self.tv = tv or ShareTV()
+        self.lifecycle = asyncio.Lock()
+        self.leases: dict[str, int | None] = {}
+        self.canvas_key: str | None = None
+        self.share_stopped = asyncio.Event()
 
     @property
     def active(self) -> bool:
         return self.proc is not None and self.proc.returncode is None
 
     def trace(self, ev, **data):
-        # Room keys/passwords live in URL fragments (Element Call, Excalidraw...); traces never hold one.
-        clean = {k: (re.sub(r"(https?://[^\s#\"']+)#[^\s\"']*", r"\1#<fragment>", v) if isinstance(v, str) else v)
-                 for k, v in data.items()}
+        clean = {k: trace_arg(v) if isinstance(v, str) else v for k, v in data.items()}
         self.call.trace("passthru." + ev, **clean)
 
     # -- lifecycle
+    async def _release(self, *, close=False):
+        keys = dict(self.leases)
+        if close and self.canvas_key:
+            keys.setdefault(self.canvas_key, None)
+        for key in keys:
+            canvas = key == self.canvas_key
+            try:
+                result = await self.tv.request("close" if close and canvas else "release", {"key": key})
+            except ShareUnavailable:
+                self.trace("share.release_failed", epoch=keys[key], source="canvas" if canvas else "room")
+                continue
+            self.leases.pop(key, None)
+            self.trace("share.released", epoch=result["epoch"], source="canvas" if canvas else "room")
+
+    async def _ready(self, action):
+        key = self.call.id
+        existing = key in self.leases
+        self.leases.setdefault(key, None)
+        try:
+            async with asyncio.timeout(READY_SECONDS):
+                result = await self.tv.request("hold", {"source": "room", "key": key})
+                epoch = result["epoch"]
+                if not epoch:
+                    raise ShareUnavailable
+                self.leases[key] = epoch
+                self.trace("share.held", epoch=epoch, source="room")
+                await self.tv.ready(epoch)
+            return True
+        except (ShareUnavailable, TimeoutError):
+            self.trace("refused", action=action, why="share_not_ready")
+            if not existing:
+                # Cleanup is outside the exposure deadline; no media command has been sent.
+                await self._release()
+            return False
+
     async def start(self, url: str, ws_url: str = "", *, share: str = "", headless: bool = True, create: str = ""):
         """Join ``url``, or with ``create=<recipe>`` start a new meeting on that service (link via wait_link)."""
-        if self.active:
-            await self.stop("rejoin")
-        self.url, self.started_at = url, time.monotonic()
-        self.link = asyncio.get_running_loop().create_future()
-        if not ws_url:
-            ws_url = await self.serve()
-        cfg = {"url": url, "ws": ws_url + "?call=" + self.call.id, "token": self.token,
-               "name": os.environ.get("Z0LIVE_PASSTHRU_NAME", f"z0 ({owner.NAME}'s assistant)" if owner.NAME else "z0 (assistant)"),
-               "headless": headless, "share": share, "create": create}
-        self.proc = await asyncio.create_subprocess_exec(
-            self.node, str(self.script), json.dumps(cfg), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL)
-        self.trace("start", url=url, share=share, floor=self.floor.policy, pid=self.proc.pid)
-        self.call.spawn(self._read())
+        async with self.lifecycle:
+            if self.call.closed:
+                return False
+            if self.proc:
+                await self._stop("rejoin")
+            if not await self._ready("start" if create else "join") or self.call.closed:
+                return False
+            self.url, self.started_at = url, time.monotonic()
+            self.link = asyncio.get_running_loop().create_future()
+            try:
+                if not ws_url:
+                    ws_url = await self.serve()
+                cfg = {"url": url, "ws": ws_url + "?call=" + self.call.id, "token": self.token,
+                       "name": os.environ.get("Z0LIVE_PASSTHRU_NAME", f"z0 ({owner.NAME}'s assistant)" if owner.NAME else "z0 (assistant)"),
+                       "headless": headless, "share": share, "create": create}
+                self.proc = await asyncio.create_subprocess_exec(
+                    self.node, str(self.script), json.dumps(cfg), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL)
+            except Exception:
+                await self._stop("spawn_failed")
+                raise
+            self.sharing = "url" if share else ""
+            self.trace("start", url=url, share=bool(share), floor=self.floor.policy, pid=self.proc.pid, lease_managed=True)
+            self.call.spawn(self._read(self.proc))
+            return True
 
-    async def _read(self):
-        proc = self.proc
-        while proc and proc.stdout:
+    async def _read(self, proc):
+        while proc.stdout:
             line = await proc.stdout.readline()
             if not line:
                 break
@@ -290,16 +340,22 @@ class Passthru:
             except ValueError:
                 continue
             name = str(ev.pop("ev", "event"))[:40]
-            if name == "created" and not self.link.done():
+            if name == "created" and self.proc is proc and not self.link.done():
                 self.url = str(ev.get("link", ""))
                 self.link.set_result(self.url)
             if name == "stats":
                 ev["room_frames"], ev["room_dropped"] = self.room.received, self.room.dropped
                 ev.update(self.counts)
-            self.trace("leg." + name, **{k: v for k, v in ev.items() if k != "t"})
-        if proc:
-            await proc.wait()
-            self.trace("exit", code=proc.returncode)
+            if name == "share.stopped" and self.proc is proc:
+                self.share_stopped.set()
+            self.trace("leg." + name, **{k: v for k, v in ev.items() if k not in {"t", "target"}})
+        await proc.wait()
+        self.trace("exit", code=proc.returncode)
+        if self.proc is proc:
+            self.share_stopped.set()
+        async with self.lifecycle:
+            if self.proc is proc:
+                await self._stop("leg_exit")
 
     async def wait_link(self, timeout: float) -> str:
         try:
@@ -313,15 +369,56 @@ class Passthru:
             await self.proc.stdin.drain()
 
     async def share(self, target_url: str, label: str):
-        self.sharing = label
-        await self.send("share", url=target_url)
-        self.trace("share", target=label)
+        async with self.lifecycle:
+            if self.call.closed or not self.active or not await self._ready("share"):
+                return False
+            if self.call.closed or not self.active:
+                return False
+            if label == "canvas":
+                path = getattr(self.call.trace, "path", None)
+                if not path or not re.fullmatch(r"\d{4}-\d{2}-\d{2}/\d{6}", call := f"{path.parent.name}/{path.name[:6]}"):
+                    self.trace("refused", action="share", why="share_not_ready")
+                    return False
+                self.canvas_key = key = "canvas:" + call
+                self.leases.setdefault(key, None)
+                try:
+                    epoch, target_url = await self.tv.surface(key)
+                except ShareUnavailable:
+                    self.trace("refused", action="share", why="share_not_ready")
+                    return False
+                self.leases[key] = epoch
+                self.trace("share.held", epoch=epoch, source="canvas")
+            if self.call.closed or not self.active:
+                return False
+            if label == "phone":
+                if self.mirror:
+                    await self.mirror.stop()
+                self.mirror = PhoneMirror(target_url)
+                self.mirror.start()
+                target_url = f"{self.base}/phone?k={self.token}"
+            await self.send("share", url=target_url, canvas=label == "canvas")
+            self.sharing = label
+            self.trace("share", target=label)
+            return True
 
     async def unshare(self):
+        async with self.lifecycle:
+            self.share_stopped.clear()
+            try:
+                if self.active:
+                    await self.send("unshare")
+                    await asyncio.wait_for(self.share_stopped.wait(), 10)
+            except (TimeoutError, OSError):
+                await self._stop("unshare_unconfirmed")
+                return
+            await self._end_share()
+
+    async def _end_share(self, *, close=False):
         self.sharing = ""
-        await self.send("unshare")
         if self.mirror:
-            await self.mirror.stop(); self.mirror = None
+            await self.mirror.stop()
+            self.mirror = None
+        await self._release(close=close)
 
     async def serve(self) -> str:
         """This leg's loopback app: the browser socket and the phone mirror page. Returns the ws URL."""
@@ -363,26 +460,31 @@ class Passthru:
         self.base = f"http://127.0.0.1:{port}"
         return f"ws://127.0.0.1:{port}/ws"
 
-    async def stop(self, reason: str):
-        if not self.proc:
-            return
-        proc, self.proc = self.proc, None
-        try:
-            if proc.returncode is None and proc.stdin:
-                proc.stdin.write(b'{"cmd":"leave"}\n')
-                await proc.stdin.drain()
-            await asyncio.wait_for(proc.wait(), 8)
-        except (asyncio.TimeoutError, BrokenPipeError, ConnectionResetError):
-            proc.kill()
+    async def stop(self, reason: str, *, close=False):
+        async with self.lifecycle:
+            await self._stop(reason, close=close)
+
+    async def _stop(self, reason: str, *, close=False):
+        proc = self.proc
+        if proc and proc.returncode is None:
+            try:
+                await self.send("leave")
+                await asyncio.wait_for(proc.wait(), 8)
+            except (TimeoutError, OSError):
+                if proc.returncode is None:
+                    proc.kill()
+                await proc.wait()
+        self.proc = None
         if self.ws is not None:
             await self.ws.close()
             self.ws = None
         if self.runner is not None:
             await self.runner.cleanup()
             self.runner, self.base = None, ""
-        self.sharing = ""
-        self.trace("stop", reason=reason, secs=round(time.monotonic() - (self.started_at or time.monotonic()), 1),
-                   room_frames=self.room.received, room_dropped=self.room.dropped, **self.counts)
+        await self._end_share(close=close)
+        if proc:
+            self.trace("stop", reason=reason, secs=round(time.monotonic() - (self.started_at or time.monotonic()), 1),
+                       room_frames=self.room.received, room_dropped=self.room.dropped, lease_managed=True, **self.counts)
 
     # -- audio
     def voice(self, out_frame):
@@ -534,13 +636,9 @@ class Pending:
     until: float
 
 
-def canvas_url() -> str:
-    url = os.environ.get("Z0LIVE_PASSTHRU_CANVAS_URL")
-    if url:
-        return url
-    token = Path.home() / ".config/z0live/tv-token"
-    tok = token.read_text().strip() if token.exists() else ""
-    return "http://127.0.0.1:8793/" + (f"?token={tok}" if tok else "")
+def trace_arg(value: str) -> str:
+    value = re.sub(r"/share/[A-Za-z0-9_-]+", "/share/<redacted>", value)
+    return re.sub(r"(https?://[^\s?#\"']+)[?#][^\s\"']*", r"\1", value)
 
 
 def say(call, text: str):
@@ -568,12 +666,12 @@ async def handle(call, action: str, arg: str = "", *, from_owner: bool) -> str:
     p = call.passthru
     key = action if action != "floor" else "floor:" + arg
     if not from_owner:
-        call.trace("passthru.refused", action=action, arg=arg[:80], why="not_phone_leg")
+        p.trace("refused", action=action, arg=trace_arg(arg)[:80], why="not_phone_leg")
         return owner.fill("Only the owner, speaking on his phone, can run meeting commands.")
     if key in NO_CONFIRM:
         return await execute(call, action, arg)
     p.pending = Pending(action, arg, time.monotonic() + CONFIRM_TTL)
-    call.trace("passthru.pending", action=action, arg=arg[:80])
+    p.trace("pending", action=action, arg=trace_arg(arg)[:80])
     return f'To {describe(action, arg)}, say "confirm" on your phone. Anything else cancels.'
 
 
@@ -609,7 +707,8 @@ async def execute(call, action: str, arg: str = "") -> str:
     """Run one passthru command that the owner has confirmed. Returns what z0 should say (also traced)."""
     p = call.passthru
     if action == "start":
-        await p.start("", create=SERVICE)
+        if not await p.start("", create=SERVICE):
+            return SHARE_REFUSED
         link = await p.wait_link(40)
         if not link:
             return f"I couldn't start a {SERVICE} meeting just now."
@@ -626,7 +725,8 @@ async def execute(call, action: str, arg: str = "") -> str:
                 return ("I couldn't find a meeting link on your phone or in our chat. Share the link to Hermes "
                         "and say merge again.")
             url, where = links[0]
-        await p.start(url)
+        if not await p.start(url):
+            return SHARE_REFUSED
         call.trace("passthru.join", where=where, host=re.sub(r"^https?://([^/]+).*", r"\1", url))
         host = re.sub(r"^https?://(?:www\.)?([^/]+).*", r"\1", url)
         return f"Joining your {host} call now, found in your {where}. You may need to admit me."
@@ -648,17 +748,16 @@ async def execute(call, action: str, arg: str = "") -> str:
             serial = await asyncio.to_thread(phone_serial)
             if not serial:
                 return "I can't reach your phone over adb right now."
-            if p.mirror:
-                await p.mirror.stop()
-            p.mirror = PhoneMirror(serial); p.mirror.start()
-            await p.share(f"{p.base}/phone?k={p.token}", "phone")
+            if not await p.share(serial, "phone"):
+                return SHARE_REFUSED
             return "Sharing your phone screen with the meeting. Notifications will show too."
         if what in ("canvas", "atlas", "tv", "whiteboard", "board", "this", "that"):
-            target = arg if arg.startswith("http") else canvas_url()
-            await p.share(target, "canvas")
+            if not await p.share("", "canvas"):
+                return SHARE_REFUSED
             return "Sharing the canvas with the meeting."
         if what.startswith("http"):
-            await p.share(what, "url")
+            if not await p.share(what, "url"):
+                return SHARE_REFUSED
             return "Sharing that page with the meeting."
     return "I didn't catch that passthru command."
 
@@ -667,8 +766,8 @@ async def run_command(call, action: str, arg: str, *, from_owner: bool):
     try:
         line = await handle(call, action, arg, from_owner=from_owner)
     except Exception as exc:  # noqa: BLE001 - a failed join must never break the call
-        call.trace("passthru.failed", action=action, detail=str(exc)[:300])
-        line = "Passthru hit an error: " + str(exc)[:120]
+        call.trace("passthru.failed", action=action, error=type(exc).__name__)
+        line = "Passthru hit an error."
     call.trace("passthru.said", action=action, line=line)
     say(call, line)
 
@@ -679,8 +778,8 @@ async def run_verdict(call, verdict: "Pending | str"):
     try:
         line = await execute(call, verdict.action, verdict.arg) if isinstance(verdict, Pending) else verdict
     except Exception as exc:  # noqa: BLE001 - a failed join must never break the call
-        call.trace("passthru.failed", action=action, detail=str(exc)[:300])
-        line = "Passthru hit an error: " + str(exc)[:120]
+        call.trace("passthru.failed", action=action, error=type(exc).__name__)
+        line = "Passthru hit an error."
     call.trace("passthru.said", action=action, line=line)
     say(call, line)
 

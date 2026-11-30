@@ -45,13 +45,15 @@ class FakeLeg:
         async def start(url, ws_url="", **kw):
             self.calls.append(("start", url, kw))
             p.proc = types.SimpleNamespace(returncode=None)
+            return True
 
-        async def stop(reason=""):
+        async def stop(reason="", *, close=False):
             self.calls.append(("stop", reason))
             p.proc = None
 
         async def share(target, label):
             self.calls.append(("share", label))
+            return True
 
         async def unshare():
             self.calls.append(("unshare",))

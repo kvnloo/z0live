@@ -71,39 +71,37 @@ async function stats() {
 }
 
 let cast = null;
-async function share(target) {
-  if (!sharePage) {
-    sharePage = await context.newPage();
-    await sharePage.setViewportSize({ width: 1280, height: 720 });
-    sharePage.on('close', () => { sharePage = null; });
-  }
+async function share(target, canvas = false) {
+  if (sharePage) await unshare(false);
+  sharePage = await browser.newPage({ viewport: { width: 1280, height: 720 } });
   await sharePage.goto(target, { waitUntil: 'domcontentloaded', timeout: 20000 });
+  if (canvas) await sharePage.locator('canvas[data-painted="true"]').waitFor({ timeout: 5000 });
   if (!cast) {
-    cast = await context.newCDPSession(sharePage);
-    let frames = 0;
-    cast.on('Page.screencastFrame', async f => {
-      cast.send('Page.screencastFrameAck', { sessionId: f.sessionId }).catch(() => {});
-      frames++;
-      await page.evaluate(b64 => window.__z0passthru && window.__z0passthru.frame(b64), f.data).catch(() => {});
+    cast = await sharePage.context().newCDPSession(sharePage);
+    const session = cast;
+    session.on('Page.screencastFrame', f => {
+      if (cast !== session) return;
+      session.send('Page.screencastFrameAck', { sessionId: f.sessionId }).catch(() => {});
+      page.evaluate(b64 => window.__z0passthru && window.__z0passthru.frame(b64), f.data).catch(() => {});
     });
     await cast.send('Page.startScreencast', { format: 'jpeg', quality: 70, maxWidth: 1280, maxHeight: 720, everyNthFrame: 1 });
   }
-  await page.waitForFunction(() => (window.__z0passthru.frames || 0) > 0, null, { timeout: 10000 }).catch(() => {});
+  await page.waitForFunction(() => (window.__z0passthru?.frames || 0) > 0, null, { timeout: 10000 });
   if (recipe.share) {
-    try { await recipe.share(page); say('share.started', { via: 'app', target }); return; }
-    catch (e) { say('share.app_failed', { detail: String(e).slice(0, 200) }); }
+    try { await recipe.share(page); say('share.started', { via: 'app' }); return; }
+    catch (e) { say('share.app_failed', { error: e.name }); }
   }
   // No app recipe (or its button moved): z0's camera tile shows the share surface. Works in any app that shows video.
   await page.evaluate(() => window.__z0passthru.startCameraShare());
-  say('share.started', { via: 'camera', target });
+  say('share.started', { via: 'camera' });
 }
 
-async function unshare() {
+async function unshare(ack = true) {
   if (recipe.unshare) await recipe.unshare(page).catch(() => {});
-  if (cast) { await cast.send('Page.stopScreencast').catch(() => {}); await cast.detach().catch(() => {}); cast = null; }
-  await page.evaluate(() => window.__z0passthru && window.__z0passthru.stopShare()).catch(() => {});
+  if (cast) { const session = cast; cast = null; await session.detach().catch(() => {}); }
+  await page.evaluate(() => window.__z0passthru.stopShare());
   if (sharePage) { await sharePage.close().catch(() => {}); sharePage = null; }
-  say('share.stopped');
+  if (ack) say('share.stopped');
 }
 
 let closing = false;
@@ -116,15 +114,18 @@ async function shutdown() {
 }
 process.on('SIGTERM', shutdown);
 
-readline.createInterface({ input: process.stdin }).on('line', async line => {
+let booted;
+let commands = new Promise(resolve => { booted = resolve; });
+readline.createInterface({ input: process.stdin }).on('line', line => {
   let m; try { m = JSON.parse(line); } catch (_) { return; }
-  try {
-    if (m.cmd === 'share') await share(m.url);
+  if (m.cmd === 'leave') { void shutdown(); return; }
+  commands = commands.then(async () => {
+    if (closing) return;
+    if (m.cmd === 'share') await share(m.url, m.canvas);
     else if (m.cmd === 'unshare') await unshare();
-    else if (m.cmd === 'leave') await shutdown();
     else if (m.cmd === 'status') say('status', { stats: await stats(), sharing: !!sharePage });
     else if (m.cmd === 'eval' && process.env.Z0LIVE_PASSTHRU_DEBUG) say('eval', { out: String(await page.evaluate(m.js)).slice(0, 800) });
-  } catch (e) { say('cmd.failed', { cmd: m.cmd, detail: String(e).slice(0, 300) }); }
+  }).catch(e => say('cmd.failed', { cmd: m.cmd, error: e.name }));
 }).on('close', shutdown);
 
 say('opening', { url: cfg.create ? 'new ' + recipe.name : url, recipe: recipe.name });
@@ -134,5 +135,6 @@ try {
   await recipe.join(page, cfg); say('joined', { recipe: recipe.name });
 }
 catch (e) { say('join.failed', { detail: String(e).slice(0, 300) }); }
-if (cfg.share) await share(cfg.share).catch(e => say('share.failed', { detail: String(e).slice(0, 200) }));
+if (cfg.share && !closing) await share(cfg.share).catch(e => say('share.failed', { error: e.name }));
+booted();
 setInterval(async () => say('stats', { stats: await stats() }), 5000);
