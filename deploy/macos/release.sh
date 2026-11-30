@@ -13,8 +13,15 @@
 # previous release (still pinned on the spare slot) if signaling or unmute is slower than the old release's calls.
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
-SHA=$(git -C "$REPO" rev-parse --short "${1:-HEAD}")
 Z0=$HOME/.local/share/z0live
+if [ "${1:-}" = --rubric-only ]; then
+  shift
+  exec python3 -I "$REPO/deploy/macos/refresh-rubric.py" "$REPO" "$@"
+fi
+if [ -f "$Z0/rubric/profile" ]; then
+  python3 -I "$REPO/deploy/macos/refresh-rubric.py" "$REPO"
+fi
+SHA=$(git -C "$REPO" rev-parse --short "${1:-HEAD}")
 DIR=$Z0/releases/$SHA
 if [ ! -x "$DIR/voice-adapter/.venv/bin/python" ]; then
   [ -d "$DIR" ] || git -C "$REPO" worktree add -q --detach "$DIR" "$SHA"
