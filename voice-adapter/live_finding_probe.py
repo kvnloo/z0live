@@ -3,8 +3,7 @@ subscription) with the real TV server (:8793) and conductor. Does not touch the 
 
     .venv/bin/python live_finding_probe.py OUT_DIR [SLUG]
 
-1. queues "show me the call failures finding" in the conductor inbox (the conductor pushes the finding page) and
-   says it on the call (the call's first exchange: the voice never speaks first);
+1. queues the exact finding slug in the conductor inbox, then opens the first spoken exchange;
 2. waits for finding.ask_spoken (the voice reads the page's Ask Kevin);
 3. says "What is F3?" (the TV should ring F3: finding.hl), then "Let's do B." (finding.decision).
 OUT_DIR gets the call trace (*.jsonl) and report.json: the finding.* events, the assistant transcript, now.json pushes.
@@ -38,7 +37,7 @@ SLUG = sys.argv[2] if len(sys.argv) > 2 else "call-failures"
 PROFILE = os.environ.get("PROBE_PROFILE", "tek")
 INBOX = Path.home() / ".local/share/z0live/conductor/inbox.jsonl"
 NOW = Path.home() / ".local/share/z0live/conductor/now.json"
-LINES = {"open": "Show me the call failures finding.", "item": "What is F3 on this page?", "answer": "Let's do B."}
+LINES = {"open": "Hello, can you hear me?", "item": "What is F3 on this page?", "answer": "Let's do B."}
 
 
 def wav(name, text):
@@ -118,7 +117,7 @@ async def main():
                         e = json.loads(line)
                     except ValueError:
                         continue
-                    if str(e.get("ev") or e.get("event") or "").startswith("finding."):
+                    if str(e.get("ev") or e.get("event") or "").startswith("finding.") and e.get("slug") == SLUG:
                         rows.append(e)
             EVENTS[:] = [{**e, "ev": e.get("ev") or e.get("event")} for e in rows]
 
@@ -141,16 +140,24 @@ async def main():
             await pc.setRemoteDescription(RTCSessionDescription(sdp=ans["transport"]["sdp"], type="answer"))
             await asyncio.sleep(3)
             with open(INBOX, "a") as f:
-                f.write(json.dumps({"t": time.time(), "text": LINES["open"]}) + "\n")
+                f.write(json.dumps({"t": time.time(), "view": "finding", "args": {"slug": SLUG},
+                                    "ttl": 90, "by": "test"}) + "\n")
             mic.play(paths["open"])
             asked = await wait(lambda: any(e["ev"] == "finding.ask_spoken" for e in EVENTS), 90)
-            await wait(lambda: False, 25)  # let the ask be read
+            if not asked:
+                raise RuntimeError("finding ask did not start")
+            await wait(lambda: False, 19)  # let the ask be read before answering
             mic.play(paths["item"])
-            await wait(lambda: any(e["ev"] == "finding.hl" and e.get("key") not in ("ask",) for e in EVENTS), 40)
-            await wait(lambda: False, 15)
-            mic.play(paths["answer"])
-            await wait(lambda: any(e["ev"] == "finding.decision" for e in EVENTS), 40)
+            if not await wait(lambda: any(p.get("view") == "finding" and
+                                          p.get("args") == {"slug": SLUG, "hl": "F3"} for p in pushes), 20):
+                raise RuntimeError("conductor did not push the F3 highlight")
             await wait(lambda: False, 8)
+            mic.play(paths["answer"])
+            if not await wait(lambda: any(e["ev"] == "finding.decision" and e.get("letter") == "B"
+                                          for e in EVENTS), 25):
+                raise RuntimeError("option B not captured")
+            if sum(e["ev"] == "finding.ask_spoken" for e in EVENTS) != 1:
+                raise RuntimeError("finding ask was repeated")
         finally:
             r = {"slug": SLUG, "asked": any(e["ev"] == "finding.ask_spoken" for e in EVENTS), "events": EVENTS,
                  "now_pushes": pushes, "assistant_transcript": said["text"][-3000:], "call": call.id}
