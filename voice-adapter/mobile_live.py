@@ -2195,10 +2195,10 @@ class Call:
                     self.controlled_final = True
                     self.protocol.asked.clear()
                     self.protocol.last_request = final_action
-            if turn_preflight.enabled() and self.profile != "guest":
+            if turn_preflight.allowed(self.profile):
                 self.spawn(self.refresh_turn_preflight(final_action, self.trace.turn_id))
             if not handled and live_status.topics(final_action) and not (
-                    turn_preflight.enabled() and self.profile != "guest"
+                    turn_preflight.allowed(self.profile)
                     and turn_preflight.resource_question(final_action)):
                 self.spawn(self.status_answer(did, final_action, turn=self.card_turn))
         if self.relay and from_provider and not handled:
@@ -2304,7 +2304,7 @@ class Call:
             else:
                 channel = os.environ.get("HERMES_VOICE_BRIEF_CHANNEL", "developer")
                 opening = self.voice_persona() + "\n" + self.brief
-                if turn_preflight.enabled() and self.profile != "guest":
+                if turn_preflight.allowed(self.profile):
                     opening += "\n" + turn_preflight.OPENING
                 for event in self.brief_events(opening, channel):
                     self.send(event, True, turn_id=0)
@@ -2423,7 +2423,7 @@ class Call:
         # Subscription signaling instructions alone are not reliable; append a small persona once per transport.
         config = self.guest.config if self.guest and not getattr(self.guest, "closed", False) else None
         texts = [self.gpt_opening_persona()]
-        if turn_preflight.enabled() and self.profile != "guest":
+        if turn_preflight.allowed(self.profile):
             texts.append(turn_preflight.OPENING)
         if config:
             texts.append(f"{config.name} is a second voice. Stay silent when addressed by name to {config.name}. "
@@ -2724,7 +2724,7 @@ class Call:
             return
         if self.bot_ask(did, request):  # "ask @pc to list the drive": pc answers, tek's agent never runs
             return
-        if not (turn_preflight.enabled() and turn_preflight.resource_question(request)) and await self.status_answer(did, request):
+        if not (turn_preflight.allowed(self.profile) and turn_preflight.resource_question(request)) and await self.status_answer(did, request):
             return
         # passthru=True marks a delegation made while z0 sat in a meeting (this leg still hears the phone alone).
         self.trace("delegation.start", did=did, request=(request or "")[:4000],

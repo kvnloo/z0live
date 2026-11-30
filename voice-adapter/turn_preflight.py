@@ -1,4 +1,9 @@
-"""Optional local, read-only context provider. No request text in argv or logs."""
+"""Optional local, read-only context provider. No request text in argv or logs.
+
+Private by construction: a profile gets the preflight only when it is listed in Z0LIVE_PREFLIGHT_PROFILES
+(comma-separated). A configured script alone opts nobody in, and the shared "guest" profile never qualifies,
+so a guest or multi-caller room never hears private quota, skills or infrastructure.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -12,20 +17,35 @@ OPENING = ("For quota, worker capacity, tool health, infrastructure or skill rec
            "use the current turn preflight. If it has not arrived, hand the question "
            "to the host instead of guessing or using a previous turn’s preflight.")
 
+SHARED_PROFILES = frozenset({"guest"})
+
+# "bot dev" / "bot.dev" are how speech recognition hears the sandbox service; "bot" alone is not it.
+RESOURCE = re.compile(r"\b(?:credits?|quotas?|boat(?:[ .]dev)?|bot[ .]dev|worker capacity|which skills?|"
+                      r"what skills?|free[- ](?:model|tier))\b", re.I)
+
 
 def enabled() -> bool:
     return bool(os.environ.get("Z0LIVE_PREFLIGHT_SCRIPT")) and os.environ.get("PREFLIGHT", "").lower() != "off"
 
 
+def opted_in() -> frozenset[str]:
+    raw = os.environ.get("Z0LIVE_PREFLIGHT_PROFILES", "")
+    return frozenset(p.strip() for p in raw.split(",") if p.strip()) - SHARED_PROFILES
+
+
+def allowed(profile: str) -> bool:
+    """This call's profile receives the preflight: enabled, explicitly opted in, never a shared profile."""
+    return enabled() and bool(profile) and profile in opted_in()
+
+
 def resource_question(request: str) -> bool:
     """Do not let a generic job-count shortcut answer a quota/admission question."""
-    return bool(re.search(r"\b(?:credits?|quotas?|boat(?:\.dev)?|bot\.dev|worker capacity|which skills?|"
-                          r"what skills?|free[- ](?:model|tier))\b", request, re.I))
+    return bool(RESOURCE.search(request or ""))
 
 
 async def read(request: str, profile: str) -> str:
     script = os.environ.get("Z0LIVE_PREFLIGHT_SCRIPT")
-    if not script or not enabled():
+    if not script or not allowed(profile):
         return ""
     try:
         result = await asyncio.wait_for(asyncio.to_thread(
