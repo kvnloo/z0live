@@ -962,12 +962,27 @@ class RequestLedgerOnTheCall(unittest.TestCase):
                 + delegation(9.0, "d1", "install the new garden sensor driver") + turn(9.1, 10, "assistant", "On it.", "a1")
                 + hermes("d1", 300, "The driver is installed."))
         import mobile_live
-        r, _ = replay_rows(rows)
+        with patch.object(mobile_live.quiet_mode, "enabled", return_value=False):
+            r, _ = replay_rows(rows)
         status = [(round(t - 9, 1), x) for t, x in said_to(r, "d1") if mobile_live.status_line(x)]
         self.assertEqual(len(status), 1, status)
         self.assertIn("no proof that one started", status[0][1])
         self.assertTrue(120 <= status[0][0] <= 175, status)
         self.assertFalse(mobile_live.promises_new_work(status[0][1]))
+
+    def test_quiet_slow_answer_has_only_the_cap_then_the_answer(self):
+        rows = (turn(5, 9, "user", "Count the samples in the archive", "u1")
+                + delegation(9.0, "d1", "count the samples in the archive")
+                + turn(9.1, 10, "assistant", "I'll check.", "a1")
+                + hermes("d1", 150, "The archive has twelve samples."))
+        import mobile_live
+        with patch.object(mobile_live.quiet_mode, "enabled", return_value=True):
+            r, report = replay_rows(rows)
+        status = [(round(t - 9, 1), x) for t, x in said_to(r, "d1") if mobile_live.status_line(x)]
+        self.assertEqual(len(status), 1, status)
+        self.assertEqual(status[0][0], 90)
+        self.assertIn("No answer on that after 90 seconds", status[0][1])
+        self.assertEqual(report["answers"]["d1"], "The archive has twelve samples.")
 
 
 

@@ -24,14 +24,14 @@ LINE = "I'm still checking the details."
 
 class ProgressTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.enterContext(patch.dict(os.environ, {plugin.PROGRESS_TOKEN_ENV: TOKEN}))  # the adapter's copy
+        self.enterContext(patch.dict(os.environ, {plugin.PROGRESS_TOKEN_ENV: TOKEN, "Z0LIVE_QUIET": "0"}))
         # The plugin reads its copy through Hermes's profile-scoped get_secret, which only exists inside Hermes.
         self.enterContext(patch.object(plugin, "_secret", {plugin.PROGRESS_TOKEN_ENV: TOKEN}.get))
         app = make_app()
         app.cleanup_ctx.clear()
         self.call = SimpleNamespace(chat="test-chat", closed=False, provider_ready=True,
                                     provider_dc=SimpleNamespace(readyState="open"), leg=None,
-                                    protocol=Protocol(), send=Mock(), trace=SimpleNamespace(turn_id=1),
+                                    protocol=Protocol(), send=Mock(), trace=Mock(turn_id=1),
                                     take_status=Mock(return_value=True))
         self.calls = {"call": self.call}
         app["manager"] = SimpleNamespace(calls=self.calls)
@@ -46,6 +46,16 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
             {"type": "session.context.append", "channel": "speakable",
              "content": [{"type": "input_text", "text": '"Agent Final Message":\n\n' + LINE}]},
             to_provider=True)
+
+    async def test_quiet_ingress_accepts_a_burst_without_speaking(self):
+        with patch.dict(os.environ):
+            os.environ.pop("Z0LIVE_QUIET", None)
+            for _ in range(3):
+                self.assertEqual(json.loads(await asyncio.to_thread(self.say, {"text": LINE},
+                                                                   session_id="test-chat")), {"ok": True})
+        self.call.send.assert_not_called()
+        self.assertEqual(self.call.trace.call_count, 3)
+        self.call.trace.assert_called_with("status.dropped", source="ingress", reason="quiet", text=LINE)
 
     async def test_grok_progress_requests_response_without_completing_a_delegation(self):
         self.call.leg = SimpleNamespace(ready=True, ws=SimpleNamespace(closed=False), note=AsyncMock(), raw=AsyncMock())
@@ -64,6 +74,7 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         self.call.send.assert_not_called()
 
     async def test_ingress_and_request_lines_share_one_budget(self):
+        self.enterContext(patch.dict(os.environ, {"Z0LIVE_QUIET": "0"}))
         import time
         from mobile_live import STATUS_GAP, Call
         traced = []

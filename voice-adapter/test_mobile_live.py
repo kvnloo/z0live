@@ -925,7 +925,8 @@ class OneFastLaneTests(unittest.IsolatedAsyncioTestCase):
         call, flags, sent, took = await self.delegate(relay, 0.6)
         self.assertEqual(flags, [True])  # FAST_LANE_OFF: the profile plugin starts no second lane
         self.assertEqual(len(sent), 1)
-        self.assertIn('detached HEAD (2dd8589)', sent[-1])
+        self.assertIn('detached HEAD.', sent[-1])  # the commit hash is not words for a voice (speech_scrub)
+        self.assertNotIn('2dd8589', sent[-1])
         self.assertLess(took, 1.2)  # the lane wait never runs before the driver (it used to add up to 9.5 s)
 
     async def test_driver_first_cancels_the_lane_and_speaks_once(self):

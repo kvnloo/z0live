@@ -48,6 +48,8 @@ import tiers  # noqa: E402 - sibling module (fast/medium/slow model lanes)
 import lane_cards  # noqa: E402 - sibling module (the TV conductor's lane cards, spoken on their call)
 import lane_layout  # noqa: E402 - sibling module (the lanes attached to the conversation)
 import ledger as request_ledger  # noqa: E402 - sibling module (the request ledger: asks, promises, proof, results)
+import quiet_mode  # noqa: E402
+import speech_scrub  # noqa: E402 - sibling module (words for a voice carry no internal id)
 import ask_bot  # noqa: E402 - sibling module ("ask @pc to ...": another bot profile answers, outside the agent sandbox)
 import live_status  # noqa: E402 - sibling module (status answers and the proof gate, from the live records)
 import voice_approvals  # noqa: E402 - sibling module (N230: Hermes approval prompts spoken on the call, pass-phrase answers)
@@ -282,14 +284,14 @@ Helper notes may arrive as silent context: a verified note or a correction about
 already answered is true; mention a correction briefly ("Actually, ...").
 Adding or removing another agent on this call ("add Tek to the call", "remove PC") is a request:
 delegate it and say only "One sec." The client brings the agent in and says so.
-""")
+""" + speech_scrub.NO_IDS + "\n")
 
 GPT_OPENING = owner_identity.fill(
     "You are Hermes on the owner's live voice call. Stay silent until spoken to; don't fill pauses, and stop on "
     "interruption. Answer small talk briefly. Delegate lookups, chat context, screen checks and actions to the "
     "client (the owner's Hermes chat, with its tools and approvals). Send the whole request; don't refuse for "
     "lack of tools. At most say 'Let me check' and wait. Never promise work or claim it happened without a "
-    "result. Speak the result, not silent notes."
+    "result. Speak the result, not silent notes. " + speech_scrub.NO_IDS_SHORT
 )
 
 
@@ -904,7 +906,8 @@ class Protocol:
             return []  # Never route a stale/foreign chat answer into this call.
         channel = "commentary" if kind != "session.commentary.append" else "speakable"
         if channel == "speakable":
-            text = '"Agent Final Message":\n\n' + text
+            # Words to say carry no internal id; the silent channel and delegation_item_id keep theirs.
+            text = '"Agent Final Message":\n\n' + speech_scrub.scrub_speech(text)
         result = []
         for part in chunks(text[:16000]):
             msg = {"type": "delegation.context.append" if did else "session.context.append",
@@ -1151,7 +1154,8 @@ class GPTGuest:
                         "For questions about your work or history, delegate to your own Hermes, then speak "
                         "its answer. When you delegate, say at most a short neutral line such as \"Let me check\"; "
                         "never promise new work, say you are taking it on or handling it, or promise receipts or a "
-                        "follow-up. Never invent work. Notes about what Hermes said are silent background.")
+                        "follow-up. Never invent work. Notes about what Hermes said are silent background. "
+                        + speech_scrub.NO_IDS)
         self.subscription = self.new_subscription(active=True)
         self.protocol = Protocol(host_delegation=True)
         self.closed = False
@@ -1611,11 +1615,14 @@ class GPTGuest:
             if answer.delegation_id in self.superseded:
                 self.call.trace("floor.answer_dropped", speaker=source, did=answer.delegation_id, reason="new_request")
                 continue
+            # Either voice's answer, scrubbed before the ledger books it: the ledger hands back what a reply never
+            # named, and must not wait for an id the voice was never given to say.
+            text = speech_scrub.scrub_speech(answer.text)
             # The cue is the floor's, not the answer's: the ledger keeps the rest bare, so a rest of a rest never
             # says it twice (take 15, 152.5 s).
-            did = hand(answer.delegation_id, answer_delivery.resumed(answer.text) if answer.rest else answer.text)
+            did = hand(answer.delegation_id, answer_delivery.resumed(text) if answer.rest else text)
             # Into a reply already playing: that reply was made before this answer existed (take 15, line 3).
-            self.ledger.sent(source, answer.delegation_id, answer.text, now, lane=answer.lane, late=source in self.replies)
+            self.ledger.sent(source, answer.delegation_id, text, now, lane=answer.lane, late=source in self.replies)
             if answer.rest:
                 self.call.trace("floor.answer_resumed", speaker=source, did=answer.delegation_id)
             self.call.trace("floor.answer_sent", speaker=source, did=did, of=answer.delegation_id,  # did: the voice's id
@@ -2582,6 +2589,14 @@ class Call:
         if self.closed or not text.strip():
             return
         self.__dict__.setdefault("spoken_for", {}).setdefault(did, []).append(text)
+        # The text-to-speech boundary: the voice gets no internal id to read. spoken_for, traces and the request
+        # ledger keep the original; a status answer is checked against the words actually handed (check_verbatim).
+        raw, text = text, speech_scrub.scrub_speech(text)
+        verbatim = getattr(self, "verbatim", None)
+        if text != raw and verbatim and verbatim[1] == raw:
+            self.verbatim = (verbatim[0], text, verbatim[2])
+        if not text.strip():
+            return
         self.handed_at = time.monotonic()  # the voice opens its reply to this a moment later: cards wait (HANDED)
         if self.duplex:
             if did in self.duplex.superseded:
@@ -2636,7 +2651,7 @@ class Call:
         self.counts["lane_finals"] += 1
         if receipt.get("configured") and not TIERS_ON:  # tiers on: the broker board answers nothing (lane_layout does)
             self.note("Helper lane layout changed; tell the user in one short sentence: "
-                      + str(receipt["configured"].get("say", ""))[:300], turn_id)
+                      + speech_scrub.scrub_speech(str(receipt["configured"].get("say", ""))[:300]), turn_id)
             return
         if receipt.get("answer") and receipt.get("checking"):
             update = await self.relay.updates(receipt["entry"])
@@ -2645,7 +2660,8 @@ class Call:
                 said = any(e == receipt["entry"] for _, e in self.lane_said.values())
                 if status == "corrected" and said:
                     self.counts["lane_corrections"] += 1
-                    self.note("Correction from a verifier to what you just said: " + value, turn_id)
+                    self.note("Correction from a verifier to what you just said: "
+                              + speech_scrub.scrub_speech(str(value)), turn_id)
                 elif status == "verified":
                     self.counts["lane_verified"] += 1
                     self.note(f'Verified note for "{text[:200]}": {value}', turn_id)
@@ -3532,7 +3548,8 @@ class Call:
                     if ln["id"] not in start_seen and (ln.get("state") == "running" or
                                                        (ln.get("state") == "done" and ln.get("t0"))):
                         start_seen.add(ln["id"])
-                        start_pending.setdefault((ask.get("id"), did), []).append(ln)
+                        if not quiet_mode.enabled():
+                            start_pending.setdefault((ask.get("id"), did), []).append(ln)
                     if ln["id"] in self.cards_seen or ln.get("state") not in ("done", "failed"):
                         continue
                     self.cards_seen.add(ln["id"])
@@ -3791,8 +3808,9 @@ class Call:
             self.told_queued[did] = time.monotonic()
             self.counts["delegations_queued"] += 1
             self.trace("delegation.queued", did=did, position=position, running=running)
-            self.stamp_status(time.monotonic())  # it says the request is waiting: a status line in the call's budget
-            self.speak_for(did, QUEUED.format(running=running, position=position))
+            if not quiet_mode.enabled():
+                self.stamp_status(time.monotonic())
+                self.speak_for(did, QUEUED.format(running=running, position=position))
         return notice
 
     def dequeued(self, did):
@@ -4082,6 +4100,9 @@ class Call:
     def take_status(self, source, now=None) -> bool:
         """The call's one status budget, for a line from outside the request loop (Hermes's progress ingress): True
         (and the gap restarts) when the floor is free and no status line or ack played within STATUS_GAP."""
+        if quiet_mode.enabled():
+            self.trace("status.dropped", source=source, reason="quiet")
+            return False
         now = time.monotonic() if now is None else now
         if self.closed or self.floor_busy() or not self.status_gap_open(now):
             self.trace("status.dropped", source=source, reason="floor" if self.floor_busy() else "gap")
@@ -4112,6 +4133,9 @@ class Call:
         return began + DELEGATION_TIMEOUT_SECONDS
 
     async def status_marks(self, did, job, began):
+        if quiet_mode.enabled():
+            await self.quiet_cap(did, job, began)
+            return
         marks = [(UNPROVEN_SECONDS, "unproven")]
         for mark, kind in marks:
             if not await self.until(job, began + mark):
@@ -4151,6 +4175,29 @@ class Call:
             self.trace("delegation.receipt" if kind == "receipt" else f"delegation.{kind}", did=did,
                        s=round(now - began, 3), path=self.hermes_path.get(did), covers=len(others) + 1)
             self.speak_for(did, text, lane=True)  # a status line: the answer supersedes it unsaid, as a lane guess
+
+    async def quiet_cap(self, did, job, began):
+        """One honest cap for unanswered work. Never displace an answer or speak on a busy floor."""
+        if not await self.until(job, began + CAP_SECONDS):
+            return
+        while not job.done() and not self.closed:
+            if did in self.__dict__.get("first_said", {}) or did in self.__dict__.get("findings", {}):
+                return
+            now = time.monotonic()
+            if not self.floor_busy() and self.status_gap_open(now, acks=False):
+                elapsed = round(now - began)
+                path = self.hermes_path.get(did)
+                if "running" in (self.host_slots.state(did), self.chat_slots.state(did)) and path in WHERE:
+                    text = CAP.format(seconds=elapsed, where=WHERE[path])
+                else:
+                    text = f"No answer on that after {elapsed} seconds. It may still be waiting to start."
+                self.stamp_status(now)
+                self.counts["status_cap"] = self.counts.get("status_cap", 0) + 1
+                self.trace("delegation.cap", did=did, s=elapsed, path=path)
+                self.speak_for(did, text, lane=True)
+                return
+            if not await self.until(job, now + 0.5):
+                return
 
     async def audio_health(self):
         """Once a second for the first 60 s: frames each way and event-loop lag (choppy starts, 11-16)."""
