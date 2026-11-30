@@ -338,7 +338,7 @@ class GuestProfileTest(unittest.IsolatedAsyncioTestCase):
             for obj, name in ((live.Call, "read_environment"), (live.Call, "watch_environment"),
                               (live.Call, "read_history"), (live.Call, "note_chat_start"),
                               (live.needs_voice, "run"), (live.call_brief, "build"),
-                              (live.voice_approvals, "load_phrase"), (live, "live_picture"),
+                              (live, "live_picture"),
                               (live.handoff, "mode")):
                 stack.enter_context(mock.patch.object(obj, name, side_effect=AssertionError(name)))
             async with TestClient(TestServer(live.make_app())) as client:
@@ -353,9 +353,9 @@ class GuestProfileTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(send.call_args_list, [mock.call(call, event, True, turn_id=0) for event in opening])
                 self.assertFalse(call.gpt_env_pending)
                 self.assertFalse(call.live_records)
-                call.approval_event("d", "owner-profile", mock.Mock(), "run",
-                                    {"type": "approval.request", "request_id": "a"})
-                self.assertEqual(call.approvals, [])
+                with mock.patch.object(live, "VOICE_APPROVALS", True):
+                    call.approval_event("d", "owner-profile", "run", {"type": "approval.request", "request_id": "a"})
+                self.assertEqual(call.approvals, set())
                 call.route_readback = mock.Mock(side_effect=AssertionError("owner readback"))
                 call.message(json.dumps({"type": "turn.done", "turn": {"role": "user", "id": "t",
                                                                         "transcript": "Read the results aloud"}}), True)
