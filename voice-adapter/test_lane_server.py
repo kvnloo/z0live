@@ -7,6 +7,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
+import pinned_lane  # noqa: F401 - loaded outside patch.dict so its classes stay shared with connectors
+
 # The adapter venv has no Hermes runtime. Stub its import, not the lane HTTP path.
 with patch.dict("sys.modules", {"hermes_bootstrap": ModuleType("hermes_bootstrap"),
                                 "agent": ModuleType("agent"),
