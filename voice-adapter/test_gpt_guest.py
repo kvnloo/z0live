@@ -271,8 +271,11 @@ class GPTGuestTest(unittest.IsolatedAsyncioTestCase):
         self.call.trace = lambda ev, **data: traced.append((ev, data))
         g.subscription = SimpleNamespace(channel=SimpleNamespace(readyState="open", send=lambda _: None))
         g.note("Hermes said (the user heard it), starting: That's already running.")
-        self.assertEqual([(ev, d["leg"], d["texts"]) for ev, d in traced],
-                         [("guest.context.sent", "guest", ["Hermes said (the user heard it), starting: That's already running."])])
+        content = "Hermes said (the user heard it), starting: That's already running."
+        [(sent, wire), (size, metric)] = traced
+        self.assertEqual((sent, wire["leg"], wire["texts"]), ("guest.context.sent", "guest", [content]))
+        self.assertEqual((size, metric["leg"], metric["text_bytes"]), ("guest.context.size", "guest", len(content.encode())))
+        self.assertNotIn("texts", metric)
 
     async def test_barge_in_on_either_leg_but_not_echo_or_backchannel(self):
         for source in ("primary", "guest"):

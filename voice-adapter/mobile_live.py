@@ -284,6 +284,14 @@ Adding or removing another agent on this call ("add Tek to the call", "remove PC
 delegate it and say only "One sec." The client brings the agent in and says so.
 """)
 
+GPT_OPENING = owner_identity.fill(
+    "You are Hermes on the owner's live voice call. Stay silent until spoken to; don't fill pauses, and stop on "
+    "interruption. Answer small talk briefly. Delegate lookups, chat context, screen checks and actions to the "
+    "client (the owner's Hermes chat, with its tools and approvals). Send the whole request; don't refuse for "
+    "lack of tools. At most say 'Let me check' and wait. Never promise work or claim it happened without a "
+    "result. Speak the result, not silent notes."
+)
+
 
 REFRESH_LOCK = threading.Lock()
 
@@ -294,7 +302,8 @@ REFRESH_LOCK = threading.Lock()
 # delegation events away from the phone. HERMES_MOBILE_VOICE_CLIENT_DELEGATION=1
 # restores the original client delegation.
 HOST_DELEGATION = os.environ.get("HERMES_MOBILE_VOICE_CLIENT_DELEGATION", "") != "1"
-HERMES_BIN = os.environ.get("HERMES_BIN", str(Path.home() / ".hermes/hermes-agent/venv/bin/hermes"))
+HERMES_BIN = (os.environ.get("HERMES_BIN") or shutil.which("hermes")
+              or str(Path.home() / ".hermes/hermes-agent/.hermes/bin/hermes"))
 DELEGATION_TIMEOUT_SECONDS = 600
 # Fire-and-receipt (A0190/A0124): a request made while this call's chat turn runs goes to a Hermes background agent
 # beside it, so a 95-411 s turn no longer holds (or redirects) it. A Hermes request still running after
@@ -591,7 +600,7 @@ def refresh_codex_login():
         proc.stdin.close();proc.stdout.close()
 
 
-def codex_headers() -> dict[str, str]:
+def _legacy_codex_login() -> tuple[str, str]:
     # Read-only except for refresh performed by Codex's own account/read API.
     home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
     def read():
@@ -614,6 +623,84 @@ def codex_headers() -> dict[str, str]:
                 raise ValueError("expired login")
     except (OSError, ValueError, KeyError, IndexError, TypeError):
         raise RuntimeError("The host Codex subscription login needs refreshing") from None
+    return token, account
+
+
+# The login helper is a fresh Hermes Python (hermes_bootstrap alone imports for 5-15 s on a busy host), so a call
+# that spawned it paid that before the first signaling request (traces 11-29: call.start -> signaling.request 4.5-14.8 s,
+# 0.0 s before c3c2036). The token is good for hours: keep it until 5 min before its own exp. The phone's /status
+# check (readiness) runs just before every call and warms this, so the call itself finds it cached.
+_LOGIN_CACHE: dict[str, tuple[str, str, float]] = {}
+_LOGIN_LOCK = threading.Lock()  # one helper at a time: /status and the call share one spawn
+LOGIN_REUSE_MARGIN = 300.0
+
+
+def sdp_candidates(sdp: str) -> list[str]:
+    """`type ip:port/proto` of every ICE candidate line in an SDP (addresses only; no credentials)."""
+    out = []
+    for line in sdp.splitlines():
+        if line.startswith("a=candidate:"):
+            parts = line.split()
+            if len(parts) >= 8:
+                out.append(f"{parts[7]} {parts[4]}:{parts[5]}/{parts[2].lower()}")
+    return out[:16]
+
+
+def _token_exp(token: str) -> float:
+    try:
+        return float(json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "==="))["exp"])
+    except (ValueError, KeyError, IndexError, TypeError):
+        return 0.0  # unreadable: never cached
+
+
+def _hermes_openai_login(profile: str, fresh: bool = False) -> tuple[str, str]:
+    """`fresh` (the readiness probe that qualifies a release) always runs the helper and refills the cache."""
+    with _LOGIN_LOCK:
+        hit = _LOGIN_CACHE.get(profile)
+        if hit and not fresh and hit[2] - LOGIN_REUSE_MARGIN > time.time():
+            return hit[0], hit[1]
+        token, account = _spawn_hermes_openai_login(profile)
+        exp = _token_exp(token)
+        if exp:
+            _LOGIN_CACHE[profile] = (token, account, exp)
+        else:
+            _LOGIN_CACHE.pop(profile, None)
+        return token, account
+
+
+def _spawn_hermes_openai_login(profile: str) -> tuple[str, str]:
+    try:
+        runtime = json.loads(subprocess.check_output([HERMES_BIN, "--print-runtime-command"],
+                                                     text=True, timeout=5, stderr=subprocess.DEVNULL))
+        helper = Path(__file__).with_name("openai_login.py")
+        login = json.loads(subprocess.check_output([runtime[0], "-I", str(helper), profile],
+                                                   text=True, timeout=40, stderr=subprocess.DEVNULL))
+        return login["access_token"], login["account_id"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError):
+        raise RuntimeError(f"Hermes openai-codex login unavailable for profile {profile!r}") from None
+
+
+def _openai_hermes_profile() -> str:
+    # This is host configuration, not the mobile caller's chat/delegation profile.
+    profile = (os.environ.get("Z0LIVE_OPENAI_HERMES_PROFILE", "").strip()
+               or os.environ.get("Z0LIVE_PRIMARY_HOST_PROFILE", "").strip())
+    if not profile:
+        raise RuntimeError("Set Z0LIVE_OPENAI_HERMES_PROFILE or Z0LIVE_PRIMARY_HOST_PROFILE for GPT-Live")
+    return profile
+
+
+def codex_headers() -> dict[str, str]:
+    profile = _openai_hermes_profile()
+    try:
+        token, account = _hermes_openai_login(profile)
+    except RuntimeError as exc:
+        if os.environ.get("Z0LIVE_CODEX_CLI_FALLBACK") != "1":
+            raise
+        LOG.warning("Hermes OpenAI login unavailable; trying the explicitly enabled Codex CLI fallback")
+        try:
+            token, account = _legacy_codex_login()
+        except RuntimeError:
+            raise RuntimeError(f"{exc}; Codex CLI fallback also unavailable") from None
     return {
         "Authorization": "Bearer " + token,
         "chatgpt-account-id": account,
@@ -941,6 +1028,8 @@ class AudioBridge(MediaStreamTrack):
                 if call.passthru.phone_muted():
                     for plane in frame.planes:
                         plane.update(bytes(plane.buffer_size))
+            if not getattr(call, "leg", None) and "subscription" in call.__dict__:
+                call.first_energy("post_gate", frame)
         else:
             if call.muted:
                 self.level.frame(frame)  # let the input span end during mute
@@ -1760,7 +1849,8 @@ class Call:
         self.subscription = self.new_subscription(active=True)
         self.primary_audio: Speaker | None = None
         self.microphone: tuple[MediaRelay, AudioBridge] | None = None
-        self.opening_context = []
+        self.gpt_first_reply = False
+        self.gpt_env_pending = False
         self.pending_delegations = set()
         # One line of Hermes runs per call: host runs (no linked chat), or the chat turn plus its background agents.
         self.host_slots = turn_slots.TurnSlots(HOST_MAX, QUEUE_MAX)
@@ -1884,6 +1974,10 @@ class Call:
             if self.mobile.connectionState in ("failed", "closed"):
                 self.spawn(self.close("transport_closed"))
 
+        @self.mobile.on("iceconnectionstatechange")
+        async def ice_changed():
+            self.trace("mobile.ice", state=self.mobile.iceConnectionState)
+
     @property
     def provider(self):
         return self.subscription.peer
@@ -1902,10 +1996,22 @@ class Call:
 
     def new_subscription(self, *, active=False):
         return SubscriptionLeg(self.trace, lambda raw: self.message(raw, True),
-                               lambda reason: self.spawn(self.close(reason)), self.attach_primary_output, active=active)
+                               lambda reason: self.spawn(self.close(reason)), self.attach_primary_output, active=active,
+                               uplink_tap=lambda frame: self.first_energy("provider_bound", frame))
+
+    def first_energy(self, stage, frame):
+        after_input = bool(self.counts["first_energy_provider_bound"])
+        key = "first_energy_" + stage + ("_after_input" if after_input and stage != "provider_bound" else "")
+        if self.counts[key] or frame.format.name not in ("s16", "s16p"):
+            return
+        pcm = np.frombuffer(frame.planes[0], dtype=np.int16,
+                            count=frame.samples * (len(frame.layout.channels) if frame.format.is_packed else 1))
+        if pcm.size and max(int(pcm.max()), -int(pcm.min())) >= LEVEL_ON:
+            self.counts[key] = 1
+            self.trace("audio.first_energy", stage=stage, after_provider_input=after_input)
 
     def attach_primary_output(self, track):
-        self.primary_audio = Speaker(track)
+        self.primary_audio = Speaker(track, lambda frame: self.first_energy("provider_decoded", frame))
         source = self.primary_audio
         if isinstance(self.guest, guest_voice.GuestVoice):
             source = guest_voice.FloorSwitch(source, self.guest)
@@ -2004,6 +2110,10 @@ class Call:
                 elif turn.get("role") == "assistant" and self.ack_due:  # the voice acked a request: the gap starts
                     self.ack_due = False
                     self.status_at = time.monotonic()
+                if (not self.leg and turn.get("role") == "assistant" and self.heard_user
+                        and self.protocol.last_user and isinstance(text, str)
+                        and substantive(text or self.protocol.turn_text["assistant"])):
+                    self.gpt_first_reply = True
                 if turn.get("role") == "assistant" and self.verbatim:  # N216: did it keep the status numbers?
                     self.check_verbatim(text if isinstance(text, str) and text else self.protocol.turn_text["assistant"])
             if self.passthru:
@@ -2125,38 +2235,37 @@ class Call:
             else:
                 if not any(t.kind == "audio" for t in self.provider.getTransceivers()):
                     raise ValueError("An audio track is required")
-                await start_subscription(self.manager.http, self.provider, self.voice_persona(), GPT_VOICE, self.trace,
+                await start_subscription(self.manager.http, self.provider, GPT_OPENING, GPT_VOICE, self.trace,
                                          leg="primary")
             answer = await self.mobile.createAnswer()
             await self.mobile.setLocalDescription(answer)
+            # Both sides' candidates: a call whose phone never reaches "connected" (11-29 10:47, 11:25) is an ICE
+            # failure, and without these the trace cannot say which addresses were offered.
+            self.trace("mobile.candidates", offer=sdp_candidates(sdp), answer=sdp_candidates(self.mobile.localDescription.sdp))
             context = self.read_history(history)
             if context:
                 if os.environ.get("VOICE_WARM_HAIKU", "1") != "0" and shutil.which("claude"):
                     self.haiku = WarmHaiku(owner_identity.fill(FAST_SYSTEM.format(who="Haiku")) + "\n\n" + self.context_text[-6000:])
                     self.spawn(self.start_haiku())
                 # raw tail is for the lanes only: as live context items the model answered them (catch-up, 11-16)
-            # The subscription endpoint ignores session instructions (11-16 canary: "I'm ChatGPT"), so the
-            # persona and the call brief go in as context, framed as background so they are not answered.
-            channel = os.environ.get("HERMES_VOICE_BRIEF_CHANNEL", "developer")
             self.cross_brief = await self.read_cross_brief()
-            brief = call_brief.build(history, self.chat, note=self.call_note, cross=self.cross_brief)
-            self.brief = brief
+            self.brief = call_brief.build(history, self.chat, note=self.call_note, cross=self.cross_brief)
             grok = self.guest if isinstance(self.guest, guest_voice.GuestVoice) else None
-            opening = self.voice_persona() + "\n" + (grok.config.grok_primary_note if grok else brief)
-            self.opening_context = self.brief_events(opening, channel)
-            snapshot = self.guest_context() if grok else ""
             if self.guest:
-                self.spawn(self.start_guest(snapshot))
-            for event in self.opening_context:
-                self.send(event, True, turn_id=0)
-            if grok:
-                self.guest_note(snapshot)
+                self.spawn(self.start_guest(self.guest_context() if grok else ""))
             if not self.leg:
+                for event in self.gpt_opening_events():
+                    self.send(event, True, turn_id=0)
+                self.gpt_env_pending = True
                 self.spawn(self.renew_subscription())
+            else:
+                channel = os.environ.get("HERMES_VOICE_BRIEF_CHANNEL", "developer")
+                for event in self.brief_events(self.voice_persona() + "\n" + self.brief, channel):
+                    self.send(event, True, turn_id=0)
             self.spawn(self.watchdog())
             self.spawn(self.audio_health())
             self.spawn(needs_voice.run(self))  # blockers out loud while the TV is away (the owner 11-28)
-            self.env_sent_at, self.env_stamp = time.monotonic(), time.time()  # the opening carried the block
+            self.env_sent_at, self.env_stamp = time.monotonic(), time.time()
             self.env_dirty.set()  # first full read (TV page) at once, then every live_env.POLL_SECONDS
             self.spawn(self.watch_environment())
             if self.relay:
@@ -2205,7 +2314,12 @@ class Call:
                     context.append(role + ": " + text[:2000])
         if context:
             self.context_text = "Recent chat context (do not read aloud):\n" + "\n".join(context)
+        # Use a finished match without waiting on storage in signaling. A late match is read on delegation.
+        if self.chat_lookup and self.chat_lookup.done() and not self.chat_lookup.cancelled():
+            if self.chat_lookup.exception() is None:
+                self.chat = self.chat_lookup.result() or ""
         self.call_note = call_brief.written(self.chat)
+        self.call_note_chat = self.chat
         people = self.people = call_brief.people(history)
         if people > 1 and not self.guest and not self.leg:
             # Several people and Hermes the only bot (take 7 without Tek): the same floor, with no second voice.
@@ -2222,7 +2336,6 @@ class Call:
             if isinstance(guest, GPTGuest):
                 await guest.start()
                 guest.note(guest.persona)
-                self.guest_note(guest.config.primary_note)
                 self.spawn(self.renew_subscription(guest))
             else:
                 await guest.start(snapshot)
@@ -2235,7 +2348,7 @@ class Call:
                 await guest.close()
 
     def guest_context(self) -> str:
-        """Build once per refresh. Both destinations get these exact same bounded facts."""
+        """Full shared background for the Grok guest, not an append burst for GPT-Live."""
         recent = self.call_recap(self.protocol)
         live = live_picture()
         ledger = self.ledger_brief(max_chars=2500, proof_rule=False)
@@ -2252,9 +2365,18 @@ class Call:
 
     def refresh_guest_context(self):
         if isinstance(self.guest, guest_voice.GuestVoice):
-            snapshot = self.guest_context()
-            if self.guest.share(snapshot, "turns"):
-                self.guest_note(snapshot)
+            self.guest.share(self.guest_context(), "turns")
+
+    def gpt_opening_events(self):
+        # Subscription signaling instructions alone are not reliable; append a small persona once per transport.
+        config = self.guest.config if self.guest and not getattr(self.guest, "closed", False) else None
+        texts = [GPT_OPENING]
+        if config:
+            texts.append(f"{config.name} is a second voice. Stay silent when addressed by name to {config.name}. "
+                         "Playback notes say what the caller already heard; don't repeat them. "
+                         "Guest advice is not the owner's approval.")
+        channel = os.environ.get("HERMES_VOICE_BRIEF_CHANNEL", "developer")
+        return [event for text in texts for event in self.brief_events(text, channel, limit=MAX_APPEND_BYTES)]
 
     def guest_note(self, text):
         for part in chunks(text):
@@ -2370,6 +2492,11 @@ class Call:
         text = Call.environment_text(self, self.env_stamp)
         if not text or self.closed:
             return
+        if not self.leg and (not self.__dict__.get("gpt_first_reply", True)
+                             or self.protocol.user_open or self.protocol.assistant_open):
+            self.gpt_env_pending = True  # keep only the current facts, never a queue of pre-reply appends
+            return
+        self.gpt_env_pending = False
         self.env_sent_at = time.monotonic()
         engine = self.voice_facts()[0]
         if self.leg:
@@ -2425,6 +2552,8 @@ class Call:
                 continue
             if changed:
                 self.deliver_environment("changed")
+            elif self.__dict__.get("gpt_env_pending") and self.gpt_first_reply:
+                self.deliver_environment("after_first_reply")
             elif time.monotonic() - self.env_sent_at >= live_env.CLOCK_REFRESH:
                 self.deliver_environment("clock")
 
@@ -3509,6 +3638,9 @@ class Call:
             self.trace("chat.resolved", chat=self.chat)
         anchor = self.chat or await self.anchor_chat()
         if anchor:
+            if self.__dict__.get("call_note_chat") != anchor:
+                self.call_note = call_brief.written(anchor)
+                self.call_note_chat = anchor
             async with self.chat_slots.slot(did, self.queued_notice(did)):
                 self.dequeued(did)
                 try:
@@ -3906,10 +4038,10 @@ class Call:
                 return
 
     @staticmethod
-    def brief_events(text, channel="developer"):
+    def brief_events(text, channel="developer", *, limit=None):
         return [{"type": "session.context.append", "channel": channel,
                  "content": [{"type": "input_text", "text": part}]}
-                for part in chunks(text, int(os.environ.get("HERMES_VOICE_BRIEF_CHUNK", "1800")))]
+                for part in chunks(text, limit if limit is not None else int(os.environ.get("HERMES_VOICE_BRIEF_CHUNK", "1800")))]
 
     async def renew_subscription(self, guest=None):
         owner = guest or self
@@ -3946,7 +4078,7 @@ class Call:
         trace = guest.trace if guest else self.trace
         try:
             candidate.attach(self.subscribe_mic())
-            await start_subscription(self.manager.http, candidate.peer, guest.persona if guest else self.voice_persona(),
+            await start_subscription(self.manager.http, candidate.peer, guest.persona if guest else GPT_OPENING,
                                      guest.config.voice if guest else GPT_VOICE, trace, leg=source)
             await candidate.ready.wait()
             # Prefer a quiet boundary. A job that outlasts the deadline can still enqueue its answer.
@@ -3960,18 +4092,12 @@ class Call:
                     or candidate.peer.connectionState != "connected" or candidate.channel.readyState != "open"):
                 raise RuntimeError("Replacement voice transport disconnected")
             grok = self.guest if not guest and isinstance(self.guest, guest_voice.GuestVoice) else None
-            recent = self.call_recap(protocol)
-            summary = (owner_identity.fill("Continuing the same call. This is a recap, not a new request. Stay silent until the owner "
-                       "speaks again; do not repeat prior actions or answers.\n") + recent)
-            if grok:
-                summary = self.guest_context()
-            opening = self.brief_events(guest.persona) if guest else self.opening_context
-            if not guest and duplex and duplex.floor.available:
-                opening = opening + self.brief_events(duplex.config.primary_note)
-            env = Call.environment_text(self)
-            if env:  # the opening's block is as old as the call: the renewed session gets the newest one
-                opening = opening + self.brief_events("Live environment update. " + env)
-            for event in opening + self.brief_events(summary):
+            opening = self.brief_events(guest.persona, limit=MAX_APPEND_BYTES) if guest else self.gpt_opening_events()
+            if protocol.exchanges:
+                recent = self.call_recap(protocol).encode()[-400:].decode(errors="ignore")
+                recap = "Same call, silent recap only; don't repeat prior actions or answers.\n" + recent
+                opening += self.brief_events(recap, limit=MAX_APPEND_BYTES)
+            for event in opening:
                 candidate.channel.send(json.dumps(event))
                 if not guest:
                     context_sent(self.trace, event, 0)
@@ -3983,6 +4109,7 @@ class Call:
             protocol.turn_text.update(user="", assistant="")
             protocol.last_user = protocol.last_delegation = ""
             protocol.user_open = False  # the retired session never sends turn.done for a turn it had open
+            protocol.assistant_open = False
             while protocol.deferred:
                 protocol.release(*protocol.deferred.pop(0))
             candidate.activate()
@@ -3990,12 +4117,14 @@ class Call:
                 guest.audio.clear()
                 guest.on_track(candidate.output)
             else:
+                self.gpt_first_reply = False
+                self.gpt_env_pending = True
                 self.primary_audio.source = candidate.output
                 self.flush(self.provider_dc, self.to_provider)
             if duplex:
                 duplex.transport_replaced(source)
             if grok:
-                grok.share(summary, "renewal")
+                grok.share(self.guest_context(), "renewal")
             trace("renewed" if guest else "call.renewed", seconds=round(time.monotonic() - self.created, 3),
                   recap_turns=len(protocol.exchanges), mobile=self.mobile.connectionState)
         finally:
@@ -4069,6 +4198,32 @@ class Manager:
         self.calls = {}
         self.recent = deque(maxlen=10)
         self.draining = False
+        self._login_ready_until = 0.0
+        self._login_probe: asyncio.Task[bool] | None = None
+        self._login_error: str | None = None
+
+    async def openai_login_ready(self) -> bool:
+        if time.monotonic() < self._login_ready_until:
+            return True
+        if self._login_probe is None or self._login_probe.done():
+            self._login_probe = asyncio.create_task(self._check_openai_login())
+        # Rollout polls with a short HTTP timeout; don't restart credential refresh
+        # on every poll or cancel it when one client disconnects.
+        return await asyncio.shield(self._login_probe)
+
+    async def _check_openai_login(self) -> bool:
+        try:
+            # Discard credentials. The legacy CLI fallback cannot qualify a release.
+            await asyncio.to_thread(_hermes_openai_login, _openai_hermes_profile(), True)
+        except RuntimeError as exc:
+            # Both helpers report sanitized errors, never child stdout or stderr.
+            if str(exc) != self._login_error:
+                self._login_error = str(exc)
+                LOG.warning("GPT-Live not ready: %s", self._login_error)
+            return False
+        self._login_error = None
+        self._login_ready_until = time.monotonic() + 60
+        return True
 
     async def close(self):
         self.draining = True
@@ -4157,8 +4312,14 @@ async def resources(app):
 
 
 async def health(request):
-    # Direct loopback startup check. This does not authenticate to a provider.
+    # Liveness only, so a broken active login does not prevent rolling a fix.
     ready = not request.app["manager"].draining
+    return web.json_response({"ready": ready, "pid": os.getpid()}, status=200 if ready else 503)
+
+
+async def readiness(request):
+    manager = request.app["manager"]
+    ready = not manager.draining and await manager.openai_login_ready() and not manager.draining
     return web.json_response({"ready": ready, "pid": os.getpid()}, status=200 if ready else 503)
 
 
@@ -4174,7 +4335,7 @@ def make_app():
     app.cleanup_ctx.append(resources)
     app.router.add_post(PATH, progress)
     app.router.add_post(passthru.PATH, passthru.control)
-    app.router.add_get("/_z0live/ready", health)
+    app.router.add_get("/_z0live/ready", readiness)
     app.router.add_get("/health", health)
     app.router.add_get("/_z0live/version", version)
     app.router.add_get("/api/audio/voice-live/status", status)

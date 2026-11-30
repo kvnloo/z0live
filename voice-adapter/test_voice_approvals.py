@@ -1,5 +1,6 @@
 """Approval notices have no microphone authorization path."""
 import asyncio
+import io
 import json
 import os
 import unittest
@@ -29,6 +30,30 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(notify.call_args_list, [mock.call("run-1", request), mock.call("run-1", settled),
                                                 mock.call("run-1", {"event": "approval.cleared"})])
         self.assertEqual([c[0] for c in client.method_calls], ["start", "events"])
+
+    def test_run_request_and_stream_wire_contract(self):
+        client = va.RunsClient(18645, "fixture-key")
+        stream = io.BytesIO(b': open\n\n'
+                            b'data: {"event":"approval.request",\n'
+                            b'data: "request_id":"request-1"}\n\n'
+                            b'data: {"event":"approval.responded","request_id":"request-1","choice":"once"}\n\n'
+                            b'data: {"event":"run.completed","output":"Finished"}\n\n')
+        client.opener = mock.Mock()
+        client.opener.open.side_effect = [io.BytesIO(b'{"run_id":"run-1"}'), stream]
+        notify = mock.Mock()
+        self.assertEqual(va.run(client, "example", "session", "fixture instructions", notify),
+                         ("run-1", "Finished", ""))
+        requests = [entry.args[0] for entry in client.opener.open.call_args_list]
+        self.assertEqual([(r.method, r.full_url) for r in requests], [
+            ("POST", "http://127.0.0.1:18645/v1/runs"),
+            ("GET", "http://127.0.0.1:18645/v1/runs/run-1/events"),
+        ])
+        self.assertEqual(json.loads(requests[0].data), {
+            "input": "example", "session_id": "session", "instructions": "fixture instructions",
+        })
+        self.assertTrue(all(r.get_header("Authorization") == "Bearer fixture-key" for r in requests))
+        self.assertEqual([entry.args[1]["event"] for entry in notify.call_args_list],
+                         ["approval.request", "approval.responded", "approval.cleared"])
 
 
 class CallTests(unittest.IsolatedAsyncioTestCase):

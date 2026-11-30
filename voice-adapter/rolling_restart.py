@@ -33,6 +33,9 @@ class LaunchAgents:
             result.check_returncode()
 
 
+ACTIVE_WAIT = 30  # s the serving slot gets to answer /health before a roll gives up
+
+
 def wait_for(condition, timeout, error):
     deadline = time.monotonic() + timeout
     while not condition():
@@ -51,12 +54,12 @@ def get(port, path):
         conn.close()
 
 
-def ready(jobs, port):
+def ready(jobs, port, *, path="/_z0live/ready"):
     pid = jobs.pid(port)
     if pid is None:
         return False
     try:
-        status, _, body = get(port, "/_z0live/ready")
+        status, _, body = get(port, path)
         return status == 200 and json.loads(body) == {"ready": True, "pid": pid}
     except (OSError, ValueError, http.client.HTTPException):
         return False
@@ -103,8 +106,9 @@ def roll(slots, jobs, release, proxy_port=9165):
             print(f"Slot {other} retired; slot {active} is active", flush=True)
             return
 
-        if not ready(jobs, active):
-            raise RuntimeError(f"Active slot {active} is not ready")
+        # One 2 s probe failed twice on 11-29 (391d857, c6496b8) while the host was busy and /health answered
+        # seconds later: wait for it instead of refusing the roll.
+        wait_for(lambda: ready(jobs, active, path="/health"), ACTIVE_WAIT, f"Active slot {active} is not serving")
         if release is None:
             raise RuntimeError("Pass a prepared release directory to start a rollout")
         release = release.resolve(strict=True)
@@ -123,13 +127,30 @@ def roll(slots, jobs, release, proxy_port=9165):
             slots.write(Route(active, "staging"))
         if pid is None:
             jobs.start(other)
-        wait_for(lambda: ready(jobs, other), 45, f"Slot {other} is not ready; route unchanged")
+        # The Hermes launcher and login helper can take up to 5s + 40s.
+        wait_for(lambda: ready(jobs, other), 60, f"Slot {other} is not ready; route unchanged")
         slots.write(Route(other, "draining"))
         print(f"New calls: slot {other}. Draining slot {active}.", flush=True)
         proxy_routes_to(proxy_port, other)
         retire(slots, jobs, active)
         slots.write(Route(other))
         print(f"Slot {active} retired; slot {other} is active", flush=True)
+
+
+def admit_release(slots, release, environ=os.environ):
+    """Refuse a release that has not passed the latency gate against the live release (latency_gate.py, run by
+    release.sh). The one exception is the post-roll rollback: back to the release the spare slot still pins."""
+    from latency_gate import check_receipts
+
+    route = slots.read()
+    release = release.resolve(strict=True)
+    spare = slots.release(slots.other(route.active))
+    if environ.get("Z0LIVE_LATENCY_ROLLBACK") == str(release) and spare.exists() and spare.resolve() == release:
+        return
+    live = slots.release(route.active)
+    why = check_receipts(release, live.resolve() if live.exists() else None)
+    if why:
+        raise RuntimeError(f"Latency gate: {why}")
 
 
 def run_slot(slots, port):
@@ -158,7 +179,10 @@ def main():
             raise ValueError("Invalid slot")
         run_slot(slots, port)
     elif command == "roll" and len(args) <= 1:
-        roll(slots, LaunchAgents(), Path(args[0]) if args else None)
+        release = Path(args[0]) if args else None
+        if release is not None and slots.read().phase == "steady":
+            admit_release(slots, release)
+        roll(slots, LaunchAgents(), release)
     else:
         raise ValueError("Invalid rolling restart command")
 

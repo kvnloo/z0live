@@ -27,11 +27,7 @@ class PersonaTests(unittest.TestCase):
         )
         token = "unit-header." + encoded + ".unit-signature"
         with (
-            patch.object(
-                Path,
-                "read_text",
-                return_value=json.dumps({"tokens": {"access_token": token}}),
-            ),
+            patch.object(core.openai_login, "credentials", return_value=(token, "unit-account")),
             patch.object(
                 core,
                 "request_json",

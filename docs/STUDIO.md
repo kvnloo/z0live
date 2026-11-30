@@ -88,7 +88,7 @@ From the installed control checkout, run:
 ./deploy/macos/rolling-restart.sh /absolute/path/to/prepared-release
 ```
 
-The script starts the inactive slot and verifies that its loopback HTTP readiness response comes from the expected LaunchAgent PID. This check does not open a model session. It then updates `~/.local/share/z0live/voice-slots/route.json` atomically. The proxy stays up and sends new session offers to the new slot. Status and diagnostics also follow the active slot, so proxy diagnostics no longer show calls that are draining on the old slot.
+The script checks that the active slot is serving, then starts the inactive slot. Before switching, it verifies the inactive slot's LaunchAgent PID and requires `/_z0live/ready` to confirm that Hermes can resolve the GPT-Live OpenAI login. The check does not open a model session. Only then does the script update `~/.local/share/z0live/voice-slots/route.json` atomically. The proxy stays up and sends new session offers to the new slot. Status and diagnostics also follow the active slot, so proxy diagnostics no longer show calls that are draining on the old slot.
 
 Requests already forwarded to the old slot finish signaling before it receives `SIGTERM`. Open calls stay on their original WebRTC peers. The old adapter exits when those calls end or when `DRAIN_SECONDS` expires. A drain timeout can still end a call. The script never uses `kickstart -k` or sends `SIGKILL`.
 
@@ -97,15 +97,32 @@ Requests already forwarded to the old slot finish signaling before it receives `
 - To roll back a completed cutover, run another rollout with the previous release directory. Keep both directories until the rollback window ends. Do not edit `route.json` by hand or run `install.sh` while a call is open.
 - Voice configuration applies to the next call. It does not need a restart.
 
+### Check the GPT-Live login
+
+Mobile GPT-Live uses the selected host Hermes profile's `openai-codex` (ChatGPT subscription) login,
+not the caller's Hermes profile. `Z0LIVE_OPENAI_HERMES_PROFILE` wins if set; otherwise the adapter uses
+`Z0LIVE_PRIMARY_HOST_PROFILE` (`poteto` on Studio). If neither is set, GPT-Live fails rather than choosing
+`default`. The legacy Codex CLI fallback does not satisfy rollout readiness.
+
+On Studio, probe the adapter slot directly, not the dashboard proxy (substitute `9169` for slot B):
+
+```sh
+curl -fsS --max-time 50 http://127.0.0.1:9168/_z0live/ready
+```
+
+Expect HTTP 200 with `ready: true` and the adapter PID. A missing or unusable login returns 503;
+the slot log names the profile or missing setting without exposing credentials. A successful check
+is cached for up to 60 seconds. `/health` checks only whether the adapter is serving, not the login.
+
 ### Isolated verification
 
 From `voice-adapter/` in a prepared checkout, run:
 
 ```sh
-Z0LIVE_DESKTOP=$PWD/../desktop env -u PYTHONPATH .venv/bin/python -m unittest -v test_rolling_restart
+Z0LIVE_DESKTOP=$PWD/../desktop env -u PYTHONPATH .venv/bin/python -m unittest -v test_openai_login test_rolling_restart
 ```
 
-The probe runs the deployer, proxy, and both adapters on temporary loopback ports. Two synthetic WebRTC calls use a local fixture for authentication and provider signaling. It checks that the first call still carries media while draining, the second call goes to the new slot, and the old adapter exits after the first call hangs up. It does not exercise launchd or hosted model readiness.
+The tests run the deployer, proxy, and both adapters on temporary loopback ports. They verify that a missing login keeps the old slot active, and that a successful cutover keeps the first synthetic WebRTC call connected while sending new calls to the new slot. They do not exercise launchd, real credentials, or hosted model readiness.
 
 ### Level 2 design: keep media stable and reload the brain
 
