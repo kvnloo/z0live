@@ -51,6 +51,9 @@ import lane_layout  # noqa: E402 - sibling module (the lanes attached to the con
 import ledger as request_ledger  # noqa: E402 - sibling module (the request ledger: asks, promises, proof, results)
 import ask_bot  # noqa: E402 - sibling module ("ask @pc to ...": another bot profile answers, outside the agent sandbox)
 import live_status  # noqa: E402 - sibling module (status answers and the proof gate, from the live records)
+import call_limits  # noqa: E402 - sibling module (runs per call, the wait line, and the hang-up hand-off)
+import tv_intent  # noqa: E402 - sibling module ("go to page one": the TV press the owner's words ask for)
+import tv_link  # noqa: E402 - sibling module (the TV server: its cached screen and one remote press)
 import voice_approvals  # noqa: E402 - sibling module (N230: Hermes approval notifications)
 import guest_voice  # noqa: E402
 import guest_join  # noqa: E402 - sibling module ("add Tek to the call": a second agent for this call only)
@@ -315,7 +318,7 @@ DELEGATION_TIMEOUT_SECONDS = 600
 # own and the running request was answered with the redirect's words.
 RECEIPT_SECONDS = float(os.environ.get("Z0LIVE_RECEIPT_SECONDS", "8"))
 RECEIPT = "Still working on that in Hermes; ask anything else meanwhile."  # says what runs, promises nothing
-SIDE_MAX = 3
+SIDE_MAX = call_limits.side_max(os.environ)  # 12 (Z0LIVE_SIDE_MAX): the owner 11-30, "Just run them in parallel"
 # Task H (11-27): after that one receipt the voice went silent for up to 224 s (chat turns of 232 and 338 s; a fold
 # into a busy turn got no line at all for 184 s). A request still running hears its elapsed time at PROGRESS_AT, and at
 # CAP_SECONDS one honest line saying where its answer will land; the work goes on and its answer is still spoken if the
@@ -447,7 +450,10 @@ HOST_MAX = 3
 VOICE_APPROVALS = voice_approvals.enabled()
 # The line past HOST_MAX (or past the chat turn plus SIDE_MAX): at most QUEUE_MAX requests wait, first in, first
 # out. Past that a request is refused out loud at once and never runs, so nothing waits without the caller knowing.
-QUEUE_MAX = max(0, int(os.environ.get("Z0LIVE_QUEUE_MAX", "3")))
+QUEUE_MAX = call_limits.queue_max(os.environ)  # 8 (Z0LIVE_QUEUE_MAX); at hang-up the line goes to background agents
+AFTER_CALL: set = set()  # hand-off runs of asks still queued when their call closed (they outlive the call)
+AFTER_CLOSE = ("This request was asked on a voice call that ended before a run was free, so nobody is on the line: "
+               "do the work and leave the answer in this chat.")
 QUEUED = ("That one hasn't started yet: I'm still on {running} earlier requests, so it's queued as number {position}. "
           "It starts as soon as one of them finishes.")
 FULL = ("I can't take that one right now: {running} requests are running and {waiting} more are waiting, so I "
@@ -1870,6 +1876,7 @@ class Call:
         self.pending_delegations = set()
         # One line of Hermes runs per call: host runs (no linked chat), or the chat turn plus its background agents.
         self.host_slots = turn_slots.TurnSlots(HOST_MAX, QUEUE_MAX)
+        self.waiting_requests: dict[str, str] = {}  # did -> request, while it waits in a line
         self.chat_slots = turn_slots.TurnSlots(1 + SIDE_MAX, QUEUE_MAX)
         self.told_queued: dict[str, float] = {}  # did -> when the voice was told it is queued (no "still working")
         self.status_at = float("-inf")  # the call's last status line or ack (STATUS_GAP): one budget for every source
@@ -2154,6 +2161,9 @@ class Call:
             did = (event.get("item") or {}).get("id")
             if isinstance(did, str) and did in self.protocol.seen and did not in self.trace.delegations:
                 self.trace.bind_delegation(did)
+        if from_provider and kind == "input_transcript.added" and not self.approvals:
+            self.words_at = time.monotonic()  # "go to page one" presses the TV now, not after turn.done (~2 s later)
+            self.tv_nav(None, self.protocol.turn_text["user"], partial=True)
         if from_provider and isinstance(self.guest, guest_voice.GuestVoice):
             self.guest.observe(event, self.protocol.turn_text["user"], self.trace.turn_id)
         if not from_provider and duplex and kind == "session.commentary.append" and translated:
@@ -2178,8 +2188,8 @@ class Call:
                 handled = self.controlled_final = True
                 self.protocol.asked.clear()
             if not handled and not duplex and self.profile != "guest":  # duplex keeps its addressed-utterance path
-                handled = self.lane_command(action_did, final_action, final=True) or self.bot_ask(
-                    action_did, final_action, final=True)
+                handled = self.tv_nav(action_did, final_action) or self.lane_command(
+                    action_did, final_action, final=True) or self.bot_ask(action_did, final_action, final=True)
                 if handled:
                     self.controlled_final = True
                     self.protocol.asked.clear()
@@ -2690,6 +2700,8 @@ class Call:
         # Before delegation.start: the TV conductor turns every delegation.start into worker lanes.
         if self.route_readback(did, request):
             return
+        if await self.tv_nav_answer(did, request):  # "go to page one": the TV took it (200), Hermes never runs
+            return
         if self.lane_command(did, request):  # "add two opus lanes": the layout changes here, Hermes never runs
             return
         if self.join_command(did, request):  # "add Tek to the call": a second voice joins, Hermes never runs
@@ -2947,6 +2959,68 @@ class Call:
         if not self.closed:
             self.speak_for(did, speech)
         return True
+
+    def tv_nav_start(self, text, *, partial=False):
+        """Spoken TV navigation ("go to page one", "next page", "the one that looks like a bar chart"): tv_intent
+        decides by rules, and the press (tv_link, GET /api/tvact, 0.8 s timeout) starts at once, once per act per
+        caller turn. Streaming words (partial) press as soon as a command is complete. Returns (intent, press task)
+        or (None, None) when the words are not a TV command."""
+        if not Call.owner_features_allowed(self):
+            return None, None
+        hit = tv_intent.decide(text, tv_link.screen(), partial=partial)
+        if hit is None:
+            return None, None
+        turn = self.trace.turn_id
+        state = self.__dict__.setdefault("tv_turn", {"turn": None, "presses": {}, "said": False})
+        if state["turn"] != turn:
+            state.update(turn=turn, presses={}, said=False)
+        if hit.act not in state["presses"]:
+            self.counts["tv_nav"] += 1
+            state["presses"][hit.act] = self.spawn(self.tv_press(hit, partial, text))
+        return hit, state["presses"][hit.act]
+
+    def tv_receipt(self, did, hit, task) -> bool:
+        """After the TV answered 200: speak the receipt once per turn. True when nothing is left for the agent."""
+        if not (task.done() and not task.cancelled() and (task.result() or {}).get("ok")):
+            return False
+        state = self.tv_turn
+        if not state["said"] and did is not None and not self.closed:
+            state["said"] = True
+            self.speak_for(did, hit.say)
+        return True
+
+    def tv_nav(self, did, text, *, partial=False):
+        """The words' TV press, from a sync path (streaming words, the caller's final turn). The receipt is spoken
+        only once the TV answered 200; a press still in flight leaves the turn to the voice's delegation
+        (tv_nav_answer awaits it there). A command with more words after it ("... and tell me what's on it")
+        presses and still returns False: the agent answers the rest."""
+        hit, task = self.tv_nav_start(text, partial=partial)
+        if hit is None or partial or not hit.only:
+            return False
+        return self.tv_receipt(did, hit, task)
+
+    async def tv_nav_answer(self, did, request):
+        """The delegation path: the press is awaited (<= 0.8 s), so "Home." is said only after the TV took it. Any
+        failure falls through to Hermes (False): the voice never says it switched when it did not."""
+        hit, task = self.tv_nav_start(request)
+        if hit is None or not hit.only:
+            return False
+        await asyncio.shield(task)
+        if self.tv_receipt(did, hit, task):
+            return True
+        self.trace("tv.nav_fallthrough", did=did, act=hit.act, error=(task.result() or {}).get("error"))
+        return False
+
+    async def tv_press(self, hit, partial, text):
+        result = await asyncio.to_thread(tv_link.press, hit.act)
+        words_at = self.__dict__.get("words_at")
+        self.trace("tv.nav", act=hit.act, partial=partial, only=hit.only, ok=result.get("ok"),
+                   press_ms=result.get("ms"),
+                   words_to_press_ms=round((time.monotonic() - words_at) * 1000, 1) if words_at else None,
+                   heard=str(text or "")[-200:], error=result.get("error"))
+        if not result.get("ok"):
+            self.counts["tv_nav_failed"] += 1
+        return result
 
     def owner_features_allowed(self) -> bool:
         return self.profile != "guest"
@@ -3719,7 +3793,9 @@ class Call:
             if self.__dict__.get("call_note_chat") != anchor:
                 self.call_note = call_brief.written(anchor)
                 self.call_note_chat = anchor
+            self.waiting_requests[did] = request  # the hang-up hand-off reads it while it waits
             async with self.chat_slots.slot(did, self.queued_notice(did)):
+                self.waiting_requests.pop(did, None)
                 self.dequeued(did)
                 try:
                     return await self.ask_chat_slot(did, request, anchor)
@@ -3730,10 +3806,32 @@ class Call:
                     self.trace("delegation.dashboard_unreachable", did=did, error=type(exc).__name__,
                                detail=str(exc)[:200])
         self.hermes_path[did] = "host"
+        self.waiting_requests[did] = request
         async with self.host_slots.slot(did, self.queued_notice(did)):
+            self.waiting_requests.pop(did, None)
             self.dequeued(did)
             context = self.host_context(did)
             return await self.run_host(did, context + "\n\nRequest: " + request if context else request)
+
+    def hand_off_queued(self):
+        """At hang-up, each ask still waiting in a line runs as its own Hermes agent instead of being dropped (the 12:32
+        call on 11-30 lost #21-#24 this way): a background agent beside the call's chat when it has one, else a CLI
+        run in a session of its own. The run outlives the call (AFTER_CALL); its answer stays in that chat/session."""
+        waiting = [d for d, _ in self.chat_slots.waiting] + [d for d, _ in self.host_slots.waiting]
+        sid = self.chat or self.__dict__.get("call_note_chat") or ""
+        http, token, profile = self.manager.http, self.token, self.profile
+        for did, request in call_limits.handoffs(waiting, self.waiting_requests):
+            try:
+                context = self.host_context(did)
+            except Exception:  # noqa: BLE001 - the hand-off never depends on the call's context
+                context = ""
+            text = "\n\n".join(x for x in (context, AFTER_CLOSE, "Request: " + request) if x)
+            via = "background" if sid and http else "host"
+            self.counts["delegations_handed_after_close"] += 1
+            self.trace("delegation.handed_after_close", did=did, via=via, chat=sid, request=request[:300])
+            task = asyncio.ensure_future(after_call(http, token, profile, sid if via == "background" else "", text))
+            AFTER_CALL.add(task)
+            task.add_done_callback(AFTER_CALL.discard)
 
     def queued_notice(self, did):
         """What the voice hears when a request has to wait: it has not started, and where it is in line."""
@@ -4254,6 +4352,7 @@ class Call:
             self.haiku.close()
         self.send({"type": "session.closed", "reason": reason,
                    "usage": {"seconds": int(time.monotonic() - self.created)}})
+        self.hand_off_queued()
         current = asyncio.current_task()
         for task in list(self.tasks):
             if task is not current:
@@ -4277,6 +4376,22 @@ class Call:
                    counts=dict(self.counts))
         self.trace.close()
         LOG.info("subscription voice closed id=%s reason=%s counts=%s", self.id, reason, dict(self.counts))
+
+
+async def after_call(http, token, profile, sid, text):
+    """One handed-on ask from a closed call: a background agent beside chat `sid`, else (no chat, or it refused to
+    start) a Hermes CLI run in a session of its own."""
+    try:
+        if sid:
+            try:
+                return await asyncio.wait_for(chat_continuity.ask_background(http, token, profile, sid, text),
+                                              DELEGATION_TIMEOUT_SECONDS)
+            except (chat_continuity.NotStarted, OSError, aiohttp.ClientError) as exc:
+                LOG.warning("after-call background agent did not start: %s", type(exc).__name__)
+        return await asyncio.to_thread(run_hermes, text, profile, True)
+    except Exception as exc:  # noqa: BLE001 - nobody is on the line: log it, never raise into the loop
+        LOG.warning("after-call hand-off failed: %s", type(exc).__name__)
+        return ""
 
 
 class Manager:

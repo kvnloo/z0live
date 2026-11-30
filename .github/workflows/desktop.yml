@@ -33,6 +33,19 @@ jobs:
           cache-dependency-path: voice-adapter/requirements.lock
       - run: python -m pip install -r requirements.lock numpy==2.5.5
       - run: Z0LIVE_DESKTOP="$GITHUB_WORKSPACE/desktop" env -u PYTHONPATH python -m unittest discover -p 'test_*.py'
+  tv-intent-mutation:
+    # Every mutant must fail its tests: the spoken TV router (a broken mapping fails CI) and the per-call run limits.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: voice-adapter
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: env -u PYTHONPATH python -I mutation_gate.py tv_intent.py test_tv_intent.py
+      - run: env -u PYTHONPATH python -I mutation_gate.py call_limits.py test_call_limits.py
   latency-gate:
     # The release.sh gate, PR head against its base: call start, lane answers, and adapter turn-to-audio.
     runs-on: ubuntu-latest
