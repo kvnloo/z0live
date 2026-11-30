@@ -58,6 +58,7 @@ def context_sent(trace, event, turn_id, leg="primary", did=None):
         if texts:
             trace("context.sent", **fields, texts=texts, channel=event.get("channel"),
                   did=did or event.get("delegation_item_id") or item.get("call_id"))
+            trace("context.size", **fields, text_bytes=sum(len(t.encode("utf-8")) for t in texts))
 
 
 class Trace:

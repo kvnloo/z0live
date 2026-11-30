@@ -54,6 +54,7 @@ def new_call(profile="fixture-profile", engine="gpt-live"):
         call = live.Call(live.Manager(None), profile=profile)
     call.started_wall = STARTED
     call.client = "phone"
+    call.gpt_first_reply = True  # these fixtures normally exercise in-call updates
     sent = []
     call.send = lambda event, to_provider=False, **_: sent.append(event) if to_provider else None
     call.subscription.ready.set()
@@ -160,6 +161,23 @@ class PersonaTests(unittest.TestCase):
 
 
 class CallEnvironmentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_startup_updates_coalesce_until_first_reply(self):
+        call, sent = new_call()
+        call.gpt_first_reply = False
+        with sources():
+            await call.read_environment()
+            call.deliver_environment("opening")
+            call.observe_tv_presence({"present": False, "why": "new state"})
+            await call.read_environment()
+            call.deliver_environment("changed")
+        self.assertEqual(sent, [])
+        call.message(json.dumps({"type": "input_transcript.added", "item": {"text": "Hello, how are you?"}}), True)
+        call.message(json.dumps({"type": "turn.done", "turn": {"role": "assistant", "transcript": "I'm doing well."}}), True)
+        call.deliver_environment("after_first_reply")
+        notes = "".join(c["text"] for e in sent if e["type"] == "session.context.append" for c in e["content"])
+        self.assertEqual(notes.count("Live environment update."), 1)
+        self.assertIn("new state", notes)
+
     async def test_gpt_call_block_names_the_live_leg_profile_chat_model_start_and_tv(self):
         call, _ = new_call()
         call.observe_tv_presence({"present": True, "why": "heartbeat 2 s"})
