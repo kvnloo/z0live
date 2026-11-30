@@ -1,0 +1,8 @@
+# Only source and documentation belong here. Studio data lives outside Git.
+/*
+!/.gitignore
+!/*.py
+!/*.md
+/intel-heartbeat.md
+/*.bak*
+/__pycache__/

@@ -94,6 +94,7 @@ plist com.zer0.z0live.proxy dashboard_proxy.py "    <key>Z0LIVE_VOICE_SLOTS</key
 CORE_ENV="    <key>Z0LIVE_DATA</key><string>$DATA/core</string>
     <key>Z0LIVE_PORT</key><string>8791</string>
     <key>Z0LIVE_LANES_FANOUT</key><string>on</string>
+    <key>Z0LIVE_PRIMARY_HOST_PROFILE</key><string>$PRIMARY_PROFILE</string>
     <key>Z0LIVE_HERMES_BIN</key><string>$HOME/.hermes/hermes-agent/.hermes/bin/hermes</string>
     <key>Z0LIVE_HERMES_SOURCE</key><string>$HOME/.hermes/hermes-agent</string>"
 mkdir -p "$DATA/core"; chmod 700 "$DATA/core"

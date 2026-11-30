@@ -10,7 +10,7 @@ to authenticate opening the room and minting invites; it is not retained by the 
 voice approvals, meeting passthrough and phone handoff are not used in a room.
 Background requests use only the isolated Hermes host provisioned with `desktop/hermes_host.py --profile guest`,
 its `guest.key`, and a session unique to the room. Set `Z0LIVE_MULTI_CALLER_GUEST_PORT` to that host's dedicated
-loopback port. There is no default port or fallback to the named-agent port map: `18644` may already belong to Tek.
+loopback port. There is no default port or fallback to the named-agent port map, which may point to an owner profile.
 Use the [isolated profile configuration](STUDIO.md) (no owner tools, memory or credentials). If the guest backend
 is unconfigured or unavailable, the room can still converse and reports that guest delegation is unavailable.
 

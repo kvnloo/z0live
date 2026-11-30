@@ -5,9 +5,15 @@
 The separately installed voice adapter and desktop broker have access beyond
 the Hermes plugin's tools:
 
-- The GPT-Live path reuses the host's existing login by reading
-  `~/.codex/auth.json` without modifying it. It uses the login against
-  `chatgpt.com` with `Codex Desktop` client headers.
+- The mobile GPT-Live adapter uses the host's Hermes `openai-codex` login for the
+  profile selected by `Z0LIVE_OPENAI_HERMES_PROFILE`, falling back to
+  `Z0LIVE_PRIMARY_HOST_PROFILE` (one must be set). Hermes
+  owns token refresh; the adapter sends the access token to `chatgpt.com` with
+  `Codex Desktop` client headers. It reads `~/.codex/auth.json` only when the
+  legacy fallback is explicitly enabled. See [voice adapter credentials](../voice-adapter/README.md#credentials-and-trust).
+- The desktop broker uses the same Hermes resolver for Realtime minting and
+  Bidi signaling. It never reads the Codex CLI auth file or runs the Codex CLI.
+  Protocol headers and response formats are unchanged.
 - The stack reads every local Hermes profile's `state.db` in read-only mode to
   discover sessions and gather context. This is not limited to the profile
   that enabled the plugin.
@@ -81,7 +87,16 @@ model fallback is used. Set `HERMES_VOICE_PHONE` to the ADB serial to enable
 phone handoff. Passthrough screen mirroring uses local `adb` unless
 `Z0LIVE_PASSTHRU_ADB` supplies another command prefix.
 
-Settings: `Z0LIVE_DATA`, `Z0LIVE_BASE_URL`, `Z0LIVE_PORT`, `Z0LIVE_CODEX_AUTH`,
+For broker voice, set `Z0LIVE_PRIMARY_HOST_PROFILE` to a named Hermes profile
+signed into OpenAI. The Mac installer supplies it to the core LaunchAgent;
+standalone installs set it in the broker's service environment. A nonblank
+`Z0LIVE_OPENAI_HERMES_PROFILE` overrides it (`voice.env` on Mac, `service.env`
+under systemd). Missing, `default`, or unavailable profiles fail closed on
+credential-consuming requests. Caller profiles never select the login.
+`Z0LIVE_HERMES_BIN` and `Z0LIVE_HERMES_SOURCE` can select a nonstandard Hermes
+installation. Keep `voice-adapter/openai_login.py` in the same checkout.
+
+Settings: `Z0LIVE_DATA`, `Z0LIVE_BASE_URL`, `Z0LIVE_PORT`,
 `Z0LIVE_SUMMARY_SECONDS` (300), `Z0LIVE_IDLE_SECONDS` (120), `Z0LIVE_CORS_ORIGINS` (exact comma-separated
 additional web origins), `Z0LIVE_HERMES_API` (loopback 8644). The service's own HTTPS origin is allowed.
 Voice model/voice are intentionally pinned to `gpt-realtime`/`marin` for this chosen route; no hidden
@@ -111,7 +126,8 @@ An unsuccessful setup seed blocks later jobs (`meta.seed_failed`): inspect the f
 then explicitly clear that flag and enqueue an appropriate recovery instruction; do not silently retry tools.
 The broker's own retries have no authority to approve Hermes tools. Approval-required turns stay pending
 and notify the phone to inspect the desktop. Keep serialized jobs intact while fixing upstream access.
-Do not delete native sessions to fix OAuth. Refresh the existing Codex OAuth login if Realtime minting fails.
+Do not delete native sessions to fix OAuth. If GPT-Live reports an unavailable login,
+check the `openai-codex` sign-in for the Hermes profile named in the error.
 
 Events deduplicate on `(session_id,data.event_id)`; builtin/direct dispatch has queued acceptance semantics.
 Do not blindly resend a direct/builtin work request after an ambiguous network timeout (inspect inbox first).
