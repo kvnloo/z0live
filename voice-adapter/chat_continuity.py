@@ -139,6 +139,23 @@ def chat_memory(profile: str, sid: str, db_path: Path | None = None, summary_cap
     return "\n\n".join(parts)
 
 
+def voice_memory(profile: str, sid: str) -> str:
+    """Share only the matched private GUI chat with both voice providers."""
+    if not sid or sid.startswith("local-"):
+        return ""
+    try:
+        with sqlite3.connect(f"file:{_db(profile)}?mode=ro", uri=True, timeout=2) as db:
+            private_gui = db.execute(
+                "SELECT 1 FROM sessions WHERE id=? AND source='gui' AND coalesce(chat_type,'') IN ('','dm','private')",
+                (sid,),
+            ).fetchone()
+    except sqlite3.Error:
+        return ""
+    if not private_gui:
+        return ""
+    return chat_memory(profile, sid, summary_cap=6000, tail_cap=3500)
+
+
 class NotStarted(RuntimeError):
     """The dashboard refused a background run before it began (no task id): nothing runs, so another path may."""
 

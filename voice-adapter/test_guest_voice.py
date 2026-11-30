@@ -1,6 +1,7 @@
 """Guest voice: who holds the floor, when Grok is asked to speak, and what the phone hears. No network."""
 import asyncio
 import os
+import time
 import unittest
 from fractions import Fraction
 
@@ -108,6 +109,53 @@ class GuestTest(unittest.IsolatedAsyncioTestCase):
         self.guest.observe({"type": "turn.done", "turn": {"role": "assistant", "transcript": "Saturn."}}, "")
         self.assertFalse(self.guest.floor())
         self.assertIn("Saturn.", self.call.sent[0]["content"][0]["text"])
+
+    async def test_contract_alternates_and_shares_fresh_context(self):
+        guest = self.guest
+        guest.ready = True
+        self.call.approvals = []
+        self.call.people = 1
+        primary_notes, grok_notes = [], []
+        self.call.spawn = asyncio.create_task
+        self.call.guest_note = primary_notes.append
+
+        async def intent_context(request, spoken):
+            return f"Summary {len(spoken) + 1} | {request} | {spoken}"
+
+        async def note(text, *_):
+            grok_notes.append(text)
+
+        async def wait_for_floor():
+            guest.until = 0
+
+        async def raw(event, **_):
+            if event["type"] == "response.create":
+                guest.played = 960
+                said = "Keep one shared thread." if not self.call.traces.count("intent.turn") else "I accept."
+                guest.on_event({"type": "response.output_audio_transcript.done", "transcript": said})
+                guest.on_event({"type": "response.done"})
+
+        def speak_for(_, directive):
+            self.assertIn("chief of staff", directive)
+            self.call.output_loud_at = time.monotonic()
+            guest.observe({"type": "turn.done", "turn": {"role": "assistant", "transcript": "Verify both saw it."}}, "")
+
+        guest.raw, guest.note, guest.wait_for_floor = raw, note, wait_for_floor
+        self.call.intent_context, self.call.speak_for = intent_context, speak_for
+        reports = []
+        self.call.trace = lambda ev, **kw: (self.call.traces.append(ev), reports.append((ev, kw)))
+        request = "Use the continuously compacted summary so you both see it."
+        guest.observe({"type": "turn.done", "turn": {"role": "user", "transcript": request}}, "")
+        await asyncio.wait_for(guest.round_task, 1)
+        self.assertEqual(primary_notes, [note for note in grok_notes if note.startswith("Summary")])
+        self.assertIn("Verify both saw it.", primary_notes[-1])
+        turns = [(row["speaker"], row["text"]) for ev, row in reports if ev == "intent.turn"]
+        self.assertEqual(turns, [("Grok", "Keep one shared thread."), ("Hermes", "Verify both saw it."), ("Grok", "I accept.")])
+        self.assertEqual(reports[-1][1]["outcome"], "complete")
+
+    async def test_mention_of_grok_does_not_take_floor(self):
+        self.guest.observe({"type": "input_transcript.added"}, "I can hear Grok on the call")
+        self.assertFalse(self.guest.floor())
 
     async def test_wanted_reads_env_and_file(self):
         os.environ["Z0LIVE_GUEST"] = "off"
