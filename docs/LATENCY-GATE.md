@@ -13,8 +13,8 @@ Override: a line `latency-regression-ok: <reason>` in a commit message in base..
 The reason is stored in the receipt. An empty reason does not count.
 
 CI and `release.sh` request `--axes callstart,lanes,ttfw`. The base owns the policy and the replay fixtures.
-When the base has the original call-start-only gate, that gate must pass before the candidate's gate adds the
-new measurements. Releases with no gate script still use the candidate's gate as before.
+When the base predates a measurement, its gate must pass before the candidate's gate adds the new measurement.
+Releases with no gate script use the candidate's gate.
 
 ## The call-start bench
 
@@ -116,7 +116,7 @@ means one bench that emits `samples` and one `AXES` entry. The open rows are sep
 
 ## Offline answer replays
 
-`latency_gate.py bench --release DIR --axis lanes` and `--axis ttfw` each emit one series of seconds.
+`latency_gate.py bench --release DIR --axis lanes` and `--axis ttfw` emit per-call samples in seconds.
 Both import `DIR`'s adapter in a fresh process. They use a temporary home and do not use the host's login,
 even during `gate --login real`.
 
@@ -125,7 +125,11 @@ even during `gate --login real`.
   card eligible to speak rather than reserving the request for Hermes. The release keeps its own card polling,
   batching, and speech rules. The probe measures from `delegation.start` to the first `delegation.first_sentence`,
   `lanes.card_spoken`, or `delegation.done` for that request. Limit: base median × 1.25 + 0.10 s.
-- `turn_to_audio_s` feeds a synthetic user `turn.done` to `Call.message` and pulls the first loud frame through
-  the release's outbound `AudioBridge`. The probe subtracts the stub provider's fixed 40 ms wait. It requires
-  an output `audio.on` event and a non-silent frame. Limit: base median × 1.25 + 0.075 s. It does not measure
-  provider inference, WebRTC transport, or playback on a phone.
+- The TTFW replay sends a loud frame and then silence through the input `AudioBridge`. The stub sends `turn.done`
+  60 ms after silence passes through. It supplies a reply frame after another 40 ms. The probe counts only audio
+  that survives the release's outbound `AudioBridge`.
+- `turn_to_audio_s` starts at `turn.done` and subtracts the stub's 40 ms reply wait. Limit: base median × 1.25 + 0.075 s.
+- `speech_end_to_audio_p95_s` starts at the source's switch to silence and includes the stub's waits. Limit:
+  base nearest-rank p95 × 1.25 + 0.10 s. `no_reply_rate` counts attempts with no audible frame within 1 s;
+  the limit is zero. Missed replies remain in that denominator and are excluded from the latency percentile.
+  These CI measurements do not test actual GPT-Live turn detection, inference, or S25 playback.
