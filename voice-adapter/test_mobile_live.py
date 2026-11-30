@@ -585,17 +585,30 @@ class BoundedHostQueueTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(asyncio.gather(*(j for d, j in jobs.items() if d != "w1")), 5)
         self.assertNotIn("w1", self.started)
 
-    async def test_a_closed_call_runs_none_of_its_queued_requests(self):
+    async def test_a_closed_call_hands_its_queued_requests_to_background_agents(self):
+        # 12:32 call, 11-30: asks #21-#24 were queued at hang-up and dropped. Now each runs once, as its own agent.
         call = await self.call()
         running = [f"r{i}" for i in range(live.HOST_MAX)]
-        with patch.object(live, 'run_hermes', self.fake), patch.object(live, 'RECEIPT_SECONDS', 30):
-            jobs = await self.start(call, running + ["w1"])
+        lanes = []
+
+        def fake(request, profile, own_lane=False):
+            lanes.append((request.split()[-1], own_lane))
+            return self.fake(request, profile, own_lane)
+        with patch.object(live, 'run_hermes', fake), patch.object(live, 'RECEIPT_SECONDS', 30):
+            jobs = await self.start(call, running + ["w1", "w2"])
+            self.release("w1")
+            self.release("w2")
             await call.close('test')
+            self.assertTrue(await self.until(lambda: {"w1", "w2"} <= set(self.started)),
+                            "a request queued at hang-up was dropped")
             for did in running:
                 self.release(did)
             await asyncio.gather(*jobs.values(), return_exceptions=True)
-            await asyncio.sleep(0.1)
-        self.assertNotIn("w1", self.started, "a request queued on a closed call still ran Hermes")
+            await asyncio.gather(*live.AFTER_CALL, return_exceptions=True)
+        self.assertEqual(self.started.count("w1"), 1, "handed on once, never also run in the closed call's slot")
+        self.assertIn(("w1", True), lanes, "a handed-on ask runs in a session of its own")
+        rows = [json.loads(line) for line in call.trace.path.read_text().splitlines()]
+        self.assertEqual([r["did"] for r in rows if r["ev"] == "delegation.handed_after_close"], ["w1", "w2"])
 
     async def test_a_queued_request_gets_no_still_working_receipt(self):
         call = await self.call()

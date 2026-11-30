@@ -69,8 +69,8 @@ class ReplayContract(unittest.TestCase):
             rows += (turn(t - 5, t, "user", f"Question number {i} about the studio", f"u{i}")
                      + delegation(t - 0.2, f"d{i}", f"question {i}") + turn(t, t + 1, "assistant", "Checking.", f"a{i}")
                      + hermes(f"d{i}", 60 if i < 5 else 5, f"Answer number {i}."))
-        self.assertEqual(live.SIDE_MAX, 3, "fixture: d1-d4 fill the chat line (1 + SIDE_MAX agents), d5 is past the bound")
-        report = run(rows)
+        with patch.object(live, "SIDE_MAX", 3):  # fixture: d1-d4 fill the chat line (1 + 3 agents), d5 is past it
+            report = run(rows)
         self.assertEqual(report["held"], [], "a request past the bound was folded into the running turn")
         self.assertEqual(report["unanswered"], [])
         self.assertEqual(report["backgrounded"], 5, "d5 runs as its own background agent once one is free")
@@ -922,6 +922,26 @@ class RequestLedgerOnTheCall(unittest.TestCase):
         self.assertEqual((item["proven"], item["state"]), (True, "running"))
         self.assertEqual([(x["kind"], x["ref"]) for x in item["receipts"]], [("kanban", "t_ab12")])
         self.assertFalse(r.counts.get("unproven_claims"))
+
+    def test_a_slow_proof_check_does_not_move_the_answer_on_the_replay_clock(self):
+        # z0live#219: the 12:32 call's answers carry PROOF lines, and each check shells out (`hermes kanban show`,
+        # ~2.9 s of real time) in a thread. The replay fed the next rows meanwhile, so the recorded clock ran ~300 s
+        # ahead and the answer was "spoken" 100-440 s late, by a different amount on every run. Off-loop work must
+        # take no time on the replay clock: the answer lands when Hermes answered.
+        import time as real
+        import mobile_live
+        rows = (turn(5, 9, "user", "Kick off the garden hill climb now", "u1") + delegation(9.0, "d1", "kick off the garden hill climb")
+                + turn(9.1, 10, "assistant", "Okay.", "a1")
+                + hermes("d1", 4, "Kicked it off, it is running now.\nPROOF: kanban t_ab12 garden hill climb")
+                + [{"t": 14.0 + i, "input_loud": i % 2 == 0} for i in range(400)])  # the call goes on meanwhile
+
+        def slow_check(kind, ref, profile=""):
+            real.sleep(0.4)  # what one real proof check costs, give or take
+            return True
+
+        with patch.object(mobile_live, "proof_exists", slow_check):
+            _, report = replay_rows(rows)
+        self.assertEqual(report["own_answer_s"].get("d1"), 4.0, "the proof check advanced the replay clock")
 
     def test_a_proof_line_that_does_not_check_out_is_not_proof(self):
         rows = (turn(5, 9, "user", "Kick off the garden hill climb now", "u1") + delegation(9.0, "d1", "kick off the garden hill climb")
