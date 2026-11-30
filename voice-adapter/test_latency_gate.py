@@ -85,6 +85,16 @@ class CurrentTreeBench(unittest.TestCase):
 
 
 class ReplayGateTests(unittest.TestCase):
+    def test_speech_end_tail_and_missing_audio_are_separate_regressions(self):
+        axis = "speech_end_to_audio_s"
+        base = {"samples": {axis: [0.1] * 20}}
+        slow = {"samples": {axis: [0.1] * 18 + [0.5, 0.6]}}
+        missing = {"samples": {axis: [0.1] * 19 + [None]}}
+        self.assertEqual(gate.compare(base, slow)["regressed"], ["speech_end_to_audio_p95_s"])
+        verdict = gate.compare(base, missing)
+        self.assertEqual(verdict["regressed"], ["no_reply_rate"])
+        self.assertEqual(next(r for r in verdict["axes"] if r["axis"] == "no_reply_rate")["candidate"], 0.05)
+
     def test_replays_catch_delays_in_the_release_code(self):
         for group, metric, hot_path, delay in (
             ("lanes", "deleg_first_answer_s", "            self.watch_lane_cards(did, request)\n", 1.2),
@@ -106,7 +116,8 @@ class ReplayGateTests(unittest.TestCase):
 
                 clean = verdict(0)
                 self.assertEqual(clean["verdict"], "pass")
-                self.assertEqual([row["axis"] for row in clean["axes"]], [metric])
+                metrics = [metric] if group == "lanes" else [metric, "speech_end_to_audio_p95_s", "no_reply_rate"]
+                self.assertEqual([row["axis"] for row in clean["axes"]], metrics)
                 if group == "lanes":
                     self.assertLess(clean["axes"][0]["candidate"], 5, "the card should beat the Hermes fallback")
                 path = candidate / "voice-adapter/mobile_live.py"
@@ -114,7 +125,15 @@ class ReplayGateTests(unittest.TestCase):
                 self.assertEqual(source.count(hot_path), 1)
                 indent = hot_path[:len(hot_path) - len(hot_path.lstrip())]
                 path.write_text(source.replace(hot_path, f"{indent}time.sleep({delay})\n{hot_path}"))
-                self.assertEqual(verdict(1)["regressed"], [metric])
+                self.assertEqual(verdict(1)["regressed"], metrics if group == "lanes" else metrics[:2])
+                if group == "ttfw":
+                    # A live output track can keep supplying silence without ever providing a reply.
+                    mute = "        if self.direction == \"output\":\n            if self.level.frame("
+                    self.assertEqual(source.count(mute), 1)
+                    path.write_text(source.replace(mute, "        if self.direction == \"output\":\n"
+                                                   "            frame.planes[0].update(bytes(frame.planes[0].buffer_size))\n"
+                                                   "            if self.level.frame("))
+                    self.assertIn("no_reply_rate", verdict(1)["regressed"])
 
 
 def ctx(kind, turn=0, leg="primary", texts=("x" * 500,), **extra):

@@ -67,6 +67,9 @@ jobs:
             # First upgrade from a call-start-only base. Require its verdict before adding the new axes.
             env -u PYTHONPATH python -B "$gate" gate "${args[@]}"
             gate="$head_gate"
+          elif ! python -B "$gate" --help | grep -F speech_end_to_audio_p95_s >/dev/null; then
+            env -u PYTHONPATH python -B "$gate" gate "${args[@]}" --axes callstart,lanes,ttfw
+            gate="$head_gate"
           fi
           env -u PYTHONPATH python -B "$gate" gate "${args[@]}" --axes callstart,lanes,ttfw
   plugin-validate:

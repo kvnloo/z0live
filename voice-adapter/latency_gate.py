@@ -18,6 +18,7 @@ release), and after a roll it watches the first real call and rolls back a slowe
       line is present in the override text (commit messages base..candidate, the PR body).
   latency_gate.py gate --base-dir DIR --candidate-dir DIR [--axes callstart,lanes,ttfw] [--login stub|real]
       bench both (fresh processes, same host, same moment, interleaved), then compare. release.sh and CI call this.
+      ttfw includes speech_end_to_audio_p95_s and no_reply_rate for the offline replay.
   latency_gate.py watch --release DIR --previous DIR [--since EPOCH] [--once] [--dry-run]
       After a roll: wait for the first real call served by DIR's code (trace call.created rev), compare its
       signaling and unmute times to the previous release's recent real calls, and roll back to --previous if slower.
@@ -39,7 +40,7 @@ import tempfile
 import time
 from pathlib import Path
 
-GATE_VERSION = 2
+GATE_VERSION = 3
 OVERRIDE = re.compile(r"^\s*latency-regression-ok:\s*(\S.*?)\s*$", re.I | re.M)
 STUB_LOGIN_COST = float(os.environ.get("Z0LIVE_BENCH_LOGIN_COST", "1.0"))
 
@@ -47,9 +48,12 @@ STUB_LOGIN_COST = float(os.environ.get("Z0LIVE_BENCH_LOGIN_COST", "1.0"))
 # base_median * (1 + rel) + abs. The absolute part absorbs scheduler noise on a ~0.01 s base; the relative part
 # keeps a 25 % slowdown of a multi-second axis from hiding inside a fixed margin.
 CONTEXT_AXES = {"pre_turn_context_events": (0, 0.0), "pre_turn_context_bytes": (256, 0.05)}
-REPLAY_AXES = {"lanes": "deleg_first_answer_s", "ttfw": "turn_to_audio_s"}
-GROUPS = ("callstart", *REPLAY_AXES)
-REPLAY_MARGINS = {"deleg_first_answer_s": (0.1, 0.25), "turn_to_audio_s": (0.075, 0.25)}
+SPEECH_END = "speech_end_to_audio_s"
+SPEECH_END_P95 = "speech_end_to_audio_p95_s"
+REPLAY_SAMPLES = {"lanes": ("deleg_first_answer_s",), "ttfw": ("turn_to_audio_s", SPEECH_END)}
+GROUPS = ("callstart", *REPLAY_SAMPLES)
+REPLAY_MARGINS = {"deleg_first_answer_s": (0.1, 0.25), "turn_to_audio_s": (0.075, 0.25),
+                  SPEECH_END_P95: (0.1, 0.25), "no_reply_rate": (0, 0)}
 AXES = {
     "stub": {"start_to_signaling_s": (0.15, 0.25), "start_to_negotiated_s": (0.25, 0.25),
              "start_to_provider_ready_s": (0.25, 0.25), "status_s": (0.25, 0.25), "session_post_s": (0.25, 0.25),
@@ -86,21 +90,37 @@ def worst(xs):
     return max(xs) if xs else None
 
 
+def reply_metrics(bench):
+    samples = bench["samples"]
+    if SPEECH_END not in samples:
+        return samples
+    attempts = samples[SPEECH_END]
+    replies = sorted(t for t in attempts if t is not None)
+    return {**samples, SPEECH_END_P95: [replies[math.ceil(0.95 * len(replies)) - 1]] if replies else [],
+            "no_reply_rate": [(len(attempts) - len(replies)) / len(attempts)] if attempts else []}
+
+
 def compare(base: dict, cand: dict, override_text: str = "", mode: str | None = None) -> dict:
     """Verdict for one candidate bench against one base bench (both from `bench`)."""
     mode = mode or cand.get("login", "stub")
     rows, regressed = [], []
+    base_samples, cand_samples = reply_metrics(base), reply_metrics(cand)
     for axis, (abs_m, rel_m) in AXES[mode].items():
         # Context size is a worst case, not a typical case: c6496b8 re-delivers the environment once or twice
         # after negotiation depending on a read race (13 or 16 appends for the same code), so compare maxima.
-        agg = worst if axis in CONTEXT_AXES else median
-        b, c = agg(base["samples"].get(axis, [])), agg(cand["samples"].get(axis, []))
-        if c is None and b is None and axis not in base["samples"] and axis not in cand["samples"]:
+        agg = worst if axis in CONTEXT_AXES or axis == "no_reply_rate" else median
+        b, c = agg(base_samples.get(axis, [])), agg(cand_samples.get(axis, []))
+        if c is None and b is None and axis not in base_samples and axis not in cand_samples:
             continue  # neither bench has this axis (a bench file from an older gate version)
         if c is None:
             rows.append({"axis": axis, "base": b, "candidate": None, "limit": None, "ok": False,
                          "why": "candidate produced no measurement"})
             regressed.append(axis)
+            continue
+        if axis == "no_reply_rate":
+            rows.append({"axis": axis, "base": b, "candidate": c, "limit": 0, "ok": c == 0})
+            if c != 0:
+                regressed.append(axis)
             continue
         if b is None:
             rows.append({"axis": axis, "base": None, "candidate": c, "limit": None, "ok": True,
@@ -404,8 +424,8 @@ def measure(release, login, calls, group, work):
     os.chdir(adapter)
     import mobile_live as live
     values = asyncio.run(replay(live, group, calls, work, _trace_events))
-    axis = REPLAY_AXES[group]
-    return {"release": release.name, "rev": live.ADAPTER_REV, "login": login, "samples": {axis: values}, "errors": []}
+    samples = {axis: list(columns) for axis, columns in zip(REPLAY_SAMPLES[group], zip(*values))}
+    return {"release": release.name, "rev": live.ADAPTER_REV, "login": login, "samples": samples, "errors": []}
 
 
 # ----------------------------------------------------------------------------- gate (orchestrates two benches)
@@ -424,10 +444,13 @@ def run_bench(directory: Path, login: str, calls: int, out: Path, group: str) ->
         tail = (proc.stderr or "").strip().splitlines()[-5:]
         raise RuntimeError(f"bench of {directory.name} failed (exit {proc.returncode}): " + " | ".join(tail))
     result = json.loads(out.read_text())
-    expected = {REPLAY_AXES[group]} if group in REPLAY_AXES else AXES[login].keys() - REPLAY_AXES.values()
+    expected = REPLAY_SAMPLES.get(group, AXES[login].keys() - REPLAY_MARGINS.keys())
     for axis in expected:
         values = result["samples"].get(axis, [])
-        if len(values) != calls or any(not isinstance(v, (int, float)) or not math.isfinite(v) for v in values):
+        if len(values) != calls or any(
+            not (v is None and group == "ttfw") and (not isinstance(v, (int, float)) or not math.isfinite(v))
+            for v in values
+        ):
             raise RuntimeError(f"{directory.name}: incomplete {axis} measurement")
     return result
 

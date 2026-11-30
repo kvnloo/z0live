@@ -12,6 +12,8 @@ from lane_replay import load_cases
 LANE_COST = 0.05
 HERMES_COST = 6.0
 PROVIDER_COST = 0.04
+ENDPOINT_COST = 0.06
+REPLY_DEADLINE = 1.0
 FIRST_ANSWERS = {"delegation.first_sentence", "lanes.card_spoken", "delegation.done"}
 
 
@@ -68,31 +70,56 @@ async def lane_answer(live, call, case, state: Path, events):
 
 async def turn_to_audio(live, call, events):
     said = "Good morning, how are you today?"
-    call.message(json.dumps({"type": "input_transcript.added", "item": {"text": said}}), True)
+
+    def frame(loud):
+        audio = AudioFrame(format="s16", layout="mono", samples=960)
+        audio.sample_rate = 48000
+        audio.planes[0].update((b"\x00\x10" if loud else b"\x00\x00") * audio.samples)
+        return audio
+
+    class Mic:
+        loud = True
+
+        async def recv(self):
+            return frame(self.loud)
 
     class Provider:
         async def recv(self):
             await asyncio.sleep(PROVIDER_COST)
             call.message(json.dumps({"type": "turn.created", "turn": {"id": "a", "role": "assistant"}}), True)
-            frame = AudioFrame(format="s16", layout="mono", samples=960)
-            frame.sample_rate = 48000
-            frame.planes[0].update(b"\x00\x10" * frame.samples)
-            return frame
+            return frame(True)
 
+    mic = Mic()
+    input_ = live.AudioBridge(mic, call, "input")
     output = live.AudioBridge(Provider(), call, "output")
     try:
-        turn = {"type": "turn.done", "turn": {"id": "u", "role": "user", "transcript": said}}
-        start = time.monotonic()
-        call.message(json.dumps(turn), True)
-        frame = await output.recv()
-        elapsed = time.monotonic() - start
-        rows = events()
-        if not any(e.get("ev") == "rx" and e.get("type") == "turn.done" for e in rows):
-            raise RuntimeError("Call did not receive the user turn")
-        if not any(e.get("ev") == "audio.on" and e.get("dir") == "output" for e in rows) or not any(bytes(frame.planes[0])):
-            raise RuntimeError("Call did not emit audible output energy")
-        return elapsed - PROVIDER_COST
+        voiced = await input_.recv()
+        mic.loud = False
+        speech_end = time.monotonic()
+        try:
+            async with asyncio.timeout_at(asyncio.get_running_loop().time() + REPLY_DEADLINE):
+                quiet = await input_.recv()
+                if not any(bytes(voiced.planes[0])):
+                    return None, None
+                if any(bytes(quiet.planes[0])):
+                    raise RuntimeError("Expected a silent input frame after speech")
+                await asyncio.sleep(ENDPOINT_COST)
+                turn = {"type": "turn.done", "turn": {"id": "u", "role": "user", "transcript": said}}
+                turn_done = time.monotonic()
+                call.message(json.dumps(turn), True)
+                while True:
+                    heard = await output.recv()
+                    now = time.monotonic()
+                    if now - speech_end >= REPLY_DEADLINE:
+                        return None, None
+                    if any(bytes(heard.planes[0])) and any(
+                        e.get("ev") == "audio.on" and e.get("dir") == "output" for e in events()
+                    ):
+                        return now - turn_done - PROVIDER_COST, now - speech_end
+        except TimeoutError:
+            return None, None
     finally:
+        input_.stop()
         output.stop()
 
 
@@ -110,7 +137,8 @@ async def replay(live, group, calls, work, trace_events):
         try:
             probe = (lane_answer(live, call, cases[i % len(cases)], state, events)
                      if group == "lanes" else turn_to_audio(live, call, events))
-            samples.append(await asyncio.wait_for(probe, timeout=12))
+            value = await asyncio.wait_for(probe, timeout=12)
+            samples.append((value,) if group == "lanes" else value)
         finally:
             await call.close("bench")
     return samples

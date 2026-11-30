@@ -51,6 +51,9 @@ if [ "$LIVE" != "$(readlink -f "$DIR")" ]; then
     if ! "$GATE_PY" -B "$judge" gate --help | grep -- '--axes' >/dev/null; then
       "$GATE_PY" -B "$judge" gate "${args[@]}" || return
       judge=$HEAD_GATE
+    elif ! "$GATE_PY" -B "$judge" --help | grep -F speech_end_to_audio_p95_s >/dev/null; then
+      "$GATE_PY" -B "$judge" gate "${args[@]}" --axes callstart,lanes,ttfw || return
+      judge=$HEAD_GATE
     fi
     "$GATE_PY" -B "$judge" gate "${args[@]}" --axes callstart,lanes,ttfw "$@"
   }
