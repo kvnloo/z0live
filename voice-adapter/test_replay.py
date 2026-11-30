@@ -920,6 +920,26 @@ class RequestLedgerOnTheCall(unittest.TestCase):
         self.assertEqual([(x["kind"], x["ref"]) for x in item["receipts"]], [("kanban", "t_ab12")])
         self.assertFalse(r.counts.get("unproven_claims"))
 
+    def test_a_slow_proof_check_does_not_move_the_answer_on_the_replay_clock(self):
+        # z0live#219: the 12:32 call's answers carry PROOF lines, and each check shells out (`hermes kanban show`,
+        # ~2.9 s of real time) in a thread. The replay fed the next rows meanwhile, so the recorded clock ran ~300 s
+        # ahead and the answer was "spoken" 100-440 s late, by a different amount on every run. Off-loop work must
+        # take no time on the replay clock: the answer lands when Hermes answered.
+        import time as real
+        import mobile_live
+        rows = (turn(5, 9, "user", "Kick off the garden hill climb now", "u1") + delegation(9.0, "d1", "kick off the garden hill climb")
+                + turn(9.1, 10, "assistant", "Okay.", "a1")
+                + hermes("d1", 4, "Kicked it off, it is running now.\nPROOF: kanban t_ab12 garden hill climb")
+                + [{"t": 14.0 + i, "input_loud": i % 2 == 0} for i in range(400)])  # the call goes on meanwhile
+
+        def slow_check(kind, ref, profile=""):
+            real.sleep(0.4)  # what one real proof check costs, give or take
+            return True
+
+        with patch.object(mobile_live, "proof_exists", slow_check):
+            _, report = replay_rows(rows)
+        self.assertEqual(report["own_answer_s"].get("d1"), 4.0, "the proof check advanced the replay clock")
+
     def test_a_proof_line_that_does_not_check_out_is_not_proof(self):
         rows = (turn(5, 9, "user", "Kick off the garden hill climb now", "u1") + delegation(9.0, "d1", "kick off the garden hill climb")
                 + turn(9.1, 10, "assistant", "Okay.", "a1") + hermes("d1", 4, "Started it.\nPROOF: kanban t_nope"))
