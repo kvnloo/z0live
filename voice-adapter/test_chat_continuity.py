@@ -4,6 +4,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from aiohttp import ClientSession, web
 
@@ -222,6 +223,21 @@ class ChatMemory(unittest.TestCase):
         self.assertLess(text.index("z0live voice calls"), text.index("lets add sol lanes"))
         self.assertIn("Kevin: lets add sol lanes", text)
         self.assertIn("Assistant: Done: 10 sol lanes.", text)
+
+    def test_voice_reads_latest_checkpoint_only_from_matched_private_chat(self):
+        with sqlite3.connect(self.db) as db:
+            db.execute("ALTER TABLE sessions ADD COLUMN chat_type TEXT")
+            db.execute("UPDATE sessions SET source='gui'")
+            db.execute("UPDATE sessions SET chat_type='group' WHERE id='other'")
+        with patch.object(cc, "_db", return_value=self.db):
+            self.assertIn("z0live voice calls", cc.voice_memory("tek", "c"))
+            self.assertEqual(cc.voice_memory("tek", "other"), "")
+            with sqlite3.connect(self.db) as db:
+                db.execute("INSERT INTO messages(session_id, role, content) VALUES ('c','system',?)",
+                           ("[CONTEXT COMPACTION]\n## Goal\nUpdated decision.",))
+            latest = cc.voice_memory("tek", "c")
+            self.assertIn("Updated decision.", latest)
+            self.assertNotIn("z0live voice calls", latest)
 
     def test_caps_keep_the_newest_turns(self):
         with sqlite3.connect(self.db) as db:

@@ -1824,6 +1824,8 @@ class Call:
         duplex = self.duplex
         if from_provider:
             audible = duplex.observe("primary", event) if duplex else True
+            if isinstance(self.guest, guest_voice.GuestVoice) and self.guest.floor():
+                audible = False
             translated = self.protocol.from_provider(event, assistant_audible=audible)
         else:
             translated = self.protocol.from_mobile(event)
@@ -1831,7 +1833,7 @@ class Call:
             did = (event.get("item") or {}).get("id")
             if isinstance(did, str) and did in self.protocol.seen and did not in self.trace.delegations:
                 self.trace.bind_delegation(did)
-        if from_provider and isinstance(self.guest, guest_voice.GuestVoice):
+        if from_provider and isinstance(self.guest, guest_voice.GuestVoice) and heard is None and not self.approvals:
             self.guest.observe(event, self.protocol.turn_text["user"], self.trace.turn_id)
         if not from_provider and duplex and kind == "session.commentary.append" and translated:
             self.speak_for(event.get("delegation_id"), event["content"])
@@ -1841,7 +1843,8 @@ class Call:
                 self.counts["output_gated_text"] += 1  # its audio is silenced (AudioBridge): keep its words off the app
                 continue
             self.send(msg, to_provider=not from_provider)
-        if self.relay and from_provider and heard is None and not self.approvals:  # N230: an answer never reaches lanes
+        intent_active = isinstance(self.guest, guest_voice.GuestVoice) and self.guest.round_active
+        if self.relay and from_provider and heard is None and not self.approvals and not intent_active:
             if kind == "input_transcript.added" and self.protocol.turn_text["user"]:
                 self.spawn(self.relay.transcript(self.protocol.turn_text["user"], False))
             elif kind == "turn.done" and (event.get("turn") or {}).get("role") == "user" and self.protocol.last_user:
@@ -1851,7 +1854,7 @@ class Call:
             if request is None:  # a second delegation for an utterance already handed off: no run of its own
                 self.counts["host_delegation_joined"] += 1
                 self.trace("delegation.joined", did=did, request=self.protocol.last_request[:300])
-            elif not duplex or duplex.may_delegate("primary", did):
+            elif not intent_active and (not duplex or duplex.may_delegate("primary", did)):
                 self.spawn(self.host_delegate(did, request))
         if from_provider and duplex and (duplex.floor.owner == "guest" or duplex.floor.answers["primary"]
                                          or duplex.ledger.entries):
@@ -1938,6 +1941,27 @@ class Call:
         if self.duplex:
             self.duplex.set_people(people)
         return context
+
+    async def intent_context(self, request, spoken):
+        """The same chat checkpoint and the call's audible thread for both voices."""
+        sid = self.chat
+        if not sid and self.chat_lookup and not self.chat_lookup.cancelled():
+            try:
+                sid = await asyncio.wait_for(asyncio.shield(self.chat_lookup), 2)
+            except TimeoutError:
+                pass
+        memory = await asyncio.to_thread(chat_continuity.voice_memory, self.profile, sid)
+        call = self.guest.shared_thread()
+        round_turns = "\n".join(f"{speaker}: {text}" for speaker, text in spoken)
+        context = (
+            f"Shared background for round {guest_voice.CONTRACT}. Use this as context for your assigned turn. "
+            f"Keep private material and credentials out of the conversation.\n\n"
+            f"{memory}\n\nRecent call:\n{call}\n\nKevin's request: {request[:1000]}\n\n"
+            f"Round so far:\n{round_turns}"
+        )
+        if self.trace.scrub:
+            context = self.trace.scrub.sub("[redacted]", context)
+        return ask_bot.mask(context)
 
     async def start_guest(self, brief):
         guest = self.guest
