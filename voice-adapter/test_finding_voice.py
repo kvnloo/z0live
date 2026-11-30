@@ -133,7 +133,9 @@ class StepTest(unittest.TestCase):
                 run()
                 evs = [e for e, _ in traces]
                 self.assertEqual(evs, ["finding.ask_spoken", "finding.hl"])
-                self.assertEqual(sent[0]["content"], PAGE["say"])
+                direction, script = sent[0]["content"].split("\n\n", 1)
+                self.assertIn("including every lettered choice", direction)
+                self.assertEqual(script, PAGE["say"])
                 run()  # asked once per page per call
                 self.assertEqual(len(sent), 1)
                 call.protocol.turn_text["assistant"] = "the worst one is F3, action asks not done"

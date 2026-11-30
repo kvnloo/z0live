@@ -236,7 +236,9 @@ async def speak(call, text):
         return True
     if not call.provider_ready or call.provider_dc is None or call.provider_dc.readyState != "open":
         return False
-    for event in call.protocol.from_mobile({"type": "session.commentary.append", "content": text}):
+    script = ("Read the following TV finding aloud exactly as written, including every lettered choice. "
+              "Do not summarize or add a follow-up. Then wait for the owner's answer.\n\n" + text)
+    for event in call.protocol.from_mobile({"type": "session.commentary.append", "content": script}):
         call.send(event, to_provider=True)
     return True
 
