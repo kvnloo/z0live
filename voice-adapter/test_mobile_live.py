@@ -305,13 +305,14 @@ class ConcurrentHostTurnTests(unittest.IsolatedAsyncioTestCase):
     @patch("quiet_mode.enabled", lambda: False)
     async def test_past_the_bound_a_request_is_queued_and_the_voice_says_so(self):
         call, sent = await self.call()
+        call.live_records = False  # exercising the queue, not the host's live proof readers
         dids = [f'd{i}' for i in range(live.HOST_MAX + 1)]
         call.protocol.seen.extend(dids)
 
         def busy(request, profile, own_lane=False):
             self.runs.append((request, live.time.monotonic()))
             self.release.wait(10)
-            return 'done: ' + request
+            return 'The sample is blue: ' + request
 
         with patch.object(live, 'run_hermes', busy), patch.object(live, 'RECEIPT_SECONDS', 30):
             jobs = [asyncio.ensure_future(call.host_delegate(did, f'request {did}')) for did in dids]
@@ -519,6 +520,7 @@ class BoundedHostQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("over", self.started, "a refused request is not run later either")
         self.assertEqual(sorted(self.started), sorted(running + waiting))
 
+    @patch("quiet_mode.enabled", lambda: False)
     async def test_queue_positions_are_spoken_and_runs_start_in_order(self):
         call = await self.call()
         running = [f"r{i}" for i in range(live.HOST_MAX)]
