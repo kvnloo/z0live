@@ -35,7 +35,7 @@ _PH = rf"{_OPEN}[KAPSRU]s?{_CLOSE}"
 _L = r"(?<![\w/\\.\-@#=$+~])"
 _R = r"(?![\w/\\]|[.\-@=:]\w)"
 _CARD = r"t_[0-9a-f]{6,}"
-_CARD_REF = re.compile(rf"[\w/~.+:-]*[/._-]{_CARD}[\w/:.-]*\b|{_CARD}[/._-][\w/:.-]*\b", re.I)
+_CARD_REF = re.compile(rf"(?<![\w/~.+:-])(?:[\w/~.+:-]*[/._-]{_CARD}[\w/:.-]*\b|{_CARD}[/._-][\w/:.-]*\b)", re.I)
 _FIND = [
     ("U", re.compile(rf"{_L}[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}{_R}", re.I)),
     ("U", re.compile(rf"{_L}\d{{8}}_\d{{6}}(?:_[0-9a-f]{{4,}})?{_R}")),

@@ -74,15 +74,15 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         self.call.send.assert_not_called()
 
     async def test_ingress_and_request_lines_share_one_budget(self):
-        self.enterContext(patch.dict(os.environ, {"Z0LIVE_QUIET": "0"}))
-        import time
         from mobile_live import STATUS_GAP, Call
         traced = []
         call = SimpleNamespace(closed=False, duplex=None, status_at=float("-inf"), line_at=float("-inf"),
                                floor_busy=lambda: False, trace=lambda ev, **kw: traced.append(ev))
         call.status_gap_open = lambda now: Call.status_gap_open(call, now)
         call.stamp_status = lambda now: Call.stamp_status(call, now)
-        now = time.monotonic()
+        # Synthetic clock: real monotonic fractions can round below the exact gap
+        # when adding the boundary crosses into the next floating-point binade.
+        now = 0.0
         self.assertTrue(Call.take_status(call, "ingress", now))
         self.assertFalse(Call.take_status(call, "ingress", now + STATUS_GAP - 1), "a second line inside the gap")
         call.status_at = now + 100  # a receipt or the voice's ack just played
