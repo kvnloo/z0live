@@ -73,7 +73,8 @@ import owner as owner_identity  # noqa: E402 - sibling module (who the prompts n
 import passthru  # noqa: E402 - sibling module (z0 joins the owner's other video call)
 import turn_slots  # noqa: E402 - sibling module (a call's bounded line of Hermes runs)
 import voice_fragments  # noqa: E402 - sibling module (F5/F7: fragments never start a run; segments coalesce)
-import topic_sessions  # noqa: E402 - sibling module (one warm Hermes chat per project group, not one per request)
+import topic_sessions  # noqa: E402 - one warm Hermes chat per project group, not one per request
+import tv_artifact
 CHAT_CONTINUITY = os.environ.get("HERMES_MOBILE_VOICE_CHAT", "1") != "0"
 TTFT_MODEL = os.environ.get("VOICE_TTFT_MODEL", "qwen/qwen3.8-27b")  # Groq: ~0.2 s whole answer (11-15 probe)
 # Children (claude, hermes, lanes) get their own transient scope. Inside this unit's 768M cap they pushed it
@@ -2183,6 +2184,13 @@ class Call:
             if readback_final:
                 handled = self.controlled_final = True
                 self.protocol.asked.clear()
+            if not handled and not self.leg and self.profile != "guest" and (locator := tv_artifact.target(final_action)):
+                self.spawn(self.show_tv_artifact(action_did, locator))
+                handled = self.controlled_final = True
+                self.protocol.asked.clear()
+                self.protocol.last_request = final_action
+            elif not handled and not self.leg and self.profile != "guest" and tv_artifact.topic_change(final_action):
+                self.spawn(self.show_tv_artifact(action_did, None))
             if not handled and (join := self.join_words(final_action)):
                 self.join(join, action_did, final_action)
                 handled = self.controlled_final = True
@@ -2654,6 +2662,13 @@ class Call:
         for part in chunks(text[:4000]):
             self.send({"type": "session.context.append", "channel": "commentary",
                        "content": [{"type": "input_text", "text": part}]}, True, turn_id=turn_id)
+
+    async def show_tv_artifact(self, did, locator):
+        turn = self.card_turn
+        ok, line = await tv_artifact.show(TV_URL, self.id.rsplit("-", 1)[-1][:12], locator)
+        self.trace("tv.artifact", ok=ok, did=did)
+        if locator is not None and not self.closed and self.card_turn == turn:
+            self.speak_for(did, line)
 
     async def lane_final(self, text, turn_id):
         """One user final through the lanes; later verified/corrected entries become silent notes."""

@@ -139,6 +139,46 @@ class HostDelegationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('It is 72 degrees.', sent[0][0]['content'][0]['text'])
         await call.close('test')
 
+    async def test_final_pull_up_sends_one_tv_request_and_answers_on_same_call(self):
+        from functools import partial
+        from pathlib import Path
+
+        received = []
+
+        async def display(request):
+            received.append((request.headers.get("Authorization"), await request.json()))
+            return web.json_response({"ok": True, "id": "fixture-preview"})
+
+        app = web.Application()
+        app.router.add_post("/api/voice-artifact", display)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(live, '_call_trace_dir', side_effect=lambda: Path(tmp)):
+            token = Path(tmp) / "token"
+            token.write_text("fixture-TV-token")
+            call = live.Call(live.Manager(None), profile="tek")
+            self.addAsyncCleanup(call.close, "test")
+            sent = []
+            call.send = lambda event, to_provider=False, *, turn_id=None: sent.append((event, to_provider))
+            call.relay = None
+            call.duplex = None
+            async with TestServer(app) as server:
+                with patch.object(live, "TV_URL", str(server.make_url("/"))), \
+                     patch.object(live.tv_artifact, "show", partial(live.tv_artifact.show, token_file=token)):
+                    call.message(json.dumps({"type": "input_transcript.added", "item": {"text": "Pull up"}}), True)
+                    self.assertEqual(received, [])
+                    call.message(json.dumps({"type": "turn.done", "turn": {
+                        "role": "user", "id": "u1", "transcript": "Pull up Week 7.md."}}), True)
+                    call.message(json.dumps({"type": "delegation.created", "item": {
+                        "target": "client", "id": "late", "content": [{"type": "input_text", "text": "Show the report"}]}}), True)
+                    await asyncio.wait_for(asyncio.gather(*call.tasks), 4)
+                    call.message(json.dumps({"type": "turn.done", "turn": {
+                        "role": "user", "id": "u2", "transcript": "Moving on, what about the schedule?"}}), True)
+                    await asyncio.wait_for(asyncio.gather(*call.tasks), 4)
+            short_id = call.id.rsplit("-", 1)[-1][:12]
+            self.assertEqual(received, [("Bearer fixture-TV-token", {"call_id": short_id, "locator": locator})
+                                        for locator in ("Week 7.md", None)])
+            self.assertEqual(sum("in Ephemeral on the television" in json.dumps(msg) for msg, provider in sent if provider), 1, sent)
+            self.assertFalse(call.closed)
+
     async def test_relay_answer_cannot_override_the_hermes_answer(self):
         if live.LaneRelay is None:
             self.skipTest("z0live checkout without mobile_relay (set Z0LIVE_DESKTOP)")
