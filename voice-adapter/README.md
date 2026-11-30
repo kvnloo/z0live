@@ -14,9 +14,22 @@ Local deployment for the official Hermes Android beta's built-in Live Voice mode
 
 The existing Hermes dashboard validates every native bearer via `/api/auth/me`.
 Missing, invalid and cookie-only authentication is rejected before voice sessions can be created.
-The adapter uses the host Codex CLI's ChatGPT subscription login, not `OPENAI_API_KEY`.
-When expired, it asks the installed Codex app-server's `account/read` API to refresh
-its own managed login. It never hand-writes account tokens or falls back to API billing.
+GPT-Live uses Hermes's `openai-codex` ChatGPT subscription login, not `OPENAI_API_KEY`.
+The host service's `Z0LIVE_OPENAI_HERMES_PROFILE` overrides `Z0LIVE_PRIMARY_HOST_PROFILE`.
+One must name a signed-in Hermes profile; there is no implicit `default`. This is
+independent of the caller's chat profile. The adapter
+uses the installed Hermes launcher (`HERMES_BIN`) and source (`HERMES_AGENT_SOURCE`
+for a nonstandard installation). Hermes resolves credentials and refreshes them near
+expiry. The adapter receives only the access token and ChatGPT workspace ID, never a
+refresh token. An unavailable login returns HTTP 503 on GPT-Live call setup and names
+the configured profile. The direct `/_z0live/ready` endpoint checks the same Hermes
+login before a rolling restart can switch voice traffic, without starting a model session.
+
+`Z0LIVE_CODEX_CLI_FALLBACK=1` temporarily enables the old `$CODEX_HOME/auth.json`
+(default `~/.codex/auth.json`) and Codex app-server refresh path if Hermes cannot supply
+a usable login. Leave it unset for normal operation: no Codex CLI is needed, and the
+two programs should not refresh copies of the same login. This fallback is for call
+setup only and never passes the rollout readiness check.
 No account credentials are returned to the phone. Audio and transcripts are never
 persisted; diagnostics contain peer state, event-type counters and frame counts only.
 
@@ -84,7 +97,7 @@ journalctl --user -u hermes-mobile-subscription-voice.service --since '5 minutes
 
 Deployment unit: `~/.config/systemd/user/hermes-mobile-subscription-voice.service`.
 Proxy activation: `~/.config/systemd/user/hermes-drive-web-proxy.service.d/mobile-subscription-voice.conf`.
-Proxy source: `dashboard_proxy.py` in this folder (vendored from groot's chief-of-staff `tailnet_dashboard_proxy.py`; `HERMES_DASHBOARD_UPSTREAM` and `HERMES_PROXY_PORT` set the dashboard address and listen port).
+Proxy source: `dashboard_proxy.py` in this folder (vendored from the desktop host's chief-of-staff `tailnet_dashboard_proxy.py`; `HERMES_DASHBOARD_UPSTREAM` and `HERMES_PROXY_PORT` set the dashboard address and listen port).
 
 To roll back voice routing without changing Hermes, remove only the named proxy
 activation drop-in, daemon-reload, and restart only the proxy. Then disable/stop the

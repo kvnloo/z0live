@@ -1,7 +1,7 @@
 # z0live on the Mac Studio
 
-The Studio (`studio`, tailnet `100.100.77.46`) runs the whole voice stack natively under launchd. groot's
-copy keeps working from its own tree; nothing here depends on groot.
+The Studio runs the whole voice stack natively under launchd. The desktop host's
+copy keeps working from its own tree; nothing here depends on the desktop host.
 
 ## What runs
 
@@ -26,17 +26,17 @@ Lane turns go adapter → core `/v1/lanes/turn` with the relay token.
 Wait until no Live Voice call is active. From the deployed checkout of the approved revision, run:
 
 ```sh
-Z0LIVE_PRIMARY_HOST_PROFILE=poteto ./deploy/macos/install.sh
+Z0LIVE_PRIMARY_HOST_PROFILE=<profile> ./deploy/macos/install.sh
 ```
 
 The installer builds `voice-adapter/.venv` from `requirements.lock`, writes the LaunchAgent plists,
 pairs the relay token once, and re-registers the jobs. It sets `HERMES_HOME` for
-`com.zer0.z0live.hermes` to `$HOME/.hermes/profiles/poteto` and sets `Z0LIVE_PRIMARY_HOST_PROFILE`
+`com.zer0.z0live.hermes` to `$HOME/.hermes/profiles/<profile>` and sets `Z0LIVE_PRIMARY_HOST_PROFILE`
 for `com.zer0.z0live.voice` to match. Use the installer rather than `kickstart` alone, which does not
 reload changed plist environment variables. The separate Tek host is not managed by this installer.
 
 After install, check that ports 8644 and 9168 listen on loopback. Send an authenticated request to
-`/p/poteto/v1/models` on port 8644 using the existing core API credential. Expect HTTP 200.
+`/p/<profile>/v1/models` on port 8644 using the existing core API credential. Expect HTTP 200.
 Then run one probe call and check `delegation.chat` and `delegation.done` for the same delegation
 ID. Do not set the probe-only provider cap in launchd.
 
@@ -47,6 +47,7 @@ Run `install.sh` only in an idle maintenance window. It builds `voice-adapter/.v
 - Data: `~/.local/share/z0live/` (`core/` broker DB and `.hermes-api-key`, `voice-traces/`, `call-briefs/`, `handoff.json`). Mode 700.
 - Relay token: `~/.config/z0live/hermes-mobile-relay.token` (0600). The core stores only its SHA-256. Lost: `z0live revoke` the old device, delete the file, rerun install.
 - Optional `~/.config/z0live/voice.env` (0600, bws-synced), read by `run.sh`. `GROQ_API_KEY` there turns on the Groq instant lane; without it the instant lane is warm Haiku.
+  Set `Z0LIVE_CLAUDE_CONFIG_DIR` there to select another Claude CLI config directory. When unset, Claude CLI uses its normal lookup; the adapter does not forward an inherited `CLAUDE_CONFIG_DIR` or service secrets to its fast-lane Claude children.
 - adb: `~/.local/bin/adb` (Google platform-tools). Phone needs Wireless debugging on.
 
 ## Change the lanes live
@@ -58,10 +59,10 @@ the default layout file is `$Z0INT_HOME/config/z0live-lanes.json` (`z0live.lanes
 
 ## Front door (one app URL, every call traced)
 
-The Hermes app uses `https://studio.taila30dc.ts.net:9119` (tailnet only). Tailscale serve holds the
+The Hermes app uses `https://<your-host>:9119` (tailnet only). Tailscale serve holds the
 certificate and forwards to the z0live proxy on `127.0.0.1:9165`, which sends the voice-live paths to the
 active voice slot (`:9168` or `:9169`). The adapter writes `~/.local/share/z0live/voice-traces/<day>/*.jsonl`. The proxy sends everything else to
-the dashboard on `127.0.0.1:9119`. This is groot's layout (`https://0.taila30dc.ts.net:9119`). The proxy tells
+the dashboard on `127.0.0.1:9119`. The proxy tells
 the dashboard the app is on https (`HERMES_PROXY_FORWARDED_PROTO`), so session cookies are Secure; behind a
 plain-http front door they are never sent back and every ws-ticket fails with `no_cookie`. Without it the app talks to
 the dashboard directly, calls run on stock Hermes voice (no lanes, no brief, no trace), and the only sign of
@@ -87,7 +88,7 @@ From the installed control checkout, run:
 ./deploy/macos/rolling-restart.sh /absolute/path/to/prepared-release
 ```
 
-The script starts the inactive slot and verifies that its loopback HTTP readiness response comes from the expected LaunchAgent PID. This check does not open a model session. It then updates `~/.local/share/z0live/voice-slots/route.json` atomically. The proxy stays up and sends new session offers to the new slot. Status and diagnostics also follow the active slot, so proxy diagnostics no longer show calls that are draining on the old slot.
+The script checks that the active slot is serving, then starts the inactive slot. Before switching, it verifies the inactive slot's LaunchAgent PID and requires `/_z0live/ready` to confirm that Hermes can resolve the GPT-Live OpenAI login. The check does not open a model session. Only then does the script update `~/.local/share/z0live/voice-slots/route.json` atomically. The proxy stays up and sends new session offers to the new slot. Status and diagnostics also follow the active slot, so proxy diagnostics no longer show calls that are draining on the old slot.
 
 Requests already forwarded to the old slot finish signaling before it receives `SIGTERM`. Open calls stay on their original WebRTC peers. The old adapter exits when those calls end or when `DRAIN_SECONDS` expires. A drain timeout can still end a call. The script never uses `kickstart -k` or sends `SIGKILL`.
 
@@ -96,15 +97,32 @@ Requests already forwarded to the old slot finish signaling before it receives `
 - To roll back a completed cutover, run another rollout with the previous release directory. Keep both directories until the rollback window ends. Do not edit `route.json` by hand or run `install.sh` while a call is open.
 - Voice configuration applies to the next call. It does not need a restart.
 
+### Check the GPT-Live login
+
+Mobile GPT-Live uses the selected host Hermes profile's `openai-codex` (ChatGPT subscription) login,
+not the caller's Hermes profile. `Z0LIVE_OPENAI_HERMES_PROFILE` wins if set; otherwise the adapter uses
+`Z0LIVE_PRIMARY_HOST_PROFILE` (`poteto` on Studio). If neither is set, GPT-Live fails rather than choosing
+`default`. The legacy Codex CLI fallback does not satisfy rollout readiness.
+
+On Studio, probe the adapter slot directly, not the dashboard proxy (substitute `9169` for slot B):
+
+```sh
+curl -fsS --max-time 50 http://127.0.0.1:9168/_z0live/ready
+```
+
+Expect HTTP 200 with `ready: true` and the adapter PID. A missing or unusable login returns 503;
+the slot log names the profile or missing setting without exposing credentials. A successful check
+is cached for up to 60 seconds. `/health` checks only whether the adapter is serving, not the login.
+
 ### Isolated verification
 
 From `voice-adapter/` in a prepared checkout, run:
 
 ```sh
-Z0LIVE_DESKTOP=$PWD/../desktop env -u PYTHONPATH .venv/bin/python -m unittest -v test_rolling_restart
+Z0LIVE_DESKTOP=$PWD/../desktop env -u PYTHONPATH .venv/bin/python -m unittest -v test_openai_login test_rolling_restart
 ```
 
-The probe runs the deployer, proxy, and both adapters on temporary loopback ports. Two synthetic WebRTC calls use a local fixture for authentication and provider signaling. It checks that the first call still carries media while draining, the second call goes to the new slot, and the old adapter exits after the first call hangs up. It does not exercise launchd or hosted model readiness.
+The tests run the deployer, proxy, and both adapters on temporary loopback ports. They verify that a missing login keeps the old slot active, and that a successful cutover keeps the first synthetic WebRTC call connected while sending new calls to the new slot. They do not exercise launchd, real credentials, or hosted model readiness.
 
 ### Level 2 design: keep media stable and reload the brain
 
@@ -161,8 +179,8 @@ The first real answer is spoken; a later tier, and Hermes's own answer, speak on
 Lanes reply SKIP for phone, screen, file or action requests, which leaves those to Hermes.
 
 `lane_server.py` (LaunchAgent `com.zer0.z0live.lanes`, 127.0.0.1:8646) makes plain model calls through the
-poteto profile's logins: the Claude subscription, and a separate Hermes Codex login for GPT
-(`HERMES_HOME=~/.hermes/profiles/poteto hermes auth add openai-codex`). Don't adopt `~/.codex`: GPT-Live uses
+primary profile's logins: the Claude subscription, and a separate Hermes Codex login for GPT
+(`HERMES_HOME=~/.hermes/profiles/<profile> hermes auth add openai-codex`). Don't adopt `~/.codex`: GPT-Live uses
 that token family, and sharing it logs one of them out. Change the models per call without a restart by
 writing `~/.config/z0live/tiers.json` in the shape of `tiers.TIERS`. `Z0LIVE_TIERS=off` in the voice plist
 restores the older instant/Fable/relay lanes.
@@ -208,10 +226,41 @@ the rolling-restart slots are installed (it runs `install.sh` only if they are n
 and checks one local answer through the lane server. If that check fails, it restores the old tiers file.
 `deploy/macos/apply-when-idle.sh --check` only reports open calls: exit 0 when idle, 3 when a call is open.
 
+## Hearing lane results away from the TV
+
+The voice adapter uses the TV server's `/api/needs` presence verdict, which includes
+TV app heartbeat age. Missing or stale presence defaults to spoken results. Saying
+you're away from the TV, that it's off, or asking to hear results keeps that mode on
+for the rest of the call, even if a fresh heartbeat arrives.
+
+“Just tell me the results” reads the existing results for the current call, without
+starting another lane or chat run. Results from older requests start with “On your
+earlier request”; the adapter reads up to two of those per caller turn and keeps the
+rest for later. The `lanes.readback` and `lanes.card_earlier_spoken` trace events list
+the card IDs handed to the voice.
+
 ## Two voices on one call
 
 When the primary is GPT-Live, choose a guest in `~/.config/z0live/voices.json`. The adapter reads it at the start
 of each call. Changing it does not restart or affect an open call.
+
+`{"guest":"grok"}` keeps the regular Grok guest. To make Grok the intent manager and GPT-Live the chief of staff:
+
+```json
+{"guest": {"engine": "grok", "role": "intent-manager"}}
+```
+
+The intent manager can recommend or redirect priorities, not authorize actions as the caller. The optional
+`guest.template` path loads a short, explicitly selected text brief into Grok's instructions; only point it at
+material approved for the Grok provider. The adapter does not read or send a whole repo automatically.
+
+Both voices receive the same bounded call snapshot (opening brief, recent turns, current live facts and request
+ledger) at startup, at periodic recap refreshes, and when GPT-Live's session is renewed. Grok's instructions take
+the latest snapshot in place of the previous one. Silent notes carry the voices' replies, and GPT-Live is told
+whether Grok's audio actually made it onto the call output. Check `guest.context`, `guest.done` and `guest.played`
+in the call trace; a transcript alone does not prove audio played.
+
+For a GPT-Live guest instead:
 
 ```json
 {"guest": {"engine": "gpt-live", "profile": "tek", "name": "tek", "voice": "ember"}}
@@ -257,6 +306,17 @@ Set `voices.json` `profile` to the same name; the adapter reads `~/.config/z0liv
 per call. It never falls back to the primary's chat if its host is unavailable. If you change the host's
 `--port`, match it with `Z0LIVE_GUEST_HOST_PORT` in the voice adapter.
 
+**Adding a guest by voice, for one call** (`voice-adapter/guest_join.py`): with `voices.json` at `{}`, say
+"add Tek to the call" (also "bring PC in" or "get Tek on the call"). the owner's turn and the voice's delegation of it both
+run the same join, at most once in 20 s. Hermes says only "One sec.", the guest's session starts, and the guest
+answers in its own voice: "Hi, Tek here." Tek speaks as `ember`, PC as `cove`, and Hermes stays on
+`sol`. "Remove Tek from the call" (or "Tek, you can go") ends the guest. Hermes says "Tek is off the call
+now." and drops anything Tek had not said yet. `voices.json` is never written. A profile can join only when
+it has `guest-hosts/<profile>.key` and a host port: `Z0LIVE_JOIN_HOSTS` (JSON `{name: port}`), else
+`~/.config/z0live/join-hosts.json`, else tek on `Z0LIVE_GUEST_HOST_PORT` (18644) plus `ask_bot.hosts()` (pc 18645).
+Only one guest can be on a call. Real-session check: `.venv/bin/python live_join_probe.py OUT [tek|pc]` (writes
+report.json and phone.wav).
+
 `{"guest": "grok"}` still selects Grok (requires `hermes auth add xai-oauth`; no guest Hermes tools).
 `{"guest": ""}` disables the guest. `Z0LIVE_VOICES_FILE` selects an alternate file for a probe without touching
 live config. `Z0LIVE_GUEST=off` disables the guest for that adapter process.
@@ -290,6 +350,34 @@ by its one final message. The adapter does not resubmit a failed turn because He
 already have acted. The API-only host on 8644 serves the core's lanes, not call hand-offs: a
 per-call API conversation ran hand-offs one at a time with no one to approve tools (11-20 night).
 
+### One chat per project group (`topic_sessions.py`)
+
+A background agent is a new `bg_*` session every time: 86 of them on 11-28, most of them cold
+repeats of the same few projects. Now each hand-off is sorted into a project group first (z0live
+calls, Grok and xAI, TV dashboard, Dash and S Pen, Meetings, Phones and cameras, GPU workstation, Tokens and
+routing, Hermes, else `general`). It then runs as a turn of that group's chat, titled
+`z0live · <group>`. The chat is found by exact title (`session.list {title}`, which follows a compacted
+chat to its newest part) or created once with the group's repo as its folder. Follow-ups see the
+group's earlier turns, and the chat shows in the app under its project. A request with no project
+word stays in the call's last group for 5 minutes (`Z0LIVE_TOPIC_STICKY_SECONDS`).
+
+A new group chat's first turn gets the anchored chat's memory. Its first turn on each call gets the
+call brief. Later turns get only the call's last few lines and the ledger. A turn that lands while
+the group chat is busy is queued behind the running turn (`queued: true`); it never steers into it.
+Past `Z0LIVE_TOPIC_DEPTH` (2) requests in one group, or when the dashboard refuses before the submit,
+the request runs beside the chat as a background agent, as it did before. Traces:
+`delegation.topic` (group, why, chat, created, status), `delegation.topic_overflow` and
+`delegation.topic_refused`. Groups can be replaced with `~/.config/z0live/topic-groups.json`.
+`Z0LIVE_TOPIC_SESSIONS=0` turns the whole feature off.
+
+The guest leg and `ask @bot` key their API-server session by group and day
+(`z0live-guest-<group>-<YYYYMMDD>`, `z0live-ask-<caller>-<group>-<YYYYMMDD>`), not by call. If that
+session answers 409 (busy), the request falls back to the call's own session.
+
+Check it with `voice-adapter/topic_replay.py <day>`, which counts sessions before and after from the
+day's traces and `state.db`, and with `voice-adapter/live_topic_probe.py`, which runs two turns on
+the real dashboard in a probe group chat and then archives it.
+
 `HERMES_VOICE_MAX_CALL_SECONDS` defaults to 14400. Each GPT-Live leg uses its own advertised expiry.
 The adapter prepares a silent replacement and swaps it in at a quiet boundary if time allows.
 The new primary gets the original call brief and a bounded recap. Tek gets its guest persona and a
@@ -317,9 +405,11 @@ Hermes runtime and hands the adapter a client secret that expires in minutes; th
 
 ## Verify
 
+Run these checks on the Mac where the proxy is bound to loopback.
+
 ```sh
-curl -s -o /dev/null -w '%{http_code}\n' http://100.100.77.46:9165/api/status          # 200 (dashboard via proxy)
-curl -s http://100.100.77.46:9165/api/audio/voice-live/status                          # 401 without a Hermes login
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9165/api/status          # 200 (dashboard via proxy)
+curl -s http://127.0.0.1:9165/api/audio/voice-live/status                          # 401 without a Hermes login
 cd voice-adapter && PATH=$PWD/.venv/bin:$PATH PROBE_ASK="What's the capital of Australia?" \
   env -u PYTHONPATH .venv/bin/python context_probe.py /dev/stdin <<< '[]'
 ```

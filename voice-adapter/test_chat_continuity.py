@@ -2,6 +2,7 @@ import asyncio
 import json
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -88,7 +89,7 @@ class AskChat(unittest.IsolatedAsyncioTestCase):
         cc.WS = f"ws://127.0.0.1:{port}/api/ws"
         try:
             async with ClientSession() as http:
-                text = await asyncio.wait_for(cc.ask_chat(http, "tok", "clean", "gui1c", "is it up?", 10,
+                text = await asyncio.wait_for(cc.ask_chat(http, "tok", "main", "gui1c", "is it up?", 10,
                                                                 only_if_idle=only_if_idle), 10)
         finally:
             await runner.cleanup()
@@ -99,8 +100,8 @@ class AskChat(unittest.IsolatedAsyncioTestCase):
                                                  ("message.complete", "live1", " done ")])
         self.assertEqual(text, "done")
         self.assertEqual(seen[0], ("token", "tok"))
-        self.assertEqual((seen[1][1]["session_id"], seen[1][1]["profile"]), ("gui1c", "clean"))
-        self.assertEqual(seen[2], ("prompt.submit", {"session_id": "live1", "text": "is it up?", "profile": "clean"}))
+        self.assertEqual((seen[1][1]["session_id"], seen[1][1]["profile"]), ("gui1c", "main"))
+        self.assertEqual(seen[2], ("prompt.submit", {"session_id": "live1", "text": "is it up?", "profile": "main"}))
 
     async def test_a_request_that_joins_the_running_turn_has_no_answer_of_its_own(self):
         # The running turn's message.complete belongs to the request that started it (11-20: one final x 11).
@@ -115,7 +116,7 @@ class AskChat(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(text, "my answer")
 
     async def test_only_if_idle_never_submits_into_a_running_chat(self):
-        # 114034: the chat's own turn ran (Kevin typed in it); the submit folded the call's request into it.
+        # 114034: the chat's own turn ran (the owner typed in it); the submit folded the call's request into it.
         with self.assertRaises(cc.ChatBusy):
             await self.ask("steered", [], running=True, only_if_idle=True)
         self.assertNotIn("prompt.submit", [m for m, _ in self.seen], "a busy chat got the prompt anyway")
@@ -211,7 +212,7 @@ def store_1128(path):
 
 class AnchorChat(unittest.TestCase):
     """11-28 101517: the call anchored to the newest-STARTED chat, a 22-message side chat, so delegation.memory was
-    170 chars instead of ~40k. The anchor is now the chat Kevin typed in most recently in the last 6 h, weighted by
+    170 chars instead of ~40k. The anchor is now the chat the owner typed in most recently in the last 6 h, weighted by
     size, unless a pin file names one."""
 
     def setUp(self):
@@ -229,14 +230,14 @@ class AnchorChat(unittest.TestCase):
         self.assertEqual(self.anchor(), ("20261125_092939_953e1b", "recent_user"))
 
     def test_a_small_chat_wins_once_the_big_one_has_been_quiet_long_enough(self):
-        with sqlite3.connect(self.db) as db:  # Kevin moved on: 3 h in the side chat, nothing in the big ones
+        with sqlite3.connect(self.db) as db:  # the owner moved on: 3 h in the side chat, nothing in the big ones
             db.execute("UPDATE messages SET timestamp=timestamp-3*3600 WHERE session_id!='20261128_101420_6ca786'")
         self.assertEqual(self.anchor()[0], "20261128_101420_6ca786")
 
-    def test_only_kevins_messages_in_the_last_6_hours_count(self):
+    def test_only_owner_messages_in_the_last_6_hours_count(self):
         with sqlite3.connect(self.db) as db:
             db.execute("UPDATE messages SET timestamp=timestamp-7*3600 WHERE session_id='20261125_092939_953e1b' "
-                       "AND role='user'")  # its newer assistant row does not make it Kevin's recent chat
+                       "AND role='user'")  # its newer assistant row does not make it the owner's recent chat
         self.assertEqual(self.anchor()[0], "20261125_080323_7b9fc7")
 
     def test_never_z0lives_own_runs_subagents_or_side_runs(self):
@@ -264,7 +265,7 @@ class AnchorChat(unittest.TestCase):
 
 
 class ChatMemory(unittest.TestCase):
-    """11-27 13:00: Kevin found the call "dumb, 0 context on any of our work". Since f62dc9a every request runs as a
+    """Regression: a call had almost no context because each request ran as a
     background agent, which does not see the chat; it got only the chat's last ~6,000 characters (two status replies).
     The chat's newest compaction summary holds the whole project state, so the agent gets it plus the turns since."""
 
@@ -286,8 +287,8 @@ class ChatMemory(unittest.TestCase):
                     ("c", "tool", '{"diff": "+ (\\"[CONTEXT COMPACTION] fake summary in a patch\\")"}'),
                     ("c", "assistant", "I quoted [CONTEXT COMPACTION] in a reply, still not a summary"),
                     ("c", "assistant", ""),
-                    ("c", "user", "lets add sol lanes"),
-                    ("c", "assistant", "Done: 10 sol lanes."),
+                    ("c", "user", "add a review lane"),
+                    ("c", "assistant", "Done: one review lane."),
                     ("c", "user", "[IMPORTANT: Background process proc_x completed]"),
                     ("other", "user", "an ask from another chat")]
             db.executemany("INSERT INTO messages(session_id, role, content) VALUES (?,?,?)", rows)
@@ -297,16 +298,17 @@ class ChatMemory(unittest.TestCase):
         self.assertIn("z0live voice calls with lanes", text)
         self.assertNotIn("old summary", text)
         self.assertNotIn("fake summary in a patch", text)
-        self.assertTrue(text.startswith("Summary of this chat so far (the project state):\n## Goal\n"))
+        self.assertTrue(text.startswith(cc.HISTORY_NOTE))
+        self.assertIn("Summary of this chat so far (written earlier; may be out of date):\n## Goal\n", text)
         self.assertNotIn("Do NOT answer", text)
         self.assertNotIn("do not call tools", text)
         self.assertNotIn("middle ask", text)
         self.assertNotIn("huge tool dump", text)
         self.assertNotIn("Background process", text)
         self.assertNotIn("another chat", text)
-        self.assertLess(text.index("z0live voice calls"), text.index("lets add sol lanes"))
-        self.assertIn("Kevin: lets add sol lanes", text)
-        self.assertIn("Assistant: Done: 10 sol lanes.", text)
+        self.assertLess(text.index("z0live voice calls"), text.index("add a review lane"))
+        self.assertIn("User: add a review lane", text)
+        self.assertIn("Assistant: Done: one review lane.", text)
 
     def test_caps_keep_the_newest_turns(self):
         with sqlite3.connect(self.db) as db:
@@ -320,9 +322,33 @@ class ChatMemory(unittest.TestCase):
     def test_no_summary_still_gives_recent_turns_and_bad_input_is_empty(self):
         with sqlite3.connect(self.db) as db:
             db.execute("DELETE FROM messages WHERE content LIKE '%CONTEXT COMPACTION%'")
-        self.assertIn("lets add sol lanes", cc.chat_memory("", "c", self.db))
+        self.assertIn("add a review lane", cc.chat_memory("", "c", self.db))
         self.assertEqual(cc.chat_memory("", "", self.db), "")
         self.assertEqual(cc.chat_memory("", "c", Path(self.dir.name) / "missing.db"), "")
+
+
+class LiveNotStaleTests(unittest.TestCase):
+    """11-28 13:55: the call repeated a morning setup note ("the former host did the TV installs") as if it were current; the TV
+    had been pointed at the Studio since. Memory must say it is history, carry clock times, and tell the reader to
+    check device facts live."""
+
+    def test_turns_carry_clock_times_and_the_history_rule_comes_first(self):
+        with tempfile.TemporaryDirectory() as d:
+            db_path = Path(d) / "state.db"
+            morning = time.mktime((2026, 11, 28, 9, 5, 0, 0, 0, -1))
+            now = time.mktime((2026, 11, 28, 13, 50, 0, 0, 0, -1))
+            with sqlite3.connect(db_path) as db:
+                db.executescript("CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, "
+                                 "content TEXT, timestamp REAL);")
+                db.executemany("INSERT INTO messages(session_id, role, content, timestamp) VALUES (?,?,?,?)",
+                               [("c", "assistant", "the former host did the TV install with sdb", morning),
+                                ("c", "user", "the TV now points at the Studio", now)])
+            text = cc.chat_memory("", "c", db_path)
+        self.assertTrue(text.startswith(cc.HISTORY_NOTE))
+        self.assertIn("check it live with a tool now", text)
+        self.assertIn("[09:05] Assistant: the former host did the TV install with sdb", text)
+        self.assertIn("[13:50] User: the TV now points at the Studio", text)
+        self.assertLess(text.index("[09:05]"), text.index("[13:50]"))
 
 
 if __name__ == "__main__":

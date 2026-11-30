@@ -49,8 +49,8 @@ class PhraseTests(unittest.TestCase):
     def test_mask_and_prompt_never_carry_the_phrase(self):
         self.assertNotIn("harbor", va.mask("Blue harbor lantern", PHRASE))
         self.assertNotIn("green", va.mask("green mountain river", PHRASE))
-        line = va.spoken_prompt({"command": "rm -r /Users/kvn/workspace/repos/x", "description": "recursive delete"}, "tek")
-        self.assertIn("rm -r /Users/kvn/workspace/repos/x", line)
+        line = va.spoken_prompt({"command": "rm -r /home/example/projects/x", "description": "recursive delete"}, "tek")
+        self.assertIn("rm -r /home/example/projects/x", line)
         self.assertIn("recursive delete", line)
         self.assertIn("pass-phrase", line)
 
@@ -159,7 +159,7 @@ class RunsClientTests(unittest.TestCase):
 
 
 class CallTests(unittest.IsolatedAsyncioTestCase):
-    """The call speaks the pending command, takes Kevin's next words as the answer, and keeps the phrase out of the
+    """The call speaks the pending command, takes the owner's next words as the answer, and keeps the phrase out of the
     trace, the lanes and new Hermes runs."""
 
     async def asyncSetUp(self):
@@ -207,7 +207,7 @@ class CallTests(unittest.IsolatedAsyncioTestCase):
 
         def fake_ask(profile, message, **kw):
             kw["on_approval"](self.client, "run_1", {"event": "approval.request", "request_id": "req_1",
-                                                     "command": "rm -r /Users/kvn/workspace/repos/probe",
+                                                     "command": "rm -r /home/example/projects/probe",
                                                      "description": "recursive delete"})
             asyncio.run_coroutine_threadsafe(released.wait(), loop).result(5)
             return {"ok": True, "say": "pc says: done."}
@@ -225,7 +225,7 @@ class CallTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pending_command_is_spoken_and_the_phrase_approves_once(self):
         await self.raise_prompt()
-        self.assertIn("Approval needed. pc wants to run rm -r /Users/kvn/workspace/repos/probe", self.spoken())
+        self.assertIn("Approval needed. pc wants to run rm -r /home/example/projects/probe", self.spoken())
         self.user_says("Blue harbor, lantern.")
         await self.settle()
         self.assertEqual(self.responded, [("run_1", "req_1", "once")])

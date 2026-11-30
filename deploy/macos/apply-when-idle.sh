@@ -55,12 +55,12 @@ wait_idle
 # 1. Rolling restart.
 if [ -f "$ROUTE" ] && [ -f "$AGENTS/com.zer0.z0live.voice-next.plist" ]; then
   active=$(sed -n 's/.*"active": *\([0-9]*\).*/\1/p' "$ROUTE")
-  curl -sf -m3 "http://127.0.0.1:$active/_z0live/ready" >/dev/null \
-    && say "rolling restart already installed (active slot $active ready)" \
-    || { say "FAILED: active slot $active not ready; not touching Gemma"; exit 1; }
+  curl -sf -m3 "http://127.0.0.1:$active/health" >/dev/null \
+    && say "rolling restart already installed (active slot $active serving)" \
+    || { say "FAILED: active slot $active not serving; not touching Gemma"; exit 1; }
 else
   say "installing rolling restart (install.sh)"
-  Z0LIVE_PRIMARY_HOST_PROFILE=poteto "$REPO/deploy/macos/install.sh" >> "$LOG" 2>&1 || { say "FAILED: install.sh exited $?"; exit 1; }
+  Z0LIVE_PRIMARY_HOST_PROFILE="${Z0LIVE_PRIMARY_HOST_PROFILE:?export the named primary Hermes profile}" "$REPO/deploy/macos/install.sh" >> "$LOG" 2>&1 || { say "FAILED: install.sh exited $?"; exit 1; }
 fi
 
 # 2. Gemma model server (a new job; nothing on a call uses it yet).

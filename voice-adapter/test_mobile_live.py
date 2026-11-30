@@ -139,7 +139,7 @@ class HostDelegationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('It is 72 degrees.', sent[0][0]['content'][0]['text'])
         await call.close('test')
 
-    async def test_lane_answer_is_spoken_first_and_hermes_only_if_it_changes_it(self):
+    async def test_relay_answer_cannot_override_the_hermes_answer(self):
         if live.LaneRelay is None:
             self.skipTest("z0live checkout without mobile_relay (set Z0LIVE_DESKTOP)")
 
@@ -152,18 +152,17 @@ class HostDelegationTests(unittest.IsolatedAsyncioTestCase):
             async def close(self):
                 pass
 
-        for hermes, sends in (("The capital of Australia is Canberra.", 1), ("It is Sydney, actually.", 2)):
+        for hermes in ("Canberra is the capital of Australia.", "The capital city is Canberra."):
             call = live.Call(live.Manager(None), profile='')
             call.relay = Relay()
             call.protocol.seen.append('d1')
             sent = []
             call.send = lambda event, to_provider=False: sent.append((event, to_provider))
-            with patch.object(live, 'run_hermes', return_value=hermes):
+            with patch.object(live, 'TIERS_ON', False), patch.object(live, 'run_hermes', return_value=hermes):
                 await call.host_delegate('d1', 'what is the capital of australia')
-            self.assertEqual(len(sent), sends, hermes)
-            self.assertIn('Canberra.', sent[0][0]['content'][0]['text'])
+            self.assertEqual(len(sent), 1, hermes)
+            self.assertIn(hermes, sent[0][0]['content'][0]['text'])
             self.assertEqual(sent[0][0]['delegation_item_id'], 'd1')
-            self.assertEqual(call.counts['lane_answer_spoken'], 1)
             call.relay = None
             await call.close('test')
 
@@ -210,7 +209,7 @@ class SpeakFirstGateTests(unittest.IsolatedAsyncioTestCase):
             await live.AudioBridge(Source(0), call, "input").recv()
             self.assertEqual(peak(await voice.recv()), 0)  # phone silence does not open it
             await live.AudioBridge(Source(5000), call, "input").recv()
-            self.assertGreater(peak(await voice.recv()), 0)  # Kevin spoke: the voice is heard from now on
+            self.assertGreater(peak(await voice.recv()), 0)  # the owner spoke: the voice is heard from now on
             call.message(said, True)
             self.assertTrue(any("output_transcript" in str(m.get("type")) for m in call.to_mobile))
         finally:
@@ -236,31 +235,31 @@ class VoiceSessionContinuityTests(unittest.TestCase):
     def test_second_turn_resumes_first_session(self):
         calls, run = self.fake([(0, 'ok\nsession_id: s1'), (0, 'yes\nsession_id: s1')])
         with patch.object(live.subprocess, 'run', side_effect=run):
-            self.assertEqual(live.run_hermes('remember X', 'clean'), 'ok')
-            self.assertEqual(live.run_hermes('yes', 'clean'), 'yes')
+            self.assertEqual(live.run_hermes('remember X', 'main'), 'ok')
+            self.assertEqual(live.run_hermes('yes', 'main'), 'yes')
         self.assertNotIn('--resume', calls[0])
         self.assertEqual(calls[1][-2:], ['--resume', 's1'])
         self.assertEqual(calls[0][calls[0].index('--source') + 1], 'oneshot')  # no --source -> invalid_params
 
     def test_idle_session_starts_fresh(self):
-        live.VOICE_SESSIONS['clean'] = ('old', live.time.monotonic() - live.VOICE_SESSION_IDLE_SECONDS - 1)
+        live.VOICE_SESSIONS['main'] = ('old', live.time.monotonic() - live.VOICE_SESSION_IDLE_SECONDS - 1)
         calls, run = self.fake([(0, 'hi\nsession_id: s2')])
         with patch.object(live.subprocess, 'run', side_effect=run):
-            live.run_hermes('hello', 'clean')
+            live.run_hermes('hello', 'main')
         self.assertNotIn('--resume', calls[0])
-        self.assertEqual(live.VOICE_SESSIONS['clean'][0], 's2')
+        self.assertEqual(live.VOICE_SESSIONS['main'][0], 's2')
 
     def test_failed_resume_does_not_repeat_a_possibly_executed_request(self):
-        live.VOICE_SESSIONS['clean'] = ('old', live.time.monotonic())
+        live.VOICE_SESSIONS['main'] = ('old', live.time.monotonic())
         calls, run = self.fake([(1, '')])
         with patch.object(live.subprocess, 'run', side_effect=run), self.assertRaises(RuntimeError):
-            live.run_hermes('run this once', 'clean')
+            live.run_hermes('run this once', 'main')
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][-2:], ['--resume', 'old'])
 
 
 class ConcurrentHostTurnTests(unittest.IsolatedAsyncioTestCase):
-    """Take 7 of the 11-22 film call: Kevin's long-run ask never reached Hermes during the call. It waited behind the
+    """Take 7 of the 11-22 film call: The owner's long-run ask never reached Hermes during the call. It waited behind the
     call's running request (one turn at a time per call), while the voice said "Got it, I'll handle that"."""
 
     def setUp(self):
@@ -276,7 +275,7 @@ class ConcurrentHostTurnTests(unittest.IsolatedAsyncioTestCase):
         return type('P', (), {'returncode': 0, 'stdout': f'answer {n}', 'stderr': f'session_id: s{n}'})()
 
     async def call(self):
-        call = live.Call(live.Manager(None), profile='clean')
+        call = live.Call(live.Manager(None), profile='main')
         sent = []
         call.send = lambda event, to_provider=False, **kw: sent.append(event)
         self.addAsyncCleanup(call.close, 'test')
@@ -301,7 +300,7 @@ class ConcurrentHostTurnTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any('answer 2' in str(e) for e in sent))
             self.release.set()
             await asyncio.wait_for(first, 5)
-        self.assertEqual(live.VOICE_SESSIONS['clean'][0], 's1', "the voice session stays the first request's")
+        self.assertEqual(live.VOICE_SESSIONS['main'][0], 's1', "the voice session stays the first request's")
 
     async def test_past_the_bound_a_request_is_queued_and_the_voice_says_so(self):
         call, sent = await self.call()
@@ -413,7 +412,7 @@ class NoLinkedChatTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CrossBriefTests(unittest.IsolatedAsyncioTestCase):
-    """11-28 F4: the call opens with a short brief of Kevin's other threads (call_brief.cross_thread); background
+    """The call opens with a short brief of the owner's other threads (call_brief.cross_thread); background
     agents get it too. A slow store never holds the call up."""
 
     async def test_the_brief_reaches_background_agents_and_a_slow_store_is_skipped(self):
@@ -431,7 +430,7 @@ class CrossBriefTests(unittest.IsolatedAsyncioTestCase):
         call.trace = Recorder()
         loop = asyncio.get_running_loop()
         call.cross_lookup = loop.create_future()
-        call.cross_lookup.set_result("Across Kevin's threads (read-only snapshot taken at call start):\nCards running: x")
+        call.cross_lookup.set_result("Across the owner's threads (read-only snapshot taken at call start):\nCards running: x")
         call.cross_brief = await call.read_cross_brief()
         self.assertIn("Cards running: x", call.host_context(None, ledger=False))
         self.assertIn(("call.cross_brief", {"chars": len(call.cross_brief)}), traced)
@@ -605,8 +604,8 @@ class BoundedHostQueueTests(unittest.IsolatedAsyncioTestCase):
             jobs = await self.start(call, running + ["w1"])
             await asyncio.sleep(0.8)
             self.assertFalse(any(live.status_line(s) for s in self.said("w1")), "the receipt claims a queued run works")
-            self.assertTrue(any(live.status_line(s) for d in running for s in self.said(d)),
-                            "a running request keeps its receipt")
+            self.assertFalse(any(live.status_line(s) for d in running for s in self.said(d)),
+                             "a running request without a finding also gives no stock receipt")
             for did in running + ["w1"]:
                 self.release(did)
             await asyncio.wait_for(asyncio.gather(*jobs.values()), 5)
@@ -721,7 +720,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await manager.close()
 
-    async def test_renewal_replays_brief_and_recap_without_renegotiating_phone(self):
+    async def test_start_and_renewal_keep_brief_off_wire_and_phone_connected(self):
         phone = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         self.peers.append(phone)
         phone.addTrack(AudioStreamTrack())
@@ -739,6 +738,15 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
             while dc.readyState != 'open' or not self.provider_channels:
                 await asyncio.sleep(.01)
             old = self.provider_channels[0]
+            opening = await self.received.get()
+            self.assertEqual(opening['type'], 'session.context.append')
+            opened = ''.join(c['text'] for c in opening['content'])
+            self.assertIn('Delegate lookups', opened)
+            self.assertIn('approvals', opened)
+            self.assertLessEqual(len(opened.encode()), 500)
+            await asyncio.sleep(.1)  # let the initial environment watch and provider channel drain
+            self.assertTrue(self.received.empty(), 'startup must not send the environment or full brief')
+            self.assertIn('The call brief fixture is purple', call.host_context())
             old.send(json.dumps({'type': 'turn.done', 'turn': {'role': 'user', 'transcript': 'Remember violet'}}))
             while (await incoming.get()).get('delta') != 'Remember violet':
                 pass
@@ -753,8 +761,10 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 context += ' '.join(c.get('text', '') for c in event.get('content', []))
             self.assertEqual(new.readyState, 'open')
             self.assertIn('Remember violet', context)
-            self.assertIn('The call brief fixture is purple', context)
-            self.assertIn('Continuing the same call', context)
+            self.assertNotIn('The call brief fixture is purple', context)
+            self.assertIn('silent recap', context)
+            self.assertEqual(context.count('You are Hermes'), 1)
+            self.assertLessEqual(len(context.encode()), 1030)
             self.assertEqual(phone.connectionState, 'connected')
             self.assertEqual(dc.readyState, 'open')
             self.assertFalse(call.closed)
@@ -843,7 +853,8 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 pass
             dc.send(json.dumps({'type': 'session.commentary.append', 'delegation_id': 'd1', 'content': 'Fixture passed'}))
             event = await self.received.get()
-            while event['type'] == 'session.context.append':  # the call brief arrives first (11-16)
+            # the call brief arrives first (11-16), and a live-environment refresh may (session.update + its note)
+            while event['type'] in ('session.context.append', 'session.update'):
                 event = await self.received.get()
             self.assertEqual(event['type'], 'delegation.context.append')
             self.assertEqual(event['channel'], 'speakable')
@@ -862,7 +873,8 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         context = [row for row in map(json.loads, trace.read_text().splitlines()) if row['ev'] == 'context.sent']
         setup, = [row for row in context if row['type'] == 'signaling.session']
         self.assertEqual(setup['turn_id'], 0)
-        self.assertEqual(setup['instructions_sha256'], hashlib.sha256(live.PERSONA.encode()).hexdigest())
+        self.assertEqual(setup['instructions_sha256'], hashlib.sha256(live.GPT_OPENING.encode()).hexdigest())
+        self.assertLessEqual(setup['instructions_bytes'], 500)
         self.assertTrue(any(row['type'] == 'session.context.append' and row['turn_id'] == 0 for row in context))
         reply, = [row for row in context if row.get('did') == 'd1']
         self.assertEqual(reply['turn_id'], 1)
@@ -896,7 +908,7 @@ class OneFastLaneTests(unittest.IsolatedAsyncioTestCase):
             flags.append(own_lane)
             live.time.sleep(driver_s)
             return answer
-        call = live.Call(live.Manager(None), profile='clean')
+        call = live.Call(live.Manager(None), profile='main')
         call.relay = relay
         call.protocol.seen.append('d1')
         call.send = lambda event, to_provider=False: event.get('content') and sent.append(
@@ -908,11 +920,11 @@ class OneFastLaneTests(unittest.IsolatedAsyncioTestCase):
         await call.close('test')
         return call, flags, sent, live.time.monotonic() - began
 
-    async def test_gather_answer_is_framed_and_spoken_while_the_driver_runs(self):
+    async def test_gather_answer_does_not_race_the_driver(self):
         relay = self.Relay("You're on a detached HEAD at 2dd8589.", 0.1, source="gather")
         call, flags, sent, took = await self.delegate(relay, 0.6)
         self.assertEqual(flags, [True])  # FAST_LANE_OFF: the profile plugin starts no second lane
-        self.assertEqual(sent[0], "You're on a detached HEAD at 2dd8589.")  # no plumbing framing (11-16)
+        self.assertEqual(len(sent), 1)
         self.assertIn('detached HEAD (2dd8589)', sent[-1])
         self.assertLess(took, 1.2)  # the lane wait never runs before the driver (it used to add up to 9.5 s)
 
@@ -931,11 +943,11 @@ class OneFastLaneTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sent), 1)
         self.assertIn('detached HEAD', sent[0])
 
-    async def test_smol_answer_is_plain_and_driver_only_if_it_adds(self):
+    async def test_smol_answer_does_not_preempt_the_driver(self):
         relay = self.Relay("Canberra.", 0.05)
         call, _, sent, _ = await self.delegate(relay, 0.2, answer="The capital of Australia is Canberra.")
-        self.assertEqual(sent, ["Canberra."])
-        self.assertEqual(call.counts['host_delegation_covered'], 1)
+        self.assertEqual(sent, ["The capital of Australia is Canberra."])
+        self.assertEqual(call.counts['host_delegation_covered'], 0)
 
     async def test_lane_layout_line_is_answered_without_the_driver(self):
         relay = self.Relay(None, 0)
@@ -963,8 +975,8 @@ class OneFastLaneTests(unittest.IsolatedAsyncioTestCase):
             seen.append(kw.get('env'))
             return type('P', (), {'returncode': 0, 'stdout': 'ok', 'stderr': 'session_id: s'})()
         with patch.object(live.subprocess, 'run', side_effect=run):
-            live._hermes_once('q', 'clean', '', True)
-            live._hermes_once('q', 'clean', '', False)
+            live._hermes_once('q', 'main', '', True)
+            live._hermes_once('q', 'main', '', False)
         self.assertEqual(seen[0]['FAST_LANE_OFF'], '1')
         self.assertIsNone(seen[1])
 

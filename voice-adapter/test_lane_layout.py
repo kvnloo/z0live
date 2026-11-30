@@ -78,7 +78,7 @@ class ValidateTests(Tmp):
         self.assertIn("haiku, sonnet, opus, sol", str(e.exception))
 
     def test_every_family_runs_its_newest_version(self):
-        # Kevin, 11-27: "just use the latest version for every role". Versioned names mean the family.
+        # The owner, 11-27: "just use the latest version for every role". Versioned names mean the family.
         for word, fam in (("terra", "terra"), ("gpt-6.1-terra", "terra"), ("6.1 sol", "sol"), ("astra", "astra"),
                           ("luna", "luna")):
             with self.subTest(word=word):
@@ -252,9 +252,11 @@ class RouterLaneTests(unittest.IsolatedAsyncioTestCase):
                 seen["url"], seen["body"] = url, json
                 return Resp()
 
-        out = await tiers.ask(Http(), L.MODELS["sr"]["binding"], "sys", "capital of canada?", 4)
+        url = "http://router.example.invalid/v1"
+        with unittest.mock.patch.object(L, "SR_URL", url):
+            out = await tiers.ask(Http(), dict(L.MODELS["sr"]["binding"], base_url=url), "sys", "capital of canada?", 4)
         self.assertEqual(out["text"], "Ottawa is the capital.")
-        self.assertEqual(seen["url"], L.SR_URL + "/chat/completions")
+        self.assertEqual(seen["url"], url + "/chat/completions")
         self.assertEqual(seen["body"]["model"], "vllm-sr/turbo")
         with self.assertRaises(RuntimeError):
             await tiers.ask(Http(), {"provider": "custom", "model": "x", "base_url": "http://evil/v1"}, "", "", 4)
@@ -284,7 +286,7 @@ class VoiceCommandTests(Tmp, unittest.IsolatedAsyncioTestCase):
             took = time.monotonic() - began
         self.assertLess(took, 0.5)
         self.assertEqual(L.current()[0]["research"]["opus"], 4)
-        self.assertIn("Added 2 Opus 5.5 to the worker lanes", self.spoken())
+        self.assertIn("worker pool now has four Opus", self.spoken())
         await self.call.host_delegate("d2", "add two opus lanes to the call")
         self.assertEqual(L.current()[0]["voice"]["slow"], {"opus": 3, "sol": 1})
 
@@ -321,7 +323,7 @@ class VoiceCommandTests(Tmp, unittest.IsolatedAsyncioTestCase):
 
         self.call.relay = Relay()
         with patch.object(live, "TIERS_ON", True), patch.object(live, "run_hermes", return_value="Done.") as hermes, \
-                patch.object(self.call, "tier_lanes", side_effect=lambda *a: asyncio.sleep(0)):
+                patch.object(self.call, "tier_lanes", return_value=None):
             try:
                 await self.call.host_delegate("d1", "gimme 2 fast lanes, 2 small, 2 large, one council")
             finally:

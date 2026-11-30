@@ -1,7 +1,7 @@
 # Passthru: z0 joins your other call
 
 Say **"z0, join my meeting"** (or "merge the calls") on a z0 call. A browser on the Studio joins that
-meeting as **z0 (Kevin's assistant)**, using the service's own, unmodified web app. Everyone in the meeting
+meeting as **z0 (assistant)**, using the service's own, unmodified web app. Everyone in the meeting
 hears z0 and z0 can share a screen. z0 does not hear the meeting itself (see below). There is no z0 server to run and no app to fork.
 
 | Say | What happens |
@@ -12,14 +12,14 @@ hears z0 and z0 can share a screen. z0 does not hear the meeting itself (see bel
 | "stop sharing", "z0, leave the meeting" | |
 | "talk freely" / "just listen" / "only speak when someone says my name" | floor policy (default: addressed) |
 
-Every command needs Kevin's own phone leg (it was loud and unmuted for that turn) and then an explicit
+Every command needs the owner's own phone leg (it was loud and unmuted for that turn) and then an explicit
 **"confirm"** on the phone within 20 s, while the meeting is quiet. Anything else cancels it. "Just listen"
 and "only speak when someone says my name" make z0 quieter, so they need only the phone leg. A request from
-Kevin's chat (loopback control) also waits for the spoken confirm.
+the owner's chat (loopback control) also waits for the spoken confirm.
 
-**Who hears the meeting.** Nobody, for now. Kevin's own provider leg (his full Hermes profile) hears his
+**Who hears the meeting.** Nobody, for now. the owner's own provider leg (his full Hermes profile) hears his
 phone alone; room audio is never mixed into it or into any other leg. Routing the room to a sandboxed guest
-leg (guest profile, no brief, no context from Kevin's leg) is tracked separately.
+leg (guest profile, no brief, no context from the owner's leg) is tracked separately.
 
 ## Default service: Element Call
 

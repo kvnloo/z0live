@@ -1,9 +1,9 @@
-"""Recall on the call path (t_47576421, 11-28): what Kevin's records already hold about the request he just spoke.
+"""Optional recall on the call path: what local records already hold about a spoken request.
 
 One lookup per request through `avq recall` (kvnloo/home tools/avlocal/recall.py: sessions, memory, skills, kanban,
 cron, docs, repos, PRs and issues, the fact ledger, corrections and call traces), the same ranker the typed-turn hook
 uses. Its cited block goes to the medium and slow lanes and to the Hermes turn. The fast lane never waits on it.
-Off when the library is not installed or ~/.local/state/recall/seam-off exists; a slow or broken lookup is no block.
+Off unless Z0LIVE_CALL_RECALL is set explicitly. A missing library, seam-off marker or slow lookup yields no block.
 """
 from __future__ import annotations
 
@@ -23,6 +23,19 @@ MIN_WORDS = 4      # "name", "Yeah, that's it": nothing to look up
 HEAD = ("Records that may already answer this (source, date, title, passage), found by search just now. When one "
         "covers the request, answer from it and say which one; when none does, do not guess from them.")
 _mod = None
+
+
+def enabled() -> bool:
+    return os.environ.get("Z0LIVE_CALL_RECALL", "").strip().lower() in {"1", "on", "true", "yes"}
+
+
+def available(request: str) -> bool:
+    if len(str(request or "").split()) < MIN_WORDS:
+        return False
+    try:
+        return not OFF.exists() and LIB.is_file()
+    except OSError:
+        return False
 
 
 def lib():

@@ -1,6 +1,8 @@
 """Recall on the call path (t_47576421): the records' cited block reaches the medium and slow lanes and the Hermes
 turn, never the fast lane, and a missing, slow or broken lookup changes nothing."""
 import asyncio
+import os
+import threading
 import tempfile
 import types
 import unittest
@@ -41,6 +43,12 @@ class LookupTests(unittest.TestCase):
         self.assertIn("1. pr:kvnloo/z0live#189 (2026-11-27)", out["text"])
         self.assertNotIn("[header]", out["text"])
 
+    def test_recall_is_an_explicit_opt_in(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(call_recall.enabled())
+            os.environ["Z0LIVE_CALL_RECALL"] = "1"
+            self.assertTrue(call_recall.enabled())
+
     def test_short_requests_and_the_off_switch_look_nothing_up(self):
         self.assertEqual(call_recall.lookup("name")["err"], "short")
         (self.tmp / "seam-off").write_text("")
@@ -58,7 +66,7 @@ class CallPathTests(unittest.IsolatedAsyncioTestCase):
         call = mobile_live.Call.__new__(mobile_live.Call)
         call.manager = types.SimpleNamespace(http=None)
         call.protocol = types.SimpleNamespace(exchanges=[])
-        call.context_text, call.closed, call.latest_did, call.profile = "", False, "d1", "tek"
+        call.context_text, call.closed, call.latest_did, call.profile = "", False, "d1", "example"
         call.counts, call.tasks, call.traces, call.call_recall = mobile_live.Counter(), set(), [], True
         call.trace = lambda event, **kw: call.traces.append((event, kw))
         call.say_first = lambda did, text: True
@@ -76,7 +84,10 @@ class CallPathTests(unittest.IsolatedAsyncioTestCase):
             return "", None, None, {}
         cfg = {"fast": [{"model": "f"}], "medium": [{"model": "m"}], "slow": [{"model": "s"}]}
         with mock.patch.object(tiers, "race", race), mock.patch.object(tiers, "load", lambda: cfg), \
+                mock.patch.object(tiers, "conductor_mode", return_value="normal"), \
+                mock.patch.object(mobile_live.Call, "environment_text", return_value=""), \
                 mock.patch.object(mobile_live, "live_picture", lambda: ""), \
+                mock.patch.object(call_recall, "available", return_value=True), \
                 mock.patch.object(call_recall, "lookup", lookup):
             await call.tier_lanes("d1", "did the live records pull request land yet")
         return seen
@@ -89,13 +100,16 @@ class CallPathTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("BLOCK", seen["slow"])
         self.assertEqual([kw["hits"] for event, kw in call.traces if event == "recall.block"], [["pr:x#1"]])
 
-    async def test_a_lookup_slower_than_the_wait_delays_no_lane(self):
+    async def test_slow_lookup_falls_back_within_the_lane_budget(self):
+        release = threading.Event()
         def slow(request):
-            import time
-            time.sleep(0.4)
+            release.wait(3)
             return {"text": "BLOCK", "hits": [], "s": 0.4, "err": ""}
-        with mock.patch.object(call_recall, "LANE_WAIT", 0.05):
-            seen = await self.lanes(self.call(), slow)
+        try:
+            with mock.patch.object(call_recall, "LANE_WAIT", 0.05):
+                seen = await asyncio.wait_for(self.lanes(self.call(), slow), 1)
+        finally:
+            release.set()
         self.assertEqual([("BLOCK" in seen[t]) for t in ("fast", "medium", "slow")], [False, False, False])
 
     async def test_recall_off_or_a_guest_call_looks_nothing_up(self):
@@ -106,8 +120,15 @@ class CallPathTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(set(seen), {"fast", "medium", "slow"})
 
     async def test_the_hermes_turn_gets_the_block_next_to_the_request(self):
-        call = self.call(host_context=lambda did=None, ledger=True: "CALL CONTEXT")
-        text = call.side_request("did it land", did="d1", recall="BLOCK")
+        fetch = mock.AsyncMock(return_value="BLOCK")
+        send = mock.AsyncMock(return_value="answer")
+        call = self.call(host_context=lambda *a, **kw: "CALL CONTEXT", hermes_path={}, token="fixture",
+                         recall_text=fetch)
+        with mock.patch.object(mobile_live.chat_continuity, "chat_memory", return_value=""), \
+                mock.patch.object(mobile_live.chat_continuity, "ask_background", send):
+            self.assertEqual(await call.ask_background("d1", "did it land", "sid"), "answer")
+        fetch.assert_awaited_once_with("d1", "did it land", call_recall.HERMES_WAIT)
+        text = send.await_args.args[4]
         self.assertTrue(text.endswith("CALL CONTEXT\n\nBLOCK\n\nRequest: did it land"))
         self.assertNotIn("BLOCK", call.side_request("did it land", did="d1"))
 
