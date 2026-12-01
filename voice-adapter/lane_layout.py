@@ -432,7 +432,8 @@ def describe(layout: dict) -> str:
                       if layout["voice"].get(tier))
     total = sum(sum(m.values()) for m in layout["voice"].values())
     workers = sum(layout["research"].values())
-    return f"Answer lanes on the call: {total} ({voice}). Worker lanes: {workers} ({_count_words(layout['research'])})."
+    return (f"Answer lanes attached: {total} (racing on every ask sent to Hermes for an answer). "
+            f"Answer roster: {voice}. TV worker slots configured: {workers} ({_count_words(layout['research'])}).")
 
 
 WORDS = ("no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",

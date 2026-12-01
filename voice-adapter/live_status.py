@@ -355,12 +355,14 @@ def render(snap: dict) -> str:
     parts = [f"As of {_clock(snap['read_at'])}:"]
     cards = snap.get("cards")
     if "lanes" in want:
+        if "answer_lanes" in snap:
+            parts.append(f"Answer lanes attached: {snap['answer_lanes']} (racing on every ask sent to Hermes for an answer).")
         if "lanes" in snap:
             lanes = snap["lanes"]
             by = {}
             for ln in lanes:
                 by[ln.get("model") or "?"] = by.get(ln.get("model") or "?", 0) + 1
-            parts.append(f"{_plural(len(lanes), 'TV lane')} running"
+            parts.append(f"Background TV agent jobs running: {len(lanes)}"
                          + (" (" + ", ".join(f"{n} {m}" for m, n in by.items()) + ")." if by else "."))
         else:
             parts.append("I couldn't read the TV lanes just now.")

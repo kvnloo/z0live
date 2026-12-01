@@ -1,9 +1,8 @@
 """Fast, medium and slow model lanes for one delegated request (the simplest working version, 11-19).
 
 Context: every lane gets the same snapshot, the chat brief plus the call's recent turns plus the request. Lanes
-keep no state of their own, so none can drift from the call. Within a tier the models race; the first real
-answer (not SKIP) wins. Speaking is decided in mobile_live.Call.tier_lanes: the first answer from any tier is
-the one lane answer spoken per request; Hermes's answer follows only if it adds to it.
+keep no state of their own, so none can drift from the call. The first usable fast answer wins. Slower tiers
+review it and return only a correction. The adapter decides what actually gets spoken.
 
 Models go through lane_server.py (plain model calls). A {"provider": "local", "model": "gemma4-e4b"}
 binding uses its loopback endpoint (Z0LIVE_LOCAL_BASE_URL). See docs/examples/tiers-gemma.json for an
@@ -36,19 +35,45 @@ FILE = Path(os.environ.get("Z0LIVE_TIERS_FILE", str(Path.home() / ".config/z0liv
 URL = os.environ.get("Z0LIVE_LANE_URL", "http://127.0.0.1:8646/v1/ask")
 # SKIP anywhere is a skip: "I can't send that right now. SKIP" was spoken whole (slm-v1, 11-19).
 SKIP = re.compile(r"(\bSKIP\b|^\W*(model guard|the hook flagged))")
+MAX_SPOKEN = 220
+CORRECTION = re.compile(r"^(?:(?:sorry|my mistake)[.!,:]?\s+)*correction\s*[:.,]\s*", re.I)
+REVIEW = ('\n\nThe fast lane proposed the answer quoted below. If its central fact is wrong and you can '
+          'give the correct fact, reply CORRECTION: followed by one short sentence. If it agrees, only adds detail, '
+          'or you cannot verify a contradiction, reply exactly SKIP.\nFast answer: ')
+HANDOFF = re.compile(r"\b(?:you(?:'ll| will)? (?:need|have) to|(?:I|we|Hermes) (?:can['’]t|cannot|don['’]t have access)"
+                     r"[^.!?]*(?:screen|TV|phone|apps?|device)|(?:use|grab) (?:your|the) remote)\b", re.I)
+
+
+def words(text):
+    return re.findall(r"\w+", text.casefold())
+
+
+def correction(prior, text, *, hermes=False):
+    marked = CORRECTION.match(text)
+    if marked:
+        text = text[marked.end():].strip()
+    elif not hermes:
+        return ""
+    else:
+        shape = lambda s: re.sub(r"(?<!\w)\d+(?:\.\d+)?", "NUMBER", s).strip(" .!?").casefold()
+        if shape(prior) != shape(text):
+            return ""
+    line = "Correction: " + text
+    return line if text and words(prior) != words(text) and len(line) <= MAX_SPOKEN else ""
 # v2 (11-19): v1 said "any lookup you cannot do from the text below" and Gemma 4 E4B / Qwen3.5-9B / LFM3 then
 # skipped general knowledge ("What's the capital of Canada?" -> SKIP) while Haiku did not.
 SYSTEM = owner.fill("You are the {tier} lane on the owner's live voice call; what you write may be spoken aloud. Answer in one or "
           "two short spoken sentences, most important fact first. Answer general knowledge, math and reasoning "
           "yourself. For the owner's own plans and facts use only the conversation and context below. If the request "
-          "asks for an action or needs his phone, screen, apps, files, messages or email, acknowledge the specific "
-          "request briefly. Add relevant context only when supplied below. You have no tools; never claim or imply "
+          "asks for an action, reply exactly SKIP; Hermes handles actions. Never say you or Hermes can't see or "
+          "control his screen, TV, phone or apps, and never tell him to do the step himself. If you lack evidence, "
+          "reply exactly SKIP. You have no tools; never claim or imply "
           "anyone started, completed or verified the action. Reply exactly SKIP when a question needs unavailable "
           "live data such as weather, news or the state of his builds, devices, installs, IP addresses, "
           "services or settings (the context below is history and can be hours old, so never state those from it); "
           "or asks a personal fact that "
           "is not in the context. Never invent numbers or claim something worked. Exception: when the context "
-          "below includes 'Live lanes' or what his TV shows, that IS live data: answer questions about running lanes, "
+          "below includes 'Live TV agent jobs' or what his TV shows, that IS live data: answer questions about background jobs, "
           "lane results and the TV screen from it, naming how old a result is.")
 
 
@@ -120,14 +145,14 @@ def live_facts(now: float | None = None, path: Path | None = None) -> str:
         by_model[ln.get("model") or "?"] = by_model.get(ln.get("model") or "?", 0) + 1
     done = sorted((ln for _, ln in lanes if ln.get("state") == "done" and (ln.get("card") or {}).get("summary")),
                   key=lambda ln: ln.get("t1") or 0, reverse=True)[:6]
-    out = [f"Lanes running now: {len(running)}" + (" (" + ", ".join(f"{n} {m}" for m, n in by_model.items()) + ")"
+    out = [f"Background TV agent jobs running: {len(running)}" + (" (" + ", ".join(f"{n} {m}" for m, n in by_model.items()) + ")"
                                                    if by_model else "")]
     for ln in running[:6]:
         out.append(f"- running: {ln.get('title', '')} ({ln.get('model', '')}, {int(now - (ln.get('t0') or now))} s)")
     for ln in done:
         c = ln["card"]
         out.append(f"- finished {int((now - (ln.get('t1') or now)) / 60)} min ago, {ln.get('title', '')}: {c['summary']}")
-    return "Live lanes (from the TV conductor):\n" + "\n".join(out)
+    return "Live TV agent jobs:\n" + "\n".join(out)
 
 
 BRIEF_BUDGET = 2810  # C56-live-compress: halves cold lane first answer vs the 6000-char brief (bench, PR #154)
@@ -195,7 +220,8 @@ async def race(http, tier, bindings, context, request):
                 except Exception as exc:  # noqa: BLE001
                     errors[jobs[job]] = str(exc)[:160]
                     continue
-                if out["text"] and not SKIP.search(out["text"]):
+                if (out["text"] and len(out["text"]) <= MAX_SPOKEN
+                        and not SKIP.search(out["text"]) and not HANDOFF.search(out["text"])):
                     return out["text"], jobs[job], out["first_s"], errors
                 errors[jobs[job]] = "SKIP" if out["text"] else "empty"
     finally:

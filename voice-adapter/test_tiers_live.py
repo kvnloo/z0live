@@ -17,7 +17,7 @@ class LiveFacts(unittest.TestCase):
             p = Path(d) / "state.json"
             p.write_text(json.dumps(st))
             s = tiers.live_facts(now=1000, path=p)
-        self.assertIn("Lanes running now: 1 (1 terra 6.1)", s)
+        self.assertIn("Background TV agent jobs running: 1 (1 terra 6.1)", s)
         self.assertIn("running: OSS factory status (terra 6.1, 10 s)", s)
         self.assertIn("finished 1 min ago, Sandbox count: 9 boat sandboxes live, all idle.", s)
         self.assertNotIn("Broken", s)
@@ -26,10 +26,10 @@ class LiveFacts(unittest.TestCase):
         self.assertEqual(tiers.live_facts(path=Path("/nonexistent/state.json")), "")
 
     def test_snapshot_puts_live_first_and_system_allows_it(self):
-        s = tiers.snapshot("chat line", [("user", "hi")], live="Live lanes (from the TV conductor):\nLanes running now: 0")
-        self.assertTrue(s.startswith("Live lanes"))
+        s = tiers.snapshot("chat line", [("user", "hi")], live="Live TV agent jobs:\nBackground TV agent jobs running: 0")
+        self.assertTrue(s.startswith("Live TV agent jobs"))
         self.assertIn("chat line", s)
-        self.assertIn("Live lanes", tiers.SYSTEM)
+        self.assertIn("Live TV agent jobs", tiers.SYSTEM)
 
     def test_snapshot_without_live_is_unchanged(self):
         self.assertEqual(tiers.snapshot("b", [("user", "hi")]), "Context from his Hermes chat:\nb\n\nThis call so far:\nUser: hi")

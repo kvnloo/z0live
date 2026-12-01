@@ -192,7 +192,7 @@ class CallEnvironmentTests(unittest.IsolatedAsyncioTestCase):
                      "profile fixture-profile; chat model fixture-chat-model (from the chat this call is bound to); "
                      "bound to a chat", "This call started at 09:42:58", "2 min ago as of 09:45:03",
                      "TV (z0 lanes app): on (its app's heartbeat is fresh) (heartbeat 2 s); page showing: factory",
-                     "TV conductor lanes running now: 3", "Second voice / guests: none",
+                     "Background TV agent jobs running: 3", "Second voice / guests: none",
                      "Hermes work dispatch: running"):
             self.assertIn(fact, text)
         self.assertTrue(call.voice_persona().startswith(live.PERSONA))
