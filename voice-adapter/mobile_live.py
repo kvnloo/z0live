@@ -967,6 +967,12 @@ OUTPUT_FRAME_GRACE = 0.06  # the most recent loud frame still represents playbac
 _SILENCE = {1920: bytes(1920), 3840: bytes(3840)}
 
 
+# A streaming (partial) transcript can press the TV only through tv_intent's PAGE_NUMBER / STEP / suffixed name (all
+# need one of these words) or HOME ("home"): bare names, BACK and LOOKS are final-only. Without one of them, decide()
+# returns None, so the adapter skips its ~100 us of regexes on every transcript delta. A substring test, never \b.
+_TV_PARTIAL_WORD = re.compile(r"page|tab|screen|view|next|previous|prior|last|home", re.I)
+
+
 def slim(event, limit=1500):
     raw = trace_codec.dumps(event)
     return event if len(raw) <= limit else {"type": event.get("type"), "truncated": raw[:limit]}
@@ -2996,6 +3002,8 @@ class Call:
         or (None, None) when the words are not a TV command."""
         if not Call.owner_features_allowed(self):
             return None, None
+        if partial and not _TV_PARTIAL_WORD.search(str(text or "")):
+            return None, None  # no page / step / home word yet: decide() cannot press (t_844bd60f, test_tv_prefilter)
         hit = tv_intent.decide(text, tv_link.screen(), partial=partial)
         if hit is None:
             return None, None
