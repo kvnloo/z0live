@@ -32,6 +32,14 @@ TIERS = {
     "slow": [{"provider": CLAUDE, "model": "claude-opus-5-5"}, {"provider": CODEX, "model": "gpt-6.2-sol"}],
 }
 DEADLINE = {"fast": 4, "medium": 15, "slow": 45}  # seconds; a tier past its deadline is no answer
+ROLES = (
+    "read the current scene, mode or screen",
+    "diagnose game inputs using sensor readouts without inferring a cause",
+    "read card and lane status",
+    "recall the owner's earlier decisions without treating them as current state",
+    "check for contradictions, missing evidence and useful caveats",
+    "answer the remaining general question",
+)
 FILE = Path(os.environ.get("Z0LIVE_TIERS_FILE", str(Path.home() / ".config/z0live/tiers.json")))
 URL = os.environ.get("Z0LIVE_LANE_URL", "http://127.0.0.1:8646/v1/ask")
 # SKIP anywhere is a skip: "I can't send that right now. SKIP" was spoken whole (slm-v1, 11-19).
@@ -48,7 +56,9 @@ SYSTEM = owner.fill("You are the {tier} lane on the owner's live voice call; wha
           "is not in the context. Never say you can't do something; reply SKIP instead (his Hermes chat, which has "
           "the tools, is already on it). Never invent numbers or claim something worked. Exception: when the context "
           "below includes 'Live lanes' or what his TV shows, that IS live data: answer questions about running lanes, "
-          "lane results and the TV screen from it, naming how old a result is.")
+          "lane results and the TV screen from it, naming how old a result is. If this turn contains numbered or "
+          "named Current observations, return just the key of one directly relevant observation or SKIP. You may "
+          "select a useful observation for an action request, but you cannot start, promise or report the action.")
 
 
 def load() -> dict:
@@ -101,6 +111,15 @@ def for_request(cfg: dict, mode: str | None = None) -> dict:
     if allow and not any(b.get("base_url") for b in out.get("fast", [])):
         out["fast"] = [dict(SR_FAST, base_url=lane_layout.SR_URL)] + list(out.get("fast", []))
     return {t: bs for t, bs in out.items() if bs}
+
+
+def inventory(cfg):
+    counts = {}
+    for bindings in cfg.values():
+        for binding in bindings:
+            model = binding["model"]
+            counts[model] = counts.get(model, 0) + 1
+    return counts
 
 
 def live_facts(now: float | None = None, path: Path | None = None) -> str:
@@ -180,8 +199,15 @@ async def race(http, tier, bindings, context, request):
     system = SYSTEM.format(tier=tier) + ("\n\n" + context if context else "")
     # A router lane goes to third-party free hosts: it gets the request only, never the chat brief, TV or call.
     bare = SYSTEM.format(tier=tier)
-    jobs = {asyncio.ensure_future(ask(http, b, bare if is_router(b) else system, request, DEADLINE[tier])):
-            b["model"] for b in bindings}
+    jobs, copies = {}, {}
+    for binding in bindings:
+        model = binding["model"]
+        index = copies.get(model, 0)
+        copies[model] = index + 1
+        prompt = (bare if is_router(binding) else system)
+        if not is_router(binding) and sum(b["model"] == model for b in bindings) > 1:
+            prompt = f"Your assignment: {ROLES[index % len(ROLES)]}.\n" + prompt
+        jobs[asyncio.create_task(ask(http, binding, prompt, request, DEADLINE[tier]))] = (model, index)
     errors, pending = {}, set(jobs)
     try:
         while pending:
@@ -192,11 +218,13 @@ async def race(http, tier, bindings, context, request):
                 try:
                     out = job.result()
                 except Exception as exc:  # noqa: BLE001
-                    errors[jobs[job]] = str(exc)[:160]
+                    model, index = jobs[job]
+                    errors[model if not index else f"{model}#{index + 1}"] = str(exc)[:160]
                     continue
                 if out["text"] and not SKIP.search(out["text"]):
-                    return out["text"], jobs[job], out["first_s"], errors
-                errors[jobs[job]] = "SKIP" if out["text"] else "empty"
+                    return out["text"], jobs[job][0], out["first_s"], errors
+                model, index = jobs[job]
+                errors[model if not index else f"{model}#{index + 1}"] = "SKIP" if out["text"] else "empty"
     finally:
         for job in pending:
             job.cancel()

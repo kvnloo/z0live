@@ -17,6 +17,8 @@ from pathlib import Path
 
 import owner
 
+import dashboard_socket
+
 WS = "ws://127.0.0.1:9119/api/ws"
 
 
@@ -274,9 +276,7 @@ JOINED = frozenset({"steered", "redirected"})  # prompt.submit receipts for a pr
 async def _socket(http, token: str, profile: str, sid: str):
     """An /api/ws socket resumed onto the chat: (ws, rpc, live sid, scope)."""
     ids = itertools.count(1)
-    headers = {"X-Hermes-Profile": profile} if profile else {}
-    params = {"token": token, **({"profile": profile} if profile else {})}
-    ws = await http.ws_connect(WS, params=params, headers=headers, heartbeat=30, max_msg_size=0)
+    ws = await dashboard_socket.connect(http, WS, token, profile)
 
     async def rpc(method, p):
         rid = next(ids)
@@ -338,9 +338,7 @@ async def ask_chat(http, token: str, profile: str, sid: str, request: str, timeo
     chat was busy and the request joined the running turn: that turn's one final answers both, and it already
     belongs to the request that started it. A queued request waits for its own turn, after the running one."""
     ids = itertools.count(1)
-    headers = {"X-Hermes-Profile": profile} if profile else {}
-    params = {"token": token, **({"profile": profile} if profile else {})}
-    async with http.ws_connect(WS, params=params, headers=headers, heartbeat=30, max_msg_size=0) as ws:
+    async with await dashboard_socket.connect(http, WS, token, profile) as ws:
         async def rpc(method, p):
             rid = next(ids)
             await ws.send_str(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": p}))
