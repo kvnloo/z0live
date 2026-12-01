@@ -2947,13 +2947,18 @@ class Call:
         if not item:
             return answer
         text, proofs = split_proof(answer)
-        for kind, ref, detail in proofs:
-            ok = await asyncio.to_thread(proof_exists, kind, ref, self.profile)
-            if not ok:
-                self.counts["ledger_proof_rejected"] += 1
-                self.trace("ledger.proof_rejected", did=did, item=item, kind=kind)
-                continue
-            self.ledger_do(request_ledger.receipt, item, "background", kind, ref, detail)
+        # Check at most three proofs at once per answer; commit receipts in source order.
+        for start in range(0, len(proofs), 3):
+            batch = proofs[start:start + 3]
+            verified = await asyncio.gather(*(
+                asyncio.to_thread(proof_exists, kind, ref, self.profile) for kind, ref, _ in batch
+            ))
+            for (kind, ref, detail), ok in zip(batch, verified):
+                if not ok:
+                    self.counts["ledger_proof_rejected"] += 1
+                    self.trace("ledger.proof_rejected", did=did, item=item, kind=kind)
+                    continue
+                self.ledger_do(request_ledger.receipt, item, "background", kind, ref, detail)
         it = self.ledger_item(did)
         if not it:
             return text or answer
