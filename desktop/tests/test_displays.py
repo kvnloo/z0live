@@ -202,12 +202,7 @@ class BrokerDisplayTests(unittest.TestCase):
             seen.append(body["session"])
             return {"value": "explicitly-mocked-secret", "expires_at": 1}
 
-        auth = Path(self.tmp.name) / "auth.json"
-        import base64
-        claims = base64.urlsafe_b64encode(json.dumps(
-            {"https://api.openai.com/auth": {"chatgpt_account_id": "acct"}}).encode()).decode().rstrip("=")
-        auth.write_text(json.dumps({"tokens": {"access_token": "h." + claims + ".s"}}))
-        with patch.dict(os.environ, {"Z0LIVE_CODEX_AUTH": str(auth)}), \
+        with patch("z0live_desktop.openai_login.credentials", return_value=("fixture-token", "acct")), \
                 patch("z0live_desktop.core.request_json", side_effect=fake_request):
             core.mint({}, [])
             core.mint({}, [], self.store.displays.mint_tools() or Displays().mint_tools())
