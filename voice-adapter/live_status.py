@@ -364,6 +364,8 @@ def render(snap: dict) -> str:
                          + (" (" + ", ".join(f"{n} {m}" for m, n in by.items()) + ")." if by else "."))
         else:
             parts.append("I couldn't read the TV lanes just now.")
+        if "call_workers" in snap:
+            parts.append(f"{_plural(snap['call_workers'], 'worker')} running on this call.")
     if want & {"lanes", "cards", "blockers"} and cards is None:
         parts.append("I couldn't read the kanban board just now.")
     if cards is not None:

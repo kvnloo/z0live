@@ -6,8 +6,8 @@
      "voice": {"fast": {"terra": 2}, "medium": {"sonnet": 1, "sol": 1}, "slow": {"opus": 1, "sol": 1}},
      "research": {"haiku": 3, "sonnet": 2, "sol": 10, "opus": 2, "sr": 0, "fable": 0}}
 
-"voice" (answer) lanes race on every spoken request (tiers.load renders them as {tier: [binding, ...]}). "research" counts are
-the conductor's worker pool for the one-shot TV lanes; a bare "add 3 sol lanes" changes those. No file means no change: tiers.load falls back to tiers.json
+"voice" (answer) lanes race on every spoken request (tiers.load renders them as {tier: [binding, ...]}). "research" counts
+feed the TV worker pool and the call's advisory workers. A bare "add 3 sol lanes" changes those. With no saved file, tiers.load falls back to tiers.json
 and the conductor to its own pool, so the first write seeds from what runs now.
 
 Codex families (sol, astra, terra, luna) always run the newest listed version (latest_codex). Writes are validated
@@ -232,6 +232,14 @@ def tiers(layout: dict) -> dict:
     """Voice layout -> the {tier: [binding, ...]} map tiers.race takes (one binding per lane)."""
     return {tier: [dict(MODELS[name]["binding"]) for name, n in models.items() for _ in range(n)]
             for tier, models in layout["voice"].items() if models}
+
+
+def call_workers(layout: dict) -> list[dict]:
+    """Fan out private call requests only to Claude worker bindings."""
+    workers = [(binding, count) for name, count in layout["research"].items()
+               if (binding := MODELS[name]["binding"]) and binding["provider"] == CLAUDE]
+    return [binding for i in range(max((n for _, n in workers), default=0))
+            for binding, count in workers if i < count]
 
 
 @contextlib.contextmanager
