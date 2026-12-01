@@ -12,8 +12,8 @@ import mobile_handoff
 import mobile_live
 
 
-PRINCIPAL = ("tek", "owner@example.com", "100.117.226.39")
-PHONE = {"X-Hermes-Profile": "tek", "Tailscale-User-Login": "owner@example.com", "X-Forwarded-For": "100.117.226.39"}
+PRINCIPAL = ("tek", "owner@example.com", "100.0.0.7")
+PHONE = {"X-Hermes-Profile": "tek", "Tailscale-User-Login": "owner@example.com", "X-Forwarded-For": "100.0.0.7"}
 
 
 async def connect(server, client):
@@ -193,14 +193,15 @@ class HandoffTests(unittest.IsolatedAsyncioTestCase):
         app["manager"] = manager
         app.router.add_get(mobile_handoff.PATH, mobile_live.phone_handoff)
         app.router.add_post(mobile_handoff.PATH, mobile_live.phone_handoff)
-        with patch.dict(mobile_live.os.environ, {"Z0LIVE_ANDROID_HANDOFF_PROFILE": "tek"}):
+        with patch.dict(mobile_live.os.environ, {"Z0LIVE_ANDROID_HANDOFF_PROFILE": "tek"}), \
+                patch.object(mobile_live, "profile_name", lambda raw: raw if raw in ("tek", "z0") else ""):
             async with TestClient(TestServer(app)) as client:
                 self.assertEqual((await client.get(mobile_handoff.PATH, headers=PHONE)).status, 404)
                 call.handoff.hold("transport_closed")
                 try:
                     self.assertEqual((await client.get(mobile_handoff.PATH)).status, 404)
                     for other in (dict(PHONE, **{"Tailscale-User-Login": "guest@example.com"}),
-                                  dict(PHONE, **{"X-Forwarded-For": "100.64.0.9"}),
+                                  dict(PHONE, **{"X-Forwarded-For": "100.0.0.9"}),
                                   dict(PHONE, **{"X-Hermes-Profile": "z0"})):
                         self.assertEqual((await client.get(mobile_handoff.PATH, headers=other)).status, 404)
                         self.assertEqual((await client.post(mobile_handoff.PATH, headers=other,
