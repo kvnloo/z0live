@@ -22,6 +22,15 @@ if [ -f "$Z0/rubric/profile" ]; then
   python3 -I "$REPO/deploy/macos/refresh-rubric.py" "$REPO"
 fi
 SHA=$(git -C "$REPO" rev-parse --short "${1:-HEAD}")
+# Only merged code runs (home ADR 3): the candidate's tree must equal a first-parent origin/main commit's tree,
+# so a PR-branch merge with main's tree (4a1a7bb) passes and a branch with no PR (b931c94, 11-30) does not.
+git -C "$REPO" fetch -q origin main 2>/dev/null || true
+TREE=$(git -C "$REPO" rev-parse "$SHA^{tree}")
+MAIN_TREES=$(git -C "$REPO" log --first-parent --format=%T origin/main)
+if ! grep -qx "$TREE" <<<"$MAIN_TREES"; then
+  echo "release.sh: $SHA is not a main commit (its tree is on no first-parent origin/main commit); merge its PR first" >&2
+  exit 1
+fi
 DIR=$Z0/releases/$SHA
 if [ ! -x "$DIR/voice-adapter/.venv/bin/python" ]; then
   [ -d "$DIR" ] || git -C "$REPO" worktree add -q --detach "$DIR" "$SHA"
