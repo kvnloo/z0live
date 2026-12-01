@@ -34,7 +34,8 @@ TV_GUIDANCE = ("Never say the TV is off, unreachable, or not responding based on
                "Ask a lane to check the TV if asked about power or reachability. If only the app is out of the "
                "foreground, say the TV app isn't on screen. A TV network probe does not identify the active input.")
 
-ENGINE_LABEL = {"gpt-live": "GPT-Live (OpenAI, ChatGPT subscription voice)", "grok": "Grok Voice (xAI)"}
+ENGINE_LABEL = {"gpt-live": "GPT-Live (OpenAI, ChatGPT subscription voice)", "grok": "Grok Voice (xAI)",
+                "local": "the local voice engine (smart-turn, Liquid ASR/TTS and Gemma on this host)"}
 HEADER = ("Live environment (read from live sources; 'unknown' means no source answered, so say you don't know "
           "rather than guess). It replaces any earlier environment note. Use it to answer questions about what this "
           "call runs on, which voice or model you are, when the call started, the time, the TV, lanes, guests and "

@@ -47,6 +47,7 @@ import chat_notes  # noqa: E402 - sibling module (the bound chat is told when a 
 import call_brief  # noqa: E402 - sibling module (context packet in the session instructions)
 import turn_preflight  # noqa: E402
 import grok_leg  # noqa: E402 - sibling module (Grok Voice as the voice model)
+import local_leg  # noqa: E402 - sibling module (the opt-in local voice engine)
 import tiers  # noqa: E402 - sibling module (fast/medium/slow model lanes)
 import lane_cards  # noqa: E402 - sibling module (the TV conductor's lane cards, spoken on their call)
 import lane_layout  # noqa: E402 - sibling module (the lanes attached to the conversation)
@@ -486,7 +487,7 @@ if covered is None:  # a pure text check the tier lanes need even with the core 
 
 # The voice model is lane 0 of the z0live lanes config (z0live.lanes.v1 lanes.voice.actor), hot-reloaded per
 # call, so `z0live engine grok` (or a config edit) before a call picks the engine. HERMES_VOICE_ENGINE overrides.
-ENGINES = {"voice_plan": "gpt-live", "grok_voice": "grok", "on_device": "chained"}
+ENGINES = {"voice_plan": "gpt-live", "grok_voice": "grok", "on_device": "local"}
 
 
 def configured_engine() -> str | None:
@@ -505,6 +506,17 @@ def configured_engine() -> str | None:
 
 def voice_engine() -> str:
     return configured_engine() or "gpt-live"  # no readable setting: the subscription voice
+
+
+def admitted_engine(wanted: str) -> tuple[str, dict | None]:
+    """(engine this call runs, admission record or None). The local engine runs only when the host can carry it
+    (local_leg.admit); otherwise, and for any engine name not built, the call runs GPT-Live from its start."""
+    if wanted == "local":
+        ok, reason, facts = local_leg.admit()
+        return ("local" if ok else "gpt-live"), {"wanted": wanted, "admitted": ok, "reason": reason, **facts}
+    if wanted not in ("gpt-live", "grok"):
+        return "gpt-live", {"wanted": wanted, "admitted": False, "reason": "not_built"}
+    return wanted, None
 
 
 def profile_name(raw) -> str:
@@ -1885,7 +1897,7 @@ class Call:
     def __init__(self, manager, profile: str = "", *, handoff_identity=None):
         self.manager = manager
         self.profile = profile
-        self.engine = voice_engine()
+        self.engine, admission = admitted_engine(voice_engine())
         self.multi = (multi_caller.Room(self)
                       if multi_caller.enabled() and profile == "guest" and self.engine == "gpt-live" else None)
         self.id = "hermes-subscription-" + uuid.uuid4().hex
@@ -1973,10 +1985,13 @@ class Call:
         self.env_dirty = asyncio.Event()
         self.tv_heartbeat_at: float | None = None
 
-        if self.engine not in ("gpt-live", "grok"):  # on_device (STT -> model -> TTS) is not built yet
-            self.trace("engine.unavailable", wanted=self.engine, using="gpt-live")
-            self.engine = "gpt-live"
-        self.leg = grok_leg.GrokLeg(self, PERSONA) if self.engine == "grok" else None
+        if admission:
+            self.trace("engine.admission", **admission)
+            if not admission["admitted"]:
+                self.trace("engine.unavailable", wanted=admission["wanted"], using=self.engine,
+                           reason=admission["reason"])
+        self.leg = (grok_leg.GrokLeg(self, PERSONA) if self.engine == "grok"
+                    else local_leg.LocalLeg(self, PERSONA) if self.engine == "local" else None)
         self.passthru = passthru.Passthru(self) if not self.multi and passthru.enabled() else None
         self.guest_config = guest_voice.configured() if self.engine == "gpt-live" and not self.multi else None
         self.guest = None
@@ -1990,7 +2005,7 @@ class Call:
             self.protocol.own = lambda said: self.guest.own_words("primary", said)
             self.guest.protocol.own = lambda said: self.guest.own_words("guest", said)
         self.trace("call.created", profile=profile, engine=self.engine,
-                   model=grok_leg.URL.rsplit("=", 1)[-1] if self.leg else MODEL, rev=ADAPTER_REV, pid=os.getpid(),
+                   model=self.leg.model if self.leg else MODEL, rev=ADAPTER_REV, pid=os.getpid(),
                    host_delegation=self.protocol.host_delegation, lanes=bool(self.relay),
                    guest=self.guest_config.engine if self.guest_config else "")
 
@@ -2313,13 +2328,13 @@ class Call:
                     self.trace("uplink.prefetch", prefetch=prefetch, receivers=changed)
             if install_downlink_opus_mono():
                 self.trace("downlink.opus_mono", installed=True)
-            if self.leg:  # Grok Voice: a WebSocket, no provider peer; its speech is our own track
+            if self.leg:  # Grok Voice or the local engine: a WebSocket, no provider peer; its speech is our own track
                 if not any(t.kind == "audio" for t in self.mobile.getTransceivers()):
                     raise ValueError("An audio track is required")
-                self.trace("signaling.request", engine="grok")
+                self.trace("signaling.request", engine=self.engine)
                 self.leg.persona = self.voice_persona()  # start() sends it as the session's instructions
                 await self.leg.start()
-                self.trace("signaling.answer", status="grok")
+                self.trace("signaling.answer", status=self.engine)
                 self.mobile.addTrack(AudioBridge(self.leg.output, self, "output"))  # same level/frame trace
             else:
                 if not any(t.kind == "audio" for t in self.provider.getTransceivers()):
@@ -2498,7 +2513,7 @@ class Call:
     def voice_facts(self) -> tuple[str, str | None, str | None]:
         """(engine, model, voice) of the leg this call actually runs, never the engine setting."""
         if self.leg:
-            return "grok", self.leg.model, self.leg.voice
+            return self.engine, self.leg.model, self.leg.voice
         return "gpt-live", MODEL, GPT_VOICE
 
     def guest_facts(self) -> list[str]:

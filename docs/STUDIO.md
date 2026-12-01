@@ -414,6 +414,26 @@ Grok needs `hermes auth add xai-oauth --type oauth` once. `voice-adapter/xai_sec
 Hermes runtime and hands the adapter a client secret that expires in minutes; the login never leaves Hermes.
 `HERMES_VOICE_ENGINE` in the adapter's environment overrides the config.
 
+### The local engine (opt-in, off by default)
+
+```sh
+deploy/macos/local-voice.sh on       # start the local voice server, then `z0live engine local`
+deploy/macos/local-voice.sh off      # `z0live engine gpt-live`, then stop the server once no call is open
+deploy/macos/local-voice.sh status
+```
+
+`local` runs the whole voice on the Studio: smart-turn v3.2 endpointing at 200 ms of silence, Liquid
+LFM2.5-Audio ASR and TTS, Gemma 4 E4B for the reply (`voice-adapter/local_voice_server.py`, job
+`com.zer0.z0live.local-voice`, `ws://127.0.0.1:8656`). On 50 replayed turns it answers in about 0.55 s from speech
+end to first audio (GPT-Live: about 1.35 s). Gemma answers small talk and general questions; anything it can't
+answer (reply SKIP) goes to Hermes as an `ask_hermes` request and the answer is read out verbatim.
+
+Each call that asks for it is admitted at call start only when the server is up, 1-min load per CPU is at most
+0.67, macOS memory pressure is normal and at least 256 MB of swap is free (`Z0LIVE_LOCAL_*` env overrides).
+Otherwise that call runs GPT-Live from its first second; the trace says why (`engine.admission`,
+`engine.unavailable`). It never switches engines mid-call. `setup` (run by `on`) builds its own venv from
+`voice-adapter/local_voice.lock` and copies the models to `~/.local/share/z0live/local-voice/`.
+
 ## Verify
 
 Run these checks on the Mac where the proxy is bound to loopback.
@@ -431,7 +451,7 @@ The probe drives the real subscription voice with synthetic speech: `heard` must
 
 ## Known gaps (2026-11-19)
 
-- Engines: GPT-Live and Grok Voice work. `on_device` (STT → Claude → TTS) is validated by the core but not
-  built; a call configured for it runs on GPT-Live. Switching engines mid-call is not built.
+- Engines: GPT-Live, Grok Voice and the opt-in local engine (`on_device`) work. Switching engines mid-call is
+  not built. The local engine has not been qualified on real phone audio, hard reasoning or tool use.
 - The phone app must use `:9165`. Taking over `:9119` means rebinding the dashboard to loopback.
 - The semantic-router lanes (`Z0LIVE_SYSTEM_MODEL_URL`) point at the k3s cluster, which is being moved to a Studio control plane.

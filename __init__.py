@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent
 TOOLSET = "z0live"
-ENGINES = {"gpt-live": "voice_plan", "grok": "grok_voice"}
+ENGINES = {"gpt-live": "voice_plan", "grok": "grok_voice", "local": "on_device"}
 GUESTS = ("grok", "off")
 TIERS = ("fast", "medium", "slow")
 SUMMARY_EVENTS = ("delegation.start", "lanes.spoken", "delegation.done", "delegation.failed", "engine.unavailable",
@@ -452,7 +452,7 @@ STATUS_SCHEMA = {
 }
 CONFIGURE_SCHEMA = {
     "name": "z0live_configure",
-    "description": ("Change z0live: the voice engine for the next call (gpt-live or grok), the second voice that "
+    "description": ("Change z0live: the voice engine for the next call (gpt-live, grok, or the opt-in local engine), the second voice that "
                     "answers when called by name (grok or off), and/or the adapter's fast/medium/slow model tiers. "
                     "Models within each tier race. Set reset_tiers=true instead of tiers to restore defaults."),
     "parameters": {"type": "object", "additionalProperties": False, "properties": {

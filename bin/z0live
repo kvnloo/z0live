@@ -13,8 +13,10 @@ from urllib.parse import urlencode
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "desktop"))
 from z0live_desktop.core import BASE, Store, dumps
 
-# Spoken/typed engine names -> z0live.lanes.v1 lanes.voice.actor. on_device (STT -> model -> TTS) is next.
-ENGINE_ACTORS = {"gpt-live": "voice_plan", "grok": "grok_voice"}
+# Spoken/typed engine names -> z0live.lanes.v1 lanes.voice.actor. `local` is the opt-in local voice engine
+# (voice-adapter/local_voice_server.py); a call admits it only when that server is up and the host is not loaded.
+ENGINE_ACTORS = {"gpt-live": "voice_plan", "grok": "grok_voice", "local": "on_device"}
+LOCAL_PARTS = {"vad": "smart-turn-v3.2", "asr": "lfm2.5-audio-1.5b", "tts": "lfm2.5-audio-1.5b"}
 
 
 def main():
@@ -115,6 +117,8 @@ def main():
         if args.name:
             cfg = json.loads(json.dumps(current))
             cfg["lanes"]["voice"]["actor"] = ENGINE_ACTORS[args.name]
+            if args.name == "local":
+                cfg["lanes"]["voice"].update(LOCAL_PARTS)
             cfg["revision"] = cfg["revision"].split("+voice-")[0] + "+voice-" + args.name
             lanes_mod.write(cfg)  # validated; the voice adapter reads it at the next call
             current = cfg
