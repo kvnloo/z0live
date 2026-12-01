@@ -123,7 +123,7 @@ class CallPathTests(unittest.IsolatedAsyncioTestCase):
         fetch = mock.AsyncMock(return_value="BLOCK")
         send = mock.AsyncMock(return_value="answer")
         call = self.call(host_context=lambda *a, **kw: "CALL CONTEXT", hermes_path={}, token="fixture",
-                         recall_text=fetch)
+                         delegation_credential=None, recall_text=fetch)
         with mock.patch.object(mobile_live.chat_continuity, "chat_memory", return_value=""), \
                 mock.patch.object(mobile_live.chat_continuity, "ask_background", send):
             self.assertEqual(await call.ask_background("d1", "did it land", "sid"), "answer")

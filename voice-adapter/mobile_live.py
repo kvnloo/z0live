@@ -364,6 +364,8 @@ QUESTION_LEAD = re.compile(r"^\W*(?:(?:and|so|okay|ok|well|hey|um|uh)\W+)*(what|
 POLITE_LEAD = re.compile(r"^\W*(?:(?:and|so|okay|ok|well|please)\W+)*(?:can|could|would|will)\s+you\b|\b(?:go ahead and|let'?s|"
                          r"i need you to|i want you to|you should|please)\b", re.I)
 DEVICE_CHECK = re.compile(r"\b(?:look at|check|inspect|see|screenshot|read)\b.{0,50}\b(?:screen|phone|display)\b", re.I)
+ACTION_ACK = "Got it. I'll let you know what Hermes finds."
+DEVICE_ACK = "Got it. You want Hermes to check what you're seeing."
 # An answer that says it did NOT do the work is honest as it is: no caveat, and the item is blocked, not promised.
 NEGATED = re.compile(r"\b(did not|didn't|could not|couldn't|can't|cannot|unable|wasn't able|was not able|haven't|hasn't|have not|"
                      r"has not|never|failed|fails|refused|blocked|not (?:started|run|running|possible|done|able|yet)|"
@@ -3416,10 +3418,13 @@ class Call:
         return summary if summary and await self.gate_claims(did, summary, source) == summary else ""
 
     def action_ack(self, did, request):
-        text = ("Got it. You want Hermes to check what you're seeing." if DEVICE_CHECK.search(request)
-                else "Got it. I'll let you know what Hermes finds.")
-        if self.say_first(did, text, lane=False):
-            self.trace("lanes.action_ack", did=did, text=text)
+        acks = self.__dict__.setdefault("action_acks", set())
+        if self.closed or self.latest_did != did or did in acks:
+            return
+        acks.add(did)
+        text = DEVICE_ACK if DEVICE_CHECK.search(request) else ACTION_ACK
+        self.trace("lanes.action_ack", did=did, text=text)
+        self.speak_for(did, text)
 
     async def call_workers(self, did, request):
         layout, _ = lane_layout.current()
