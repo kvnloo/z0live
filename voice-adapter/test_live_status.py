@@ -79,7 +79,7 @@ class LaneAnswerTests(Fixture):
         snap = ls.read(["lanes"], self.sources(lanes, cards), now=READ_AT)
         text = ls.render(snap)
         self.assertIn("23:49:22", text)
-        self.assertIn("2 TV lanes running", text)
+        self.assertIn("Background TV agent jobs running: 2", text)
         self.assertIn("1 kanban card running (t_47402876)", text)
         self.assertEqual({"234846-036-1", "234918-037-1", "t_47402876"} & snap["ids"],
                          {"234846-036-1", "234918-037-1", "t_47402876"})

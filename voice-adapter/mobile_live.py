@@ -352,7 +352,7 @@ STATUS = re.compile(r"Still working on that in Hermes|Still on that in Hermes, \
                     r"|Still on \d+ requests in Hermes, the oldest \d+ seconds so far|No answer on that after \d+ seconds"
                     r"|I still have no proof that one started")
 ACTION_WORDS = re.compile(r"\b(start|kick\s*(?:it\s*)?off|run|set\s*up|approve|reject|eject|install|fix|deploy|launch|"
-                          r"restart|begin|build|schedule|spin\s*up|encrypt)\b", re.I)
+                          r"restart|begin|build|schedule|spin\s*up|encrypt|ask\s+(?:him|her|them))\b", re.I)
 QUESTION_LEAD = re.compile(r"^\W*(?:(?:and|so|okay|ok|well|hey|um|uh)\W+)*(what|why|how|when|where|who|which|is|are|was|were|"
                            r"did|does|do|has|have|had|will|would|should|tell|show|list|explain|describe|give|read|look|check|find|"
                            r"summari[sz]e|report)\b", re.I)
@@ -1872,6 +1872,14 @@ def install_downlink_opus_mono() -> bool:
     return opus_mono.install()
 
 
+@dataclass
+class TierSpeech:
+    text: str
+    sent_at: float
+    heard: bool = False
+    corrected: bool = False
+
+
 class Call:
     def __init__(self, manager, profile: str = ""):
         self.manager = manager
@@ -1918,6 +1926,7 @@ class Call:
         self.relay = LaneRelay.from_env() if (LaneRelay and HOST_DELEGATION and not self.multi) else None
         self.lane_said = {}  # delegation id -> (lane answer, entry id)
         self.spoken_for: dict = {}  # delegation id -> every line handed to a voice for it (lane cards never repeat)
+        self.tier_speech: dict[str, TierSpeech] = {}
         self.ask_dids: dict[str, str] = {}  # conductor ask text (lane_cards.request_key) -> delegation id
         self.item_of: dict[str, str] = {}  # delegation id -> request ledger item id
         self.earlier_cards: list[tuple[str, dict]] = []
@@ -2171,6 +2180,9 @@ class Call:
             audible = duplex.observe("primary", event) if duplex else True
             if isinstance(self.guest, guest_voice.GuestVoice) and self.guest.floor():
                 audible = False  # do not put muted primary words into the shared recap
+            if audible and kind == "turn.done" and (event.get("turn") or {}).get("role") == "assistant":
+                said = event["turn"].get("transcript") or self.protocol.turn_text["assistant"]
+                self.note_tier_speech(said)
             translated = self.protocol.from_provider(event, assistant_audible=audible)
         else:
             translated = self.protocol.from_mobile(event)
@@ -2500,8 +2512,12 @@ class Call:
             mode = json.loads(tiers.CONDUCTOR_STATE.read_text()).get("mode") or None
         except (OSError, ValueError, AttributeError):
             mode = None
-        return {"layout": text, "running": lane_layout.running(), "mode": mode,
-                "call_workers": len(getattr(self, "workers_running", ()))}
+        return {"layout": text, "answers": self.answer_lane_count(), "running": lane_layout.running(), "mode": mode,
+                 "call_workers": len(getattr(self, "workers_running", ()))}
+
+    @staticmethod
+    def answer_lane_count():
+        return sum(map(len, tiers.for_request(tiers.load()).values())) if TIERS_ON else 0
 
     def environment_facts(self, tv: bool = True) -> dict:
         """Every environment fact read now from its owner (files, read-only sqlite and, with tv, one loopback read of
@@ -2757,9 +2773,9 @@ class Call:
             if action and TIERS_ON and not self.multi and not self.leg and not self.approvals:
                 self.spawn(self.call_workers(did, request))
             self.watch_lane_cards(did, request)
-            if TIERS_ON:
+            if TIERS_ON and not action and not self.approvals:
                 self.spawn(self.tier_lanes(did, request))
-            else:
+            elif not TIERS_ON:
                 lanes = asyncio.ensure_future(self.fable_lanes(did, time.time(), request))
                 self.spawn(self.run_fable_lanes(did, request))
                 self.spawn(self.ttft_lane(did, request))
@@ -2799,7 +2815,11 @@ class Call:
             self.trace("delegation.done", did=did, s=round(time.monotonic() - began, 3), answer=answer[:4000],
                        closed=self.closed)
             answer = await self.ledger_answer(did, answer)
-            answer = self.finish_finding(did, answer)
+            if fast := self.tier_speech.get(did):
+                answer = await self.finish_tier_answer(did, fast, answer)
+                self.tier_speech.pop(did, None)
+            else:
+                answer = self.finish_finding(did, answer)
             if not answer:
                 self.counts["host_delegation_covered"] += 1  # the lane already said it
                 return
@@ -2834,7 +2854,8 @@ class Call:
 
     async def offer_finding(self, did, text, *, action):
         """Only a grounded agent's explicitly marked finding can go out before its final. Action proofs wait."""
-        if action or did in self.findings or self.closed or self.latest_did != did or self.floor_busy():
+        if (action or did in self.findings or did in self.tier_speech
+                or self.closed or self.latest_did != did or self.floor_busy()):
             return
         match = re.match(r"^\s*FINDING:\s+([^\n]{8,260}?[.!?])(?=\s)", text, re.I)
         if not match:
@@ -2842,7 +2863,8 @@ class Call:
         sentence = match[1]
         if await self.gate_claims(did, sentence, "background_partial") != sentence:
             return
-        if self.closed or self.latest_did != did or self.floor_busy() or did in self.findings:
+        if (self.closed or self.latest_did != did or self.floor_busy() or did in self.findings
+                or did in self.tier_speech):
             return
         self.findings[did] = sentence
         self.trace("delegation.finding", did=did, text=sentence)
@@ -3275,6 +3297,7 @@ class Call:
             snap = await self.status_read(topics, request)
             if "lanes" in topics:
                 snap["call_workers"] = len(getattr(self, "workers_running", ()))
+                snap["answer_lanes"] = self.answer_lane_count()
             text = live_status.render(snap)
         except Exception as exc:  # noqa: BLE001 - a broken reader is said, never guessed over
             snap, text = None, f"I couldn't read the live records just now ({type(exc).__name__}), so I can't say."
@@ -3430,7 +3453,7 @@ class Call:
         await asyncio.gather(*(work((did, i), binding) for i, binding in enumerate(bindings[:6])))
 
     async def tier_lanes(self, did, request):
-        """Tier races are trace-only: an unchecked count or diagnosis must never reach the speaker."""
+        """Offer fast speech once, then have the existing slower lanes check its central fact."""
         began, mode = time.monotonic(), tiers.conductor_mode()
         cfg = tiers.for_request(tiers.load(), mode)  # turbo adds the semantic-router fast lane; normal drops it
         if mode != "normal":
@@ -3440,21 +3463,89 @@ class Call:
         context = tiers.snapshot(self.context_text, list(self.protocol.exchanges), live=live,
                                  ledger=self.ledger_brief(did, 2500, proof_rule=False))
 
+        def current():
+            return (not self.closed and getattr(self, "latest_did", did) == did
+                    and did not in self.__dict__.get("hermes_done", ()))
 
-        async def one(name):
-            # The fast lane answers in about a second and never waits; the medium and slow lanes get the block.
-            found = "" if name == "fast" else await self.recall_text(did, request, call_recall.LANE_WAIT)
-            return name, await tiers.race(self.manager.http, name, cfg[name],
-                                          context + (f"\n\n{found}" if found else ""), request)
-
-        for job in asyncio.as_completed([one(name) for name in tiers.DEADLINE if cfg.get(name)]):
-            name, (text, model, first_s, errors) = await job
+        async def one(name, extra=""):
+            text, model, first_s, errors = await tiers.race(self.manager.http, name, cfg[name], context + extra, request)
             self.trace("lanes.tier", did=did, tier=name, model=model, first_s=first_s, text=text[:500], errors=errors,
                        s=round(time.monotonic() - began, 3))
-            quiet = (self.closed or getattr(self, "latest_did", did) != did
-                     or did in self.__dict__.get("hermes_done", set()))
-            if text and not quiet:
-                self.trace("lanes.tier_claim_held", did=did, tier=name)
+            return name, text
+
+        slow = [name for name in tiers.DEADLINE if name != "fast" and cfg.get(name)]
+        if slow:
+            self.recall_start(did, request)
+        _, text = await one("fast") if cfg.get("fast") else ("fast", "")
+        fast = None
+        if text and current():
+            if (live_status.topics(request) or self.claims_work(text) or tiers.HANDOFF.search(text)
+                    or await self.gate_claims(did, text, "tier_fast") != text):
+                self.trace("lanes.tier_claim_held", did=did, tier="fast")
+            elif current() and not self.__dict__.get("spoken_for", {}).get(did):
+                fast = TierSpeech(speech_scrub.scrub_speech(text), time.monotonic())
+                self.tier_speech[did] = fast
+                self.speak_for(did, text, lane=True)
+                self.trace("lanes.spoken", did=did, tier="fast", first=True, text=text)
+
+        if not slow or not current():
+            return
+        found = await self.recall_text(did, request, call_recall.LANE_WAIT)
+        if not current():
+            return
+        extra = (f"\n\n{found}" if found else "") + (tiers.REVIEW + json.dumps(fast.text) if fast else "")
+        jobs = [asyncio.create_task(one(name, extra)) for name in slow]
+        try:
+            for job in asyncio.as_completed(jobs):
+                name, text = await job
+                if not fast:
+                    continue
+                line = tiers.correction(fast.text, text)
+                if (line and current() and not fast.corrected and not self.claims_work(line)
+                        and not tiers.HANDOFF.search(line)
+                        and await self.gate_claims(did, line, "tier_correction") == line
+                        and await self.tier_heard(did, fast) and current() and not fast.corrected):
+                    fast.corrected = True
+                    self.speak_for(did, line, lane=True)
+                    self.trace("lanes.spoken", did=did, tier=name, correction=True, text=line)
+        finally:
+            for job in jobs:
+                job.cancel()
+
+    def note_tier_speech(self, said):
+        did = getattr(self, "latest_did", None)
+        fast = self.tier_speech.get(did) if did else None
+        if (fast and not fast.heard and isinstance(said, str)
+                and self.input_loud_at <= fast.sent_at <= self.output_loud_at
+                and tiers.words(fast.text) == tiers.words(said)):
+            fast.heard = True
+            self.trace("lanes.heard", did=did, tier="fast", text=said)
+
+    async def tier_heard(self, did, fast):
+        until = time.monotonic() + 3
+        while not self.closed and self.latest_did == did and self.input_loud_at <= fast.sent_at:
+            if fast.heard and not self.floor_busy():
+                return True
+            if time.monotonic() >= until:
+                break
+            await asyncio.sleep(0.05)
+        return False
+
+    async def finish_tier_answer(self, did, fast, answer):
+        if self.closed or self.latest_did != did:
+            return ""
+        text = re.sub(r"^\s*FINDING:\s*", "", answer, flags=re.I).strip()
+        if fast.corrected:
+            return ""
+        if not await self.tier_heard(did, fast):
+            # If the fast line wasn't actually read, Hermes is the ordinary fallback, not a correction.
+            if not self.closed and self.latest_did == did and not fast.heard:
+                return tiers.CORRECTION.sub("", text)
+            return ""
+        line = tiers.correction(fast.text, text, hermes=True)
+        if line:
+            self.trace("delegation.correction", did=did, source="hermes_after_tier", text=line)
+        return line
 
     def watch_lane_cards(self, did, request):
         """The TV conductor runs lanes for this request (it reads our delegation.start): watch for their cards."""

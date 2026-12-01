@@ -181,13 +181,11 @@ already saw it. Keep Telegram, chat history, and owner messages local.
 
 ## Model lanes (fast, medium, slow)
 
-When the voice hands a request to Hermes, three lane tiers start at once beside Hermes's own agent turn:
-fast = Haiku 5.5 + gpt-6-luna, medium = Sonnet 5.5 + gpt-6.1-terra, slow = Opus 5.5 + gpt-6.2-sol
-(`voice-adapter/tiers.py`; the newest of each tier in the Codex catalog for a ChatGPT account).
-Models race within a tier. Every lane gets the same context: the chat brief plus the call's recent turns.
-The first real answer is spoken; a later tier, and Hermes's own answer, speak only if they add something
-(at most three spoken parts per request). Lanes go quiet once a newer request starts or Hermes answers.
-Lanes reply SKIP for phone, screen, file or action requests, which leaves those to Hermes.
+When the voice delegates a question, the fast tier races beside the Hermes turn. The first short, usable fast
+answer goes to the voice. Slower tiers get the same call context plus that answer and return a correction or SKIP.
+The adapter checks the audio timestamp and transcript before sending one correction. It drops stale corrections
+after a newer ask. Hermes is the fallback when no fast answer was heard. Action requests get an acknowledgment;
+Hermes handles the action. Answer-lane counts are separate from running background TV agent jobs.
 
 `lane_server.py` (LaunchAgent `com.zer0.z0live.lanes`, 127.0.0.1:8646) makes plain model calls through the
 primary profile's logins: the Claude subscription, and a separate Hermes Codex login for GPT
@@ -198,7 +196,8 @@ restores the older instant/Fable/relay lanes.
 
 Check one request end to end (real GPT-Live, synthetic speech, real lanes, Hermes faked after 20 s):
 `PROBE_HERMES_DELAY=20 PROBE_ASK="Can you find out how deep the Mariana Trench is?" Z0LIVE_TIERS=on ... context_probe.py`;
-the receipt's `spoken` lists when each part was said, and the trace has `lanes.tier` / `lanes.spoken` rows.
+the receipt's `spoken` lists when each part was said. The trace has `lanes.tier` for model results,
+`lanes.spoken` for lines sent to the voice, and `lanes.heard` when the fast line was confirmed in audio and transcript.
 
 ### Opt in to the Gemma fast lane
 

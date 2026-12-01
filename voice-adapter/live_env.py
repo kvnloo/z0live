@@ -281,9 +281,11 @@ def render(facts: dict, now: float | None = None) -> str:
     lines.append(f"- TV (z0 lanes app): {present}{why}; page showing: {_v(tv.get('page'))}.")
 
     lanes = facts.get("lanes") or {}
-    lane_line = f"- Lanes attached: {_v(lanes.get('layout'))}"
+    if lanes.get("answers") is not None:
+        lines.append(f"- Answer lanes attached: {lanes['answers']} (racing on every ask sent to Hermes for an answer).")
+    lane_line = f"- Lane layout: {_v(lanes.get('layout'))}"
     if lanes.get("running") is not None:
-        lane_line += f" TV conductor lanes running now: {lanes['running']}"
+        lines.append(f"- Background TV agent jobs running: {lanes['running']}.")
     if lanes.get("call_workers") is not None:
         lane_line += f" Workers running on this call: {lanes['call_workers']}"
     lane_line += f"; conductor mode {lanes['mode']}." if lanes.get("mode") else "."
