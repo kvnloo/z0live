@@ -175,15 +175,16 @@ class Replay(unittest.IsolatedAsyncioTestCase):
                                         "how many lanes are running right now?")
         self.assertIn("As of 23:49:19:", status)
         self.assertIn("2 TV lanes running (2 gpt-6.2-sol)", status)
-        self.assertIn("3 kanban cards running (t_9a54606c, t_47402876, t_af0dc821)", status)
+        self.assertIn("3 kanban cards running.", status)  # the ids stay in the records, not in the voice's words
+        self.assertNotIn("t_9a54606c", status)
         _, status = await self.run_path("T", 23, AT_412, "x running.", "are the hill climbs still running?")
-        self.assertIn("z0live TV dashboard hill climb (328934019fc6): every 120m, last ran 22:09, ok, next 00:09", status)
-        self.assertIn("z0live-intel-climb (bb9f40de45bc): every 60m, last ran 23:23, ok, next 00:23", status)
+        self.assertIn("z0live TV dashboard hill climb: every 120m, last ran 22:09, ok, next 00:09", status)
+        self.assertIn("z0live-intel-climb: every 60m, last ran 23:23, ok, next 00:23", status)
 
     async def test_true_claims_that_cite_a_record_still_pass(self):
         said, _ = await self.run_path("B", 160, AT_412, "The past-week sweep t_9a54606c is running.",
                                       "say more about that")
-        self.assertIn("The past-week sweep t_9a54606c is running.", said)
+        self.assertIn("The past-week sweep card is running.", said)
         self.assertNotIn(ls.CANT_CONFIRM, said)
         said, _ = await self.run_path("B", 160, AT_412, "It is 72 degrees outside.", "what's the weather")
         self.assertIn("It is 72 degrees outside.", said)
@@ -251,7 +252,7 @@ class Replay(unittest.IsolatedAsyncioTestCase):
     async def test_a_named_card_contradicted_by_the_board_is_corrected(self):
         said, _ = await self.run_path("B", 992, AT_412, "t_47402876 hasn't started; no one picked it up.",
                                       "say more about that")
-        self.assertIn("t_47402876 is running as of 23:58:59.", said)
+        self.assertIn("The card is running as of 23:58:59.", said)
 
 
 if __name__ == "__main__":

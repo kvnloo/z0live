@@ -53,10 +53,12 @@ class RollingRestartTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(os.environ, {
             "HERMES_VOICE_ENGINE": "gpt-live", "Z0LIVE_GUEST": "off",
             "HERMES_VOICE_HANDOFF": "off", "HERMES_MOBILE_VOICE_TRACE": "0",
+            "Z0LIVE_OPENAI_HERMES_PROFILE": "fixture",
         }))
         self.enterContext(patch.multiple(live, CHAT_CONTINUITY=False, HOST_DELEGATION=False, DRAIN_SECONDS=10))
         self.enterContext(patch.object(live.call_brief, "build", return_value="Synthetic local probe"))
         self.enterContext(patch.object(live, "codex_headers", return_value={"Authorization": "Bearer fixture"}))
+        self.enterContext(patch.object(live, "_hermes_openai_login", return_value=("fixture", "workspace")))
         config = RTCConfiguration(iceServers=[])
 
         def peer():

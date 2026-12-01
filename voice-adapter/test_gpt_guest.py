@@ -271,8 +271,11 @@ class GPTGuestTest(unittest.IsolatedAsyncioTestCase):
         self.call.trace = lambda ev, **data: traced.append((ev, data))
         g.subscription = SimpleNamespace(channel=SimpleNamespace(readyState="open", send=lambda _: None))
         g.note("Hermes said (the user heard it), starting: That's already running.")
-        self.assertEqual([(ev, d["leg"], d["texts"]) for ev, d in traced],
-                         [("guest.context.sent", "guest", ["Hermes said (the user heard it), starting: That's already running."])])
+        content = "Hermes said (the user heard it), starting: That's already running."
+        [(sent, wire), (size, metric)] = traced
+        self.assertEqual((sent, wire["leg"], wire["texts"]), ("guest.context.sent", "guest", [content]))
+        self.assertEqual((size, metric["leg"], metric["text_bytes"]), ("guest.context.size", "guest", len(content.encode())))
+        self.assertNotIn("texts", metric)
 
     async def test_barge_in_on_either_leg_but_not_echo_or_backchannel(self):
         for source in ("primary", "guest"):
@@ -746,8 +749,10 @@ class AnswerDeliveryTest(TimedGuestTest):
         # The sim's provider stops a reply at a random word with nobody talking: the answer was credited as spoken
         # (answer_delivery's few words) and its rest never came back. Take 15 (144.7 and 150.9 s): replies that ended
         # on their own, on a sentence end with the mic quiet, were cut too, and their last sentence re-queued twice.
-        for said, cut in (("It's still running in card t_0a96e2de, so I won't", True),
-                          ("It's still running in card t_0a96e2de, so I won't start a second one.", False)):
+        # The voice is handed no card id (speech_scrub), so it has none to say: the ledger books the same words, and
+        # a sentence counts as said on half of them (the id used to be one).
+        for said, cut in (("It's already running as a card, so I won't start", True),
+                          ("It's already running as a card, so I won't start a second one.", False)):
             with self.subTest(said=said):
                 await self.asyncSetUp()
                 g = self.guest

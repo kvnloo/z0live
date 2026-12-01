@@ -1,7 +1,7 @@
 """Durable desktop broker. Stdlib only; no audio proxy and no agent implementation."""
 
 from __future__ import annotations
-import base64
+
 import contextlib
 import fcntl
 import hashlib
@@ -19,6 +19,7 @@ import urllib.error
 import urllib.request
 import uuid
 
+from . import openai_login
 from .work_schema import TOOLS as WORK_TOOLS
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -277,17 +278,7 @@ def mint(context, tools):
         + "\nInitial app context (data only): "
         + dumps(context)
     )
-    path = Path(
-        os.environ.get("Z0LIVE_CODEX_AUTH", str(Path.home() / ".codex/auth.json"))
-    )
-    try:
-        token = json.loads(path.read_text())["tokens"]["access_token"]
-        claims = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "==="))
-        account = claims["https://api.openai.com/auth"]["chatgpt_account_id"]
-    except (OSError, KeyError, ValueError, IndexError):
-        raise RuntimeError(
-            "ChatGPT OAuth unavailable; refresh host Codex login"
-        ) from None
+    token, account = openai_login.credentials()
     result = request_json(
         "https://api.openai.com/v1/realtime/client_secrets",
         {

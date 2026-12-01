@@ -194,7 +194,7 @@ class SharedContextTest(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         self.assertIn(f"turn {guest_voice.SHARE_EVERY - 1}", self.updates()[-1])
 
-    async def test_refresh_routes_same_snapshot_to_both_voices(self):
+    async def test_refresh_sends_full_snapshot_to_grok_not_gpt_live(self):
         self.call.guest = self.guest
         self.call.brief = "Opening brief"
         self.call.call_recap = mobile_live.Call.call_recap
@@ -207,10 +207,11 @@ class SharedContextTest(unittest.IsolatedAsyncioTestCase):
             mobile_live.Call.refresh_guest_context(self.call)
         live.assert_called_once()
         await self.settle()
-        [snapshot] = primary
-        self.assertIn(f"<shared_call_context>\n{snapshot}\n</shared_call_context>", self.updates()[-1])
+        self.assertEqual(primary, [])
+        update = self.updates()[-1]
+        self.assertIn("<shared_call_context>", update)
         for fact in ("Opening brief", "lavender compass", "TV is idle", "Current request ledger"):
-            self.assertIn(fact, snapshot)
+            self.assertIn(fact, update)
 
     async def test_hermes_turn_note_has_no_speakable_label(self):
         # 13:39 call: Grok said "Same line now. Hermes said: Cool..." because the note began "Hermes said:"

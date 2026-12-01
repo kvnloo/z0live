@@ -76,7 +76,8 @@ VOICE_ENV="    <key>HERMES_BIN</key><string>$HOME/.hermes/hermes-agent/.hermes/b
     <key>Z0LIVE_HANDOFF_FILE</key><string>$DATA/handoff.json</string>
     <key>Z0LIVE_DESKTOP</key><string>$REPO/desktop</string>
     <key>Z0LIVE_DATA</key><string>$DATA/core</string>
-    <key>Z0LIVE_TIERS</key><string>on</string>"
+    <key>Z0LIVE_TIERS</key><string>on</string>
+    <key>Z0LIVE_TOPIC_DEPTH</key><string>1</string>"
 VOICE_KEEPALIVE='<dict><key>SuccessfulExit</key><false/></dict>'
 plist com.zer0.z0live.voice 'voice-slot 9168' "$VOICE_ENV" "$VOICE_KEEPALIVE"
 plist com.zer0.z0live.voice-next 'voice-slot 9169' "$VOICE_ENV" "$VOICE_KEEPALIVE"
@@ -94,6 +95,7 @@ plist com.zer0.z0live.proxy dashboard_proxy.py "    <key>Z0LIVE_VOICE_SLOTS</key
 CORE_ENV="    <key>Z0LIVE_DATA</key><string>$DATA/core</string>
     <key>Z0LIVE_PORT</key><string>8791</string>
     <key>Z0LIVE_LANES_FANOUT</key><string>on</string>
+    <key>Z0LIVE_PRIMARY_HOST_PROFILE</key><string>$PRIMARY_PROFILE</string>
     <key>Z0LIVE_HERMES_BIN</key><string>$HOME/.hermes/hermes-agent/.hermes/bin/hermes</string>
     <key>Z0LIVE_HERMES_SOURCE</key><string>$HOME/.hermes/hermes-agent</string>"
 mkdir -p "$DATA/core"; chmod 700 "$DATA/core"
