@@ -1,6 +1,7 @@
 import asyncio
 import os
 import tempfile
+import threading
 import unittest
 from collections.abc import Callable
 from pathlib import Path
@@ -67,6 +68,37 @@ class CredentialTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CallWorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_two_requests_reach_separate_host_slots_during_dashboard_403(self):
+        async with GatedDashboard() as dash, ClientSession() as http:
+            call = live.Call(live.Manager(http), profile='fixture')
+            self.addAsyncCleanup(call.close, 'test')
+            call.token, call.chat = 'expired', 'sample-chat'
+            loop = asyncio.get_running_loop()
+            entered, release = asyncio.Event(), threading.Event()
+            requests = []
+
+            def host(text, profile, own_lane):
+                requests.append(text)
+                if len(requests) >= 2:
+                    loop.call_soon_threadsafe(entered.set)
+                release.wait(3)
+                return 'host answer'
+
+            with patch.object(live.chat_continuity, 'WS', dash.url), \
+                    patch.object(live.chat_continuity, 'chat_memory', return_value=''), \
+                    patch.object(live.turn_preflight, 'read', return_value=''), \
+                    patch.object(live, 'run_hermes', host):
+                jobs = [asyncio.create_task(call.ask_hermes(did, 'Inspect ' + did)) for did in ('first', 'second')]
+                try:
+                    await asyncio.wait_for(entered.wait(), 2)
+                    self.assertEqual(len(call.host_slots.running), 2)
+                finally:
+                    release.set()
+                    answers = await asyncio.gather(*jobs)
+            self.assertEqual(answers, ['host answer', 'host answer'])
+            self.assertFalse(dash.seen)
+            self.assertGreaterEqual(len(dash.dials), 2)
+
     async def test_layout_dispatches_two_overlapping_workers_and_reports_running_count(self):
         call = live.Call(live.Manager(None), profile='fixture')
         self.addAsyncCleanup(call.close, 'test')
