@@ -352,7 +352,7 @@ STATUS = re.compile(r"Still working on that in Hermes|Still on that in Hermes, \
                     r"|Still on \d+ requests in Hermes, the oldest \d+ seconds so far|No answer on that after \d+ seconds"
                     r"|I still have no proof that one started")
 ACTION_WORDS = re.compile(r"\b(start|kick\s*(?:it\s*)?off|run|set\s*up|approve|reject|eject|install|fix|deploy|launch|"
-                          r"restart|begin|build|schedule|spin\s*up|encrypt)\b", re.I)
+                          r"restart|begin|build|schedule|spin\s*up|encrypt|ask\s+(?:him|her|them))\b", re.I)
 QUESTION_LEAD = re.compile(r"^\W*(?:(?:and|so|okay|ok|well|hey|um|uh)\W+)*(what|why|how|when|where|who|which|is|are|was|were|"
                            r"did|does|do|has|have|had|will|would|should|tell|show|list|explain|describe|give|read|look|check|find|"
                            r"summari[sz]e|report)\b", re.I)
