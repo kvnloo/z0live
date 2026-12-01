@@ -17,7 +17,7 @@ class LiveFacts(unittest.TestCase):
             p = Path(d) / "state.json"
             p.write_text(json.dumps(st))
             s = tiers.live_facts(now=1000, path=p)
-        self.assertIn("Lanes running now: 1 (1 terra 6.1)", s)
+        self.assertIn("TV conductor jobs running now (not voice lanes): 1 (1 terra 6.1)", s)
         self.assertIn("running: OSS factory status (terra 6.1, 10 s)", s)
         self.assertIn("finished 1 min ago, Sandbox count: 9 boat sandboxes live, all idle.", s)
         self.assertNotIn("Broken", s)

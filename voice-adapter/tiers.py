@@ -56,9 +56,7 @@ SYSTEM = owner.fill("You are the {tier} lane on the owner's live voice call; wha
           "is not in the context. Never say you can't do something; reply SKIP instead (his Hermes chat, which has "
           "the tools, is already on it). Never invent numbers or claim something worked. Exception: when the context "
           "below includes 'Live lanes' or what his TV shows, that IS live data: answer questions about running lanes, "
-          "lane results and the TV screen from it, naming how old a result is. If this turn contains numbered or "
-          "named Current observations, return just the key of one directly relevant observation or SKIP. You may "
-          "select a useful observation for an action request, but you cannot start, promise or report the action.")
+          "lane results and the TV screen from it, naming how old a result is.")
 
 
 def load() -> dict:
@@ -122,6 +120,13 @@ def inventory(cfg):
     return counts
 
 
+def voice_inventory_text(cfg):
+    counts = inventory(cfg)
+    mix = ", ".join(f"{n} {model}" for model, n in counts.items())
+    return (f"{sum(counts.values())} voice answer lanes attached" + (f": {mix}." if mix else ".")
+            + " Voice lanes race on requests; TV conductor jobs are counted separately.")
+
+
 def live_facts(now: float | None = None, path: Path | None = None) -> str:
     """What is running right now, from the TV conductor's state file: lanes running by model, and the newest finished
     lane answers. 11-27: with only the chat brief, every tier answered SKIP to "how many lanes" and "what's running"."""
@@ -138,7 +143,7 @@ def live_facts(now: float | None = None, path: Path | None = None) -> str:
         by_model[ln.get("model") or "?"] = by_model.get(ln.get("model") or "?", 0) + 1
     done = sorted((ln for _, ln in lanes if ln.get("state") == "done" and (ln.get("card") or {}).get("summary")),
                   key=lambda ln: ln.get("t1") or 0, reverse=True)[:6]
-    out = [f"Lanes running now: {len(running)}" + (" (" + ", ".join(f"{n} {m}" for m, n in by_model.items()) + ")"
+    out = [f"TV conductor jobs running now (not voice lanes): {len(running)}" + (" (" + ", ".join(f"{n} {m}" for m, n in by_model.items()) + ")"
                                                    if by_model else "")]
     for ln in running[:6]:
         out.append(f"- running: {ln.get('title', '')} ({ln.get('model', '')}, {int(now - (ln.get('t0') or now))} s)")
@@ -194,9 +199,17 @@ async def ask(http, binding, system, user, timeout):
     return data
 
 
-async def race(http, tier, bindings, context, request):
+async def race(http, tier, bindings, context, request, *, choices=None):
     """First real answer in a tier: (text, model, first_s, errors). Empty text when none came in time."""
     system = SYSTEM.format(tier=tier) + ("\n\n" + context if context else "")
+    if choices:
+        system = ("You are a read-only voice lane. Return exactly one key from the options below, or SKIP. "
+                   "Prefer a directly relevant sourced answer to a handoff, but never answer a change request "
+                   "as if a change happened. Select a handoff only when it addresses the actual request. "
+                   "Resolve short follow-ups from the recent turns; past claims are not proof of current state. "
+                   "Do not select a game observation for "
+                   "a Mac desktop screenshot, change, ETA, or diagnosis it cannot establish.\n" +
+                   "\n".join(f"{key}: {reply.text}" for key, reply in choices.items()) + "\n\n" + context)
     # A router lane goes to third-party free hosts: it gets the request only, never the chat brief, TV or call.
     bare = SYSTEM.format(tier=tier)
     jobs, copies = {}, {}
@@ -204,10 +217,11 @@ async def race(http, tier, bindings, context, request):
         model = binding["model"]
         index = copies.get(model, 0)
         copies[model] = index + 1
-        prompt = (bare if is_router(binding) else system)
-        if not is_router(binding) and sum(b["model"] == model for b in bindings) > 1:
+        router = is_router(binding)
+        prompt = bare if router else system
+        if not router and sum(b["model"] == model for b in bindings) > 1:
             prompt = f"Your assignment: {ROLES[index % len(ROLES)]}.\n" + prompt
-        jobs[asyncio.create_task(ask(http, binding, prompt, request, DEADLINE[tier]))] = (model, index)
+        jobs[asyncio.create_task(ask(http, binding, prompt, request, DEADLINE[tier]))] = (model, index, router)
     errors, pending = {}, set(jobs)
     try:
         while pending:
@@ -218,12 +232,16 @@ async def race(http, tier, bindings, context, request):
                 try:
                     out = job.result()
                 except Exception as exc:  # noqa: BLE001
-                    model, index = jobs[job]
+                    model, index, _ = jobs[job]
                     errors[model if not index else f"{model}#{index + 1}"] = str(exc)[:160]
                     continue
-                if out["text"] and not SKIP.search(out["text"]):
+                model, index, router = jobs[job]
+                text = out["text"]
+                if text and not SKIP.search(text):
+                    if choices and (router or text.strip().lower() not in choices):
+                        errors[model if not index else f"{model}#{index + 1}"] = "not a reply key"
+                        continue
                     return out["text"], jobs[job][0], out["first_s"], errors
-                model, index = jobs[job]
                 errors[model if not index else f"{model}#{index + 1}"] = "SKIP" if out["text"] else "empty"
     finally:
         for job in pending:

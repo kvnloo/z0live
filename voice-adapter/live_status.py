@@ -358,7 +358,7 @@ def render(snap: dict) -> str:
         if "voice_lanes" in snap:
             voice = snap["voice_lanes"]
             mix = ", ".join(f"{n} {model}" for model, n in voice.items())
-            parts.append(f"{_plural(sum(voice.values()), 'voice lane')} attached and ready"
+            parts.append(f"{_plural(sum(voice.values()), 'voice lane')} attached for answer races"
                          + (f" ({mix})." if mix else "."))
         if "lanes" in snap:
             lanes = snap["lanes"]

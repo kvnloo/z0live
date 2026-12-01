@@ -281,7 +281,7 @@ class CallEnvironmentTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.to_thread(read, call)
         seen = {}
 
-        async def race(http, name, bindings, context, request):
+        async def race(http, name, bindings, context, request, *, choices=None):
             seen[name] = context
             return "", "", 0.0, []
         with patch.object(live.tiers, "race", race), patch.object(live.tiers, "conductor_mode", return_value="normal"), \

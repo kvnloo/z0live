@@ -120,7 +120,7 @@ class Replay(unittest.IsolatedAsyncioTestCase):
         call, sent = self.call_at(at, lanes)
         try:
             if path == "T":
-                async def race(http, name, bindings, context, req):
+                async def race(http, name, bindings, context, req, *, choices=None):
                     return claim, "gpt-6.1-terra", 0.4, []
                 with mock.patch.object(live.tiers, "load", return_value={"fast": [{"provider": "x", "model": "y"}]}), \
                         mock.patch.object(live.tiers, "race", side_effect=race):

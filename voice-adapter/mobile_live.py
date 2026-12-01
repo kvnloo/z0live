@@ -50,6 +50,7 @@ import tiers  # noqa: E402 - sibling module (fast/medium/slow model lanes)
 import lane_cards  # noqa: E402 - sibling module (the TV conductor's lane cards, spoken on their call)
 import lane_layout  # noqa: E402 - sibling module (the lanes attached to the conversation)
 import game_facts  # noqa: E402
+import lane_replies  # noqa: E402
 import ledger as request_ledger  # noqa: E402 - sibling module (the request ledger: asks, promises, proof, results)
 import quiet_mode  # noqa: E402
 import speech_scrub  # noqa: E402 - sibling module (words for a voice carry no internal id)
@@ -2501,9 +2502,7 @@ class Call:
         except (OSError, ValueError, AttributeError):
             mode = None
         if TIERS_ON:
-            voice_lanes = tiers.inventory(tiers.for_request(tiers.load(), mode))
-            mix = ", ".join(f"{n} {model}" for model, n in voice_lanes.items())
-            text = f"{sum(voice_lanes.values())} voice lanes attached and ready" + (f": {mix}." if mix else ".")
+            text = tiers.voice_inventory_text(tiers.for_request(tiers.load(), mode))
         return {"layout": text, "running": lane_layout.running(), "mode": mode}
 
     def environment_facts(self, tv: bool = True) -> dict:
@@ -3409,33 +3408,49 @@ class Call:
         return summary if summary and await self.gate_claims(did, summary, source) == summary else ""
 
     async def tier_lanes(self, did, request):
-        """Only observations rendered from a live source can reach the speaker."""
+        """Model lanes can select a sourced answer or a bounded handoff, not write spoken claims."""
         began, mode = time.monotonic(), tiers.conductor_mode()
         cfg = tiers.for_request(tiers.load(), mode)  # turbo adds the semantic-router fast lane; normal drops it
         if mode != "normal":
             self.trace("lanes.mode", did=did, mode=mode, fast=[b["model"] for b in cfg.get("fast", [])])
 
         facts, source = {}, None
-        if cfg and game_facts.GAME.search(request) and Call.owner_features_allowed(self):
-            facts, source = await game_facts.read(self.manager.http)
+        tv = card = None
+        private = bool(cfg) and getattr(self, "profile", "guest") != "guest"
+        if private:
+            async def game():
+                return await game_facts.read(self.manager.http) if game_facts.GAME.search(request) else ({}, None)
+
+            async def screen():
+                return await asyncio.to_thread(live_env.tv_now) if re.search(r"\b(?:TV|screen|dashboard)\b", request, re.I) else None
+
+            async def task_status():
+                ids = set(lane_replies.CARD_ID.findall(request))
+                if len(ids) == 1:
+                    try:
+                        return await asyncio.wait_for(asyncio.to_thread(lane_replies.read_card, ids.pop()), 0.6)
+                    except TimeoutError:
+                        return None
+                return None
+
+            (facts, source), tv, card = await asyncio.gather(game(), screen(), task_status())
             self.trace("lanes.live_read", did=did, source=source, keys=sorted(facts),
                        s=round(time.monotonic() - began, 3))
+        choices = lane_replies.choices(cfg, facts, source, tv, card) if private else {}
 
         def offer(key, lane):
-            if (key not in facts or self.closed or getattr(self, "latest_did", did) != did
+            if (key not in choices or self.closed or getattr(self, "latest_did", did) != did
                     or did in self.__dict__.get("hermes_done", ()) or did in self.findings):
                 return False
-            text = facts[key]
-            self.findings[did] = text
-            self.trace("lanes.spoken", did=did, tier=lane, source=source, key=key,
-                       s=round(time.monotonic() - began, 3), text=text)
-            self.speak_for(did, text, lane=True)
+            reply = choices[key]
+            self.findings[did] = reply.text
+            self.trace("lanes.spoken", did=did, tier=lane, source=reply.source, key=key, kind=reply.kind,
+                       s=round(time.monotonic() - began, 3), text=reply.text)
+            self.speak_for(did, reply.text, lane=True)
             return True
 
         offer(game_facts.direct_key(request), "records")
-        observations = "\n".join(f"{key}: {text}" for key, text in facts.items())
-        live = "\n\n".join(x for x in (f"Current observations:\n{observations}" if facts else "",
-                                     Call.environment_text(self), live_picture()) if x)
+        live = "\n\n".join(x for x in (Call.environment_text(self), live_picture()) if x)
         context = tiers.snapshot(self.context_text, list(self.protocol.exchanges), live=live,
                                  ledger=self.ledger_brief(did, 2500, proof_rule=False))
 
@@ -3443,8 +3458,9 @@ class Call:
         async def one(name):
             # The fast lane answers in about a second and never waits; the medium and slow lanes get the block.
             found = "" if name == "fast" else await self.recall_text(did, request, call_recall.LANE_WAIT)
+            opts = {"choices": choices} if choices else {}
             return name, await tiers.race(self.manager.http, name, cfg[name],
-                                          context + (f"\n\n{found}" if found else ""), request)
+                                          context + (f"\n\n{found}" if found else ""), request, **opts)
 
         for job in asyncio.as_completed([one(name) for name in tiers.DEADLINE if cfg.get(name)]):
             name, (text, model, first_s, errors) = await job
