@@ -224,12 +224,7 @@ UPSTREAM = f"http://{UPSTREAM_HOST}"
 SIGNALING = "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas"
 MODEL = "gpt-live-1-codex"
 GPT_VOICE = "sol"
-# A live-environment change goes to GPT-Live as a session.update (new instructions) beside a developer context note.
-# The subscription endpoint is not documented to honour session.update (11-16: it ignored signaling instructions),
-# so the context note is the delivery that is known to land; a provider error answering the update turns it off for
-# the call and never reaches the phone. Z0LIVE_GPT_SESSION_UPDATE=0 sends the note alone.
-GPT_SESSION_UPDATE = os.environ.get("Z0LIVE_GPT_SESSION_UPDATE", "1") != "0"
-ENV_UPDATE_ERROR_WINDOW = 5.0  # seconds after a session.update in which a provider error is attributed to it
+
 MAX_CALL_SECONDS = max(1, int(os.environ.get("HERMES_VOICE_MAX_CALL_SECONDS", "14400")))
 PROVIDER_CAP_SECONDS = max(10, int(os.environ.get("HERMES_VOICE_PROVIDER_CAP_SECONDS", "7200")))
 MAX_CALLS = 2
@@ -1959,8 +1954,6 @@ class Call:
         self.env_sent_at = float("-inf")
         self.env_dirty = asyncio.Event()
         self.tv_state: dict | None = None  # the TV server's /api/needs `tv` verdict (needs_voice), None = not read yet
-        self.gpt_session_update = GPT_SESSION_UPDATE  # off for the rest of the call once the endpoint rejects it
-        self.env_update_at = float("-inf")  # when a GPT session.update was last sent (its error is attributed to it)
 
         if self.engine not in ("gpt-live", "grok"):  # on_device (STT -> model -> TTS) is not built yet
             self.trace("engine.unavailable", wanted=self.engine, using="gpt-live")
@@ -2111,12 +2104,10 @@ class Call:
         if room and not from_provider and kind not in (
                 "session.input_audio.mute", "session.input_audio.unmute", "session.close", "session.closed"):
             return
-        if from_provider and kind == "error" and self.env_update_rejected(event):
-            return  # the endpoint refused the environment session.update: the context note carries it instead
-        if (from_provider and kind == "session.updated"
-                and time.monotonic() - self.__dict__.get("env_update_at", float("-inf")) <= ENV_UPDATE_ERROR_WINDOW):
-            self.counts["env_session_update_ok"] += 1
-            self.trace("env.session_update_accepted")
+        if from_provider and not self.leg and kind == "error":
+            error = event.get("error")
+            if isinstance(error, dict) and error.get("code") == "immutable_field_update":
+                self.trace("env.session_update_rejected", detail=str(error.get("message", ""))[:300], code=error["code"])
         readback_final = False
         self.trace("rx", src="provider" if from_provider else "mobile", type=kind, event=slim(event))
         self.counts[("provider:" if from_provider else "mobile:") + kind] += 1
@@ -2558,9 +2549,7 @@ class Call:
         return changed
 
     def deliver_environment(self, reason: str):
-        """The newest block to whichever engine runs this call: Grok gets new instructions (session.update, only
-        `instructions`); GPT-Live gets a session.update (while the endpoint accepts it) and a silent developer
-        note; a second voice gets it too. Lanes and Hermes prompts read environment_text() when they are built."""
+        """Refresh Grok instructions or append silent GPT-Live context. GPT-Live instructions are immutable."""
         self.env_stamp = time.time()
         text = Call.environment_text(self, self.env_stamp)
         if not text or self.closed:
@@ -2576,36 +2565,14 @@ class Call:
             sent = self.leg.refresh(self.voice_persona())
             self.trace("env.sent", reason=reason, engine=engine, via="session.update" if sent else "pending", chars=len(text))
         else:
-            via = ["context"]
-            if self.gpt_session_update and self.provider_ready:
-                self.env_update_at = time.monotonic()
-                self.send({"type": "session.update", "session": {"instructions": self.voice_persona()}}, True,
-                          turn_id=self.trace.turn_id)
-                via.insert(0, "session.update")
             for event in self.brief_events("Live environment update. " + text):
                 self.send(event, True, turn_id=self.trace.turn_id)
-            self.trace("env.sent", reason=reason, engine=engine, via="+".join(via), chars=len(text))
+            self.trace("env.sent", reason=reason, engine=engine, via="context", chars=len(text))
         if isinstance(self.guest, guest_voice.GuestVoice):
             self.refresh_guest_context()
         elif isinstance(self.guest, GPTGuest) and self.guest.config and not self.guest.closed:
             self.guest.note(text)
 
-    def env_update_rejected(self, event) -> bool:
-        """A provider error just after a GPT session.update is that update's: swallow it (never the phone's), and
-        send the environment as context only for the rest of the call."""
-        if (time.monotonic() - self.__dict__.get("env_update_at", float("-inf")) > ENV_UPDATE_ERROR_WINDOW
-                or not self.__dict__.get("gpt_session_update")):
-            return False
-        err = event.get("error") if isinstance(event.get("error"), dict) else {}
-        detail = " ".join(str(x) for x in (err.get("message"), err.get("type"), err.get("code"), err.get("param"),
-                                           event.get("message")) if x)
-        if not re.search(r"session\.update|unknown|unsupported|invalid|not (allowed|supported)", detail, re.I):
-            return False
-        self.gpt_session_update = False
-        self.env_update_at = float("-inf")
-        self.counts["env_session_update_rejected"] += 1
-        self.trace("env.session_update_rejected", detail=detail[:300])
-        return True
 
     async def watch_environment(self):
         """One per call: re-read the environment every live_env.POLL_SECONDS (or at once when something marks it
