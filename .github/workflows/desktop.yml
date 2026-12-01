@@ -18,6 +18,7 @@ jobs:
       - run: python -m compileall -q desktop
       - run: python -m unittest discover -s desktop/tests -v
       - run: python -m unittest discover -s tests -v
+      - run: python -I rubric/test_judge_releases.py
   voice-adapter:
     runs-on: ubuntu-latest
     defaults:
@@ -32,6 +33,58 @@ jobs:
           cache-dependency-path: voice-adapter/requirements.lock
       - run: python -m pip install -r requirements.lock numpy==2.5.5
       - run: Z0LIVE_DESKTOP="$GITHUB_WORKSPACE/desktop" env -u PYTHONPATH python -m unittest discover -p 'test_*.py'
+  tv-intent-mutation:
+    # Every mutant must fail its tests: the spoken TV router (a broken mapping fails CI) and the per-call run limits.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: voice-adapter
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: env -u PYTHONPATH python -I mutation_gate.py tv_intent.py test_tv_intent.py
+      - run: env -u PYTHONPATH python -I mutation_gate.py call_limits.py test_call_limits.py
+  latency-gate:
+    # The release.sh gate, PR head against its base: call start, lane answers, and adapter turn-to-audio.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: voice-adapter/requirements.lock
+      - run: python -m pip install -r voice-adapter/requirements.lock numpy==2.5.5
+      - name: Bench base and head
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          base="$BASE_SHA"
+          if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then base=$(git rev-parse HEAD^1); fi
+          git worktree add -q --detach "$RUNNER_TEMP/base" "$base"
+          printf '%s\n' "$PR_BODY" > "$RUNNER_TEMP/pr-body.md"
+          # The base's gate judges the head when it has one, so a PR cannot loosen the gate it is judged by.
+          gate="$RUNNER_TEMP/base/voice-adapter/latency_gate.py"
+          head_gate=voice-adapter/latency_gate.py
+          args=(--base-dir "$RUNNER_TEMP/base" --candidate-dir "$GITHUB_WORKSPACE"
+            --login stub --calls 5 --rounds 2 --repo . --base-rev "$base" --candidate-rev HEAD \
+            --override-text "$RUNNER_TEMP/pr-body.md" --receipt "$RUNNER_TEMP/latency-gate.json")
+          if [ ! -f "$gate" ]; then
+            gate="$head_gate"
+          elif ! python -B "$gate" gate --help | grep -- '--axes' >/dev/null; then
+            # First upgrade from a call-start-only base. Require its verdict before adding the new axes.
+            env -u PYTHONPATH python -B "$gate" gate "${args[@]}"
+            gate="$head_gate"
+          elif ! python -B "$gate" --help | grep -F speech_end_to_audio_p95_s >/dev/null; then
+            env -u PYTHONPATH python -B "$gate" gate "${args[@]}" --axes callstart,lanes,ttfw
+            gate="$head_gate"
+          fi
+          env -u PYTHONPATH python -B "$gate" gate "${args[@]}" --axes callstart,lanes,ttfw
   plugin-validate:
     runs-on: ubuntu-latest
     steps:

@@ -33,6 +33,9 @@ class LaunchAgents:
             result.check_returncode()
 
 
+ACTIVE_WAIT = 30  # s the serving slot gets to answer /health before a roll gives up
+
+
 def wait_for(condition, timeout, error):
     deadline = time.monotonic() + timeout
     while not condition():
@@ -103,8 +106,9 @@ def roll(slots, jobs, release, proxy_port=9165):
             print(f"Slot {other} retired; slot {active} is active", flush=True)
             return
 
-        if not ready(jobs, active, path="/health"):
-            raise RuntimeError(f"Active slot {active} is not serving")
+        # One 2 s probe failed twice on 11-29 (391d857, c6496b8) while the host was busy and /health answered
+        # seconds later: wait for it instead of refusing the roll.
+        wait_for(lambda: ready(jobs, active, path="/health"), ACTIVE_WAIT, f"Active slot {active} is not serving")
         if release is None:
             raise RuntimeError("Pass a prepared release directory to start a rollout")
         release = release.resolve(strict=True)
@@ -133,6 +137,22 @@ def roll(slots, jobs, release, proxy_port=9165):
         print(f"Slot {active} retired; slot {other} is active", flush=True)
 
 
+def admit_release(slots, release, environ=os.environ):
+    """Refuse a release that has not passed the latency gate against the live release (latency_gate.py, run by
+    release.sh). The one exception is the post-roll rollback: back to the release the spare slot still pins."""
+    from latency_gate import check_receipts
+
+    route = slots.read()
+    release = release.resolve(strict=True)
+    spare = slots.release(slots.other(route.active))
+    if environ.get("Z0LIVE_LATENCY_ROLLBACK") == str(release) and spare.exists() and spare.resolve() == release:
+        return
+    live = slots.release(route.active)
+    why = check_receipts(release, live.resolve() if live.exists() else None)
+    if why:
+        raise RuntimeError(f"Latency gate: {why}")
+
+
 def run_slot(slots, port):
     route = slots.read()
     if port != route.active and route.phase != "staging":
@@ -159,7 +179,10 @@ def main():
             raise ValueError("Invalid slot")
         run_slot(slots, port)
     elif command == "roll" and len(args) <= 1:
-        roll(slots, LaunchAgents(), Path(args[0]) if args else None)
+        release = Path(args[0]) if args else None
+        if release is not None and slots.read().phase == "steady":
+            admit_release(slots, release)
+        roll(slots, LaunchAgents(), release)
     else:
         raise ValueError("Invalid rolling restart command")
 

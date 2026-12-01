@@ -138,8 +138,15 @@ class VoiceToolsTests(unittest.TestCase):
             self.assertEqual(self.store.inbox(self.device)["messages"], [])
 
     def test_slow_lookup_returns_partial_then_exact_device_inbox(self):
+        # The slow source is held until the partial reply is in hand, so the order is
+        # controlled by the test, not by a sleep racing the search deadline on a busy runner.
+        # If the tool wrongly waited for every source, ctx returns after the 5 s fallback,
+        # the lookup completes inline and the partial assertion fails.
+        release = threading.Event()
+        self.addCleanup(release.set)
+
         def slow(**kw):
-            time.sleep(0.25)
+            release.wait(timeout=5)
             return {
                 "items": [
                     {**FIXTURE["items"][0], "citation": "fixture:slow", "source": "ctx"}
@@ -149,9 +156,8 @@ class VoiceToolsTests(unittest.TestCase):
         with patch.multiple(
             sources, z0=lambda **kw: FIXTURE, hermes=lambda **kw: FIXTURE, ctx=slow
         ):
-            start = time.monotonic()
             result = self.call("work_search", {"query": "screenshot"})
-            self.assertLess(time.monotonic() - start, 0.24)
+            release.set()
             self.assertTrue(result["partial"])
             self.assertEqual(len(result["items"]), 1)
             self.wait(result["id"])

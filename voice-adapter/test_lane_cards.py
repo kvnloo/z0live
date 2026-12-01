@@ -129,6 +129,17 @@ class Watcher(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.spoken(), ['"Agent Final Message":\n\n2 lanes back. Sol: 9 boat sandboxes live. '
                                          'Haiku: All of them idle since noon.'])
 
+    async def test_staggered_worker_starts_are_silent_by_default(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("Z0LIVE_QUIET", None)
+            first = dict(lane("a1-1", "sol 6.2", ""), state="running")
+            second = dict(lane("a1-2", "haiku 5.5", ""), state="running")
+            self.write(ask(self.key, REQUEST, first))
+            await self.until(lambda: "a1-1" in self.call.__dict__.get("conductor_starts_seen", ()))
+            self.write(ask(self.key, REQUEST, first, second))
+            await self.until(lambda: "a1-2" in self.call.__dict__.get("conductor_starts_seen", ()))
+            self.assertEqual(self.spoken(), [])
+
     async def test_held_while_owner_speaks_or_the_voice_answers(self):
         self.call.protocol.user_open = True
         self.write(ask(self.key, REQUEST, lane("a1-1", "sol 6.2", "9 boat sandboxes live.")))

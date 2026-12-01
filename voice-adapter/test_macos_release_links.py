@@ -32,6 +32,7 @@ class MacOSReleaseLinksTest(unittest.TestCase):
              "commit", "-qm", "Fixture", "--allow-empty"],
             check=True, env=self.env,
         )
+        subprocess.run([*git, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True, env=self.env)
         sha = subprocess.check_output([*git, "rev-parse", "--short", "HEAD"], text=True).strip()
         base = self.home / ".local/share/z0live"
         self.release = base / "releases" / sha
@@ -85,4 +86,17 @@ class MacOSReleaseLinksTest(unittest.TestCase):
         self.active.symlink_to(self.release)
         self.restart.write_text("#!/bin/bash\nexit 1\n")
         self.assertNotEqual(self.run_release().returncode, 0)
+        self.assertEqual(link.readlink(), self.old)
+
+    def test_refuses_a_commit_whose_tree_is_not_on_main(self):
+        """11-30 18:14: b931c94 went live from a branch with no PR. Only a first-parent main tree may roll."""
+        link = self.profile_link("first", self.old)
+        git = ["git", "-C", str(self.repo), "-c", "user.name=Release Test", "-c", "user.email=test@example.com"]
+        subprocess.run([*git, "commit", "-qm", "Unmerged", "--allow-empty"], check=True, env=self.env)
+        (self.repo / "unmerged.txt").write_text("x\n")
+        subprocess.run([*git, "add", "unmerged.txt"], check=True, env=self.env)
+        subprocess.run([*git, "commit", "-qm", "Unmerged change"], check=True, env=self.env)
+        result = self.run_release()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not a main commit", result.stderr)
         self.assertEqual(link.readlink(), self.old)

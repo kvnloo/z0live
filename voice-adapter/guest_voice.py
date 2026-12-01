@@ -13,6 +13,7 @@ import av
 
 import grok_leg
 import owner
+import speech_scrub
 
 FILE = Path(os.environ.get("Z0LIVE_VOICES_FILE", str(Path.home() / ".config/z0live/voices.json")))
 NAME = re.compile(r"\b(grok|groc|grog|grock)\b", re.I)  # how STT hears the name
@@ -22,7 +23,8 @@ short spoken sentences, as yourself: direct, a little playful, never long. Do no
 if he wants something done, say Hermes can do it.""")
 # Both voices are on one audio line: the owner hears each of them, and each gets the other's words as silent notes.
 SILENT = ("\nThe owner hears both of you on this same call. System notes tell you what Hermes just said to him; they are "
-          "silent context. Never say a note's label (such as 'Hermes said') and never repeat Hermes's words aloud.")
+          "silent context. Never say a note's label (such as 'Hermes said') and never repeat Hermes's words aloud. "
+          + speech_scrub.NO_IDS)
 PRIMARY_NOTE = ("A second voice, Grok, is on this call, on the same audio line: the owner hears Grok exactly as he hears "
                 "you when Grok's audio plays; a playback note confirms what was sent to the caller. When the owner talks to "
                 "Grok by name, say nothing and let Grok answer. Notes saying Grok spoke tell you what Grok told him.")

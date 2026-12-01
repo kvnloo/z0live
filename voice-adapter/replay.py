@@ -17,6 +17,7 @@ so a call with people at the phone replays on their floor without the chat it op
 
     replay.py fixture TRACE.jsonl OUT.jsonl   # cut a fixture from a call trace (stays local: it has transcripts)
     replay.py run FIXTURE.jsonl ...           # print the contract report per call
+    replay.py timing FIXTURE.jsonl ...        # per request: when it was asked and its own answer sent
 
 The fake chat follows the dashboard's busy rule (display.busy_input_mode=interrupt): a prompt sent while a turn
 runs redirects that turn (receipt status "redirected"), and the turn ends with one message.complete that every
@@ -95,6 +96,13 @@ def fixture(trace: Path) -> list[dict]:
             out.append({"t": r["t"], "cost": "lane", "did": r["did"], "tier": r["tier"], "s": r.get("s"),
                         "text": r.get("text") or ""})
     return out
+
+
+async def inline(func, /, *args, **kwargs):
+    """asyncio.to_thread on the replay clock. Off-loop work (a PROOF line's `hermes kanban show`, a chat lookup) takes
+    no recorded time: in a thread it took real seconds while the next rows were fed, so the clock ran ahead under it
+    (z0live#219: answers "spoken" 100-440 s late, by a different amount on every run)."""
+    return func(*args, **kwargs)
 
 
 @dataclass
@@ -214,8 +222,16 @@ class FakeChat:
             self.side.remove(side)
             frame = {"method": "event", "params": {"type": "background.complete", "session_id": "chat-1",
                                                    "payload": {"task_id": side[1], "text": side[2]}}}
+            self.replay.answering.add(side[1])
             for ws in list(self.sockets):
                 await ws.send_json(frame)
+            # Until the asker's ask_background has returned, the answer is still on the wire (and its socket's close
+            # handshake): feeding the next row meanwhile moved the answer a few ms later on some runs.
+            for _ in range(2000):
+                if side[1] not in self.replay.answering:
+                    break
+                await asyncio.sleep(0.0005)
+            self.replay.answering.discard(side[1])
         if self.turn and self.turn.ends <= now:
             turn, self.turn = self.turn, None
             frame = {"method": "event", "params": {"type": "message.complete", "session_id": "chat-1",
@@ -280,6 +296,7 @@ class Replay:
         self.chat_busy_until = max((r["chat_busy_until"] for r in self.rows if "chat_busy_until" in r), default=0.0)
         self.fold_submits = any(r.get("chat_fold_submits") for r in self.rows)
         self.guest_asked: list[tuple[float, str]] = []  # (t, request) the guest voice's own Hermes received
+        self.answering: set[str] = set()  # background task ids whose answer was sent and has not reached the adapter
 
     def later(self, seconds, value):
         future = asyncio.get_running_loop().create_future()
@@ -335,6 +352,27 @@ class Replay:
             self.call.input_loud_at = self.now
 
     async def run(self):
+        import chat_continuity
+        asked = chat_continuity.ask_background
+
+        async def ask_background(http, token, profile, sid, request, on_receipt=None):
+            """chat_continuity.ask_background, telling the fake chat when its answer has reached the adapter."""
+            task = []
+
+            def receipt(task_id):
+                task.append(task_id)
+                if on_receipt:
+                    on_receipt(task_id)
+            try:
+                return await asked(http, token, profile, sid, request, receipt)
+            finally:
+                self.answering.difference_update(task)
+
+        with patch.object(asyncio, "to_thread", inline), \
+                patch.object(chat_continuity, "ask_background", ask_background):
+            return await self.replay()
+
+    async def replay(self):
         import mobile_live as live
         import tiers
         import topic_sessions
@@ -418,6 +456,7 @@ class Replay:
                 call.protocol.fragments.clock = lambda: replay.now
             call.relay, call.chat, call.heard_user = None, "chat-1", True
             call.live_records = False  # N216: no records of the recorded call's minute (status answers, proof gate)
+            call.call_recall = False  # same reason: today's index is not that call's
             call.subscription.ready.set()
             if self.history is not None:
                 call.read_history(self.history)
@@ -915,6 +954,13 @@ def main(argv):
         rows = fixture(Path(argv[1]))
         Path(argv[2]).write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
         os.chmod(argv[2], 0o600)
+        return 0
+    if argv[:1] == ["timing"] and len(argv) > 1:  # when each request was asked and its own answer sent (replay_diff.sh)
+        for path in argv[1:]:
+            replayed = Replay([json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()])
+            own = asyncio.run(replayed.run())["own_answer_s"]
+            for did, began in sorted(replayed.started.items(), key=lambda kv: (kv[1], kv[0])):
+                print(f"{did}\tasked {began:8.3f}\tanswered " + (f"{began + own[did]:8.3f}" if did in own else "-"))
         return 0
     if argv[:1] in (["run"], ["check"]) and len(argv) > 1:
         for path in argv[1:]:
