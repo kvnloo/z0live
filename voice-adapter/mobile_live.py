@@ -74,6 +74,7 @@ TIERS_ON = os.environ.get("Z0LIVE_TIERS", "off") == "on"
 import needs_voice  # noqa: E402 - sibling module (blockers spoken when the TV is away)
 import finding_voice  # noqa: E402 - narrates and highlights the current TV finding
 import handoff  # noqa: E402 - sibling module (call continues on z0live when the owner leaves the screen)
+import mobile_handoff  # noqa: E402
 import owner as owner_identity  # noqa: E402 - sibling module (who the prompts name: Z0LIVE_OWNER_NAME, default "the owner")
 import passthru  # noqa: E402 - sibling module (z0 joins the owner's other video call)
 import turn_slots  # noqa: E402 - sibling module (a call's bounded line of Hermes runs)
@@ -1881,7 +1882,7 @@ class TierSpeech:
 
 
 class Call:
-    def __init__(self, manager, profile: str = ""):
+    def __init__(self, manager, profile: str = "", *, handoff_identity=None):
         self.manager = manager
         self.profile = profile
         self.engine = voice_engine()
@@ -1890,6 +1891,8 @@ class Call:
         self.id = "hermes-subscription-" + uuid.uuid4().hex
         self.trace = Trace(self.id, _call_trace_dir())
         self.mobile = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        self.handoff = (mobile_handoff.Handoff(self, handoff_identity)
+                        if handoff_identity and self.engine == "gpt-live" and not self.multi else None)
         self.uplink_jitter = []
         self.subscription = self.new_subscription(active=True)
         self.primary_audio: Speaker | None = None
@@ -1995,6 +1998,9 @@ class Call:
         def mobile_track(track):
             if track.kind != "audio":
                 return
+            if self.handoff:
+                self.handoff.uplink.attach(track)
+                track = self.handoff.uplink
             mic = AudioBridge(self.multi.mixed(track) if self.multi else track, self, "input")
             if self.leg:
                 self.leg.attach(mic)
@@ -2012,15 +2018,20 @@ class Call:
                 self.flush(channel, self.to_mobile)
             @channel.on("message")
             def received(raw):
-                self.message(raw, False)
+                if self.mobile is initial_peer and not (self.handoff and self.handoff.expiry):
+                    self.message(raw, False)
             if channel.readyState == "open":
                 opened()
 
-        @self.mobile.on("connectionstatechange")
+        initial_peer = self.mobile
+
+        @initial_peer.on("connectionstatechange")
         async def changed():
-            self.trace("peer.state", peer="mobile", state=self.mobile.connectionState)
-            if self.mobile.connectionState in ("failed", "closed"):
-                self.spawn(self.close("transport_closed"))
+            if self.closed or self.mobile is not initial_peer:
+                return
+            self.trace("peer.state", peer="mobile", state=initial_peer.connectionState)
+            if initial_peer.connectionState in ("failed", "closed"):
+                self.phone_departed("transport_closed")
 
         @self.mobile.on("iceconnectionstatechange")
         async def ice_changed():
@@ -2064,6 +2075,8 @@ class Call:
         if isinstance(self.guest, guest_voice.GuestVoice):
             source = guest_voice.FloorSwitch(source, self.guest)
         output = AudioBridge(source, self, "output")
+        if self.handoff:
+            output = self.handoff.downlink(output)
         self.mobile.addTrack(self.multi.fan_out(output) if self.multi else output)
 
     def spawn(self, coro):
@@ -2093,6 +2106,8 @@ class Call:
                 self.leg.outbound(event, turn_id)
                 return
         channel = self.provider_dc if to_provider else self.mobile_dc
+        if not to_provider and channel is None and self.handoff and self.handoff.expiry:
+            return  # Never replay old client events on the replacement peer.
         pending = self.to_provider if to_provider else self.to_mobile
         if channel is not None and channel.readyState == "open" and (not to_provider or self.provider_ready):
             if to_provider:
@@ -2257,7 +2272,10 @@ class Call:
                                          or duplex.ledger.entries):
             duplex.flush_answers()
         if kind in ("session.close", "session.closed"):
-            self.spawn(self.close("client_closed" if not from_provider else "provider_closed"))
+            if from_provider:
+                self.spawn(self.close("provider_closed"))
+            else:
+                self.phone_departed("client_closed")
 
     async def start(self, sdp, history):
         if self.multi:
@@ -2351,6 +2369,8 @@ class Call:
             if not self.multi:
                 self.spawn(self.note_chat_start())  # off the setup path: the bound chat learns the call is live
                 live_picture()  # warm the cache so the first question already sees the TV and the lanes
+            if self.handoff:
+                self.handoff.negotiated = True
             LOG.info("subscription voice negotiated id=%s", self.id)
             return {"ok": True, "session": {"id": self.id},
                     "transport": {"type": "webrtc", "sdp": self.mobile.localDescription.sdp},
@@ -4523,7 +4543,7 @@ class Call:
 
     async def maybe_handoff(self, reason):
         """The owner left the call screen: hand the conversation to z0live on the phone (opt-out: HERMES_VOICE_HANDOFF=off)."""
-        if getattr(self, "multi", None):
+        if getattr(self, "multi", None) or (getattr(self, "handoff", None) and self.handoff.resumed):
             return
         how = handoff.mode()
         if how == "off" or reason not in handoff.PHONE_CLOSES or not self.protocol.exchanges:
@@ -4544,6 +4564,10 @@ class Call:
         except Exception as exc:  # noqa: BLE001 - a failed switch must never break the close
             LOG.warning("handoff failed: %s", type(exc).__name__)
 
+    def phone_departed(self, reason):
+        if not self.handoff or not self.handoff.hold(reason):
+            self.spawn(self.close(reason))
+
     async def close(self, reason):
         if self.closed:
             return
@@ -4562,7 +4586,8 @@ class Call:
             self.trace("uplink.jitter_summary", counts=dict(jb.counts))
         await asyncio.gather(self.mobile.close(), self.subscription.close(), *([self.leg.close()] if self.leg else []),
                              *(voice.close() for voice in {self.guest, self.duplex} if voice),
-                             *([self.multi.close()] if self.multi else []), return_exceptions=True)
+                             *([self.multi.close()] if self.multi else []),
+                             *([self.handoff.close()] if self.handoff else []), return_exceptions=True)
         if self.relay:
             await self.relay.close()
             self.counts.update({"relay_" + k: v for k, v in self.relay.counts.items()})
@@ -4684,8 +4709,11 @@ async def session(request):
             raise ValueError("A valid SDP offer is required")
     except (ValueError, AttributeError):
         raise web.HTTPBadRequest(text="A valid SDP offer is required") from None
-    call = Call(manager, profile_name(request.headers.get("X-Hermes-Profile") or request.query.get("profile")))
+    principal = handoff_principal(request)
+    call = Call(manager, principal[0], handoff_identity=principal) if principal else Call(manager, handoff_profile(request))
     call.client = live_env.client_surface(request.headers, data)  # phone/desktop only from what the client sent
+    if call.handoff:
+        call.trace("handoff.armed")  # the phone's tailnet identity arrived; no login or address is traced
     auth = request.headers.get("Authorization", "")
     if not call.multi:
         call.token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
@@ -4701,6 +4729,52 @@ async def session(request):
     except (ValueError, RuntimeError, TimeoutError) as exc:
         await call.close("setup_failed")
         return web.json_response({"detail": str(exc)[:300]}, status=503)
+
+
+def handoff_profile(request):
+    return profile_name(request.headers.get("X-Hermes-Profile") or request.query.get("profile"))
+
+
+def handoff_principal(request):
+    """The tailnet user and phone that opened the call. tailscale serve sets both headers for a tailnet client,
+    so the companion on the same phone needs no copy of the Hermes login. Off unless the profile opts in."""
+    profile = handoff_profile(request)
+    if not profile or os.environ.get("Z0LIVE_ANDROID_HANDOFF_PROFILE") != profile:
+        return None
+    login = request.headers.get("Tailscale-User-Login", "").strip()
+    node = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    return (profile, login, node) if login and node.startswith("100.") else None
+
+
+async def phone_handoff(request):
+    principal = handoff_principal(request)
+    if not principal:
+        raise web.HTTPNotFound()
+    calls = request.app["manager"].calls
+    if request.method == "GET":
+        left = request.query.get("left") == "1"
+        eligible = [c for c in calls.values()
+                    if c.handoff and c.handoff.identity == principal and c.handoff.available(left)]
+        if len(eligible) != 1:
+            raise web.HTTPNotFound()
+        return web.json_response({"session": {"id": eligible[0].id}}, headers={"Cache-Control": "no-store"})
+    try:
+        data = await request.json()
+        call_id, sdp, left = data.get("id"), data.get("sdp"), data.get("left") is True
+        if not isinstance(call_id, str) or not isinstance(sdp, str) or not sdp.startswith("v=0") or len(sdp) > 131072:
+            raise ValueError
+    except (AttributeError, ValueError):
+        raise web.HTTPBadRequest(text="A call ID and audio SDP offer are required") from None
+    call = calls.get(call_id)
+    if not call or not call.handoff or call.handoff.identity != principal:
+        raise web.HTTPNotFound()
+    try:
+        async with asyncio.timeout(8):
+            answer = await call.handoff.offer(sdp, left)
+    except (RuntimeError, ValueError, TimeoutError):
+        raise web.HTTPConflict(text="Call cannot be reattached") from None
+    return web.json_response({"session": {"id": call.id}, "transport": {"type": "webrtc", "sdp": answer}},
+                             headers={"Cache-Control": "no-store"})
 
 
 async def diagnostics(request):
@@ -4749,6 +4823,8 @@ def make_app():
     app.router.add_get("/api/audio/voice-live/status", status)
     app.router.add_post("/api/audio/voice-live/session", session)
     app.router.add_get("/api/audio/voice-live/diagnostics", diagnostics)
+    app.router.add_get(mobile_handoff.PATH, phone_handoff, allow_head=False)
+    app.router.add_post(mobile_handoff.PATH, phone_handoff)
     multi_caller.routes(app, authenticate)  # 404 unless Z0LIVE_MULTI_CALLER=on
     return app
 
