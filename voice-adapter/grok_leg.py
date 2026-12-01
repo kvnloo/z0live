@@ -28,6 +28,7 @@ import av
 from aiortc import MediaStreamTrack
 from call_trace import context_sent
 import owner
+from speech_scrub import scrub_speech
 
 LOG = logging.getLogger("hermes.mobile.grok")
 URL = os.environ.get("GROK_VOICE_URL", "wss://api.x.ai/v1/realtime?model=grok-voice-latest")
@@ -257,7 +258,8 @@ class GrokLeg:
             turn_id=turn_id, did=did)
 
     async def answer(self, did: str, turn_id=0):
-        text = "".join(self.pending.pop(did, [])).replace('"Agent Final Message":\n\n', "", 1)
+        # What Grok reads out (a tool result, or a "say this aloud" update) carries no internal id; call_id does.
+        text = scrub_speech("".join(self.pending.pop(did, [])).replace('"Agent Final Message":\n\n', "", 1))
         if did and did not in self.answered:
             self.answered.add(did)
             await self.raw({"type": "conversation.item.create", "item": {

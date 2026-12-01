@@ -7,6 +7,9 @@ from pathlib import Path
 
 from aiohttp import web
 
+import quiet_mode
+from speech_scrub import scrub_speech
+
 PATH = "/_z0live/progress"
 LINES = frozenset(json.loads(Path(__file__).with_name("progress_lines.json").read_text()))
 
@@ -33,6 +36,9 @@ async def progress(request):
     if len(calls) != 1:
         raise web.HTTPConflict()
     call, = calls
+    if quiet_mode.enabled():
+        call.trace("status.dropped", source="ingress", reason="quiet", text=text)
+        return web.Response(status=204)
     if call.leg:
         if not call.leg.ready or call.leg.ws is None or call.leg.ws.closed:
             raise web.HTTPConflict()
@@ -43,7 +49,7 @@ async def progress(request):
     if not call.take_status("ingress"):
         return web.Response(status=204)
     if call.leg:
-        await call.leg.note("Brief progress update from Hermes. Say this aloud: " + text, call.trace.turn_id)
+        await call.leg.note("Brief progress update from Hermes. Say this aloud: " + scrub_speech(text), call.trace.turn_id)
         await call.leg.raw({"type": "response.create"})
     else:
         for event in call.protocol.from_mobile({"type": "session.commentary.append", "content": text}):

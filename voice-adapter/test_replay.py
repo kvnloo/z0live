@@ -37,6 +37,7 @@ def run(rows):
     return asyncio.run(replay.Replay(rows).run())
 
 
+@patch("quiet_mode.enabled", lambda: False)  # backward-compatible behavior with the opt-out
 class ReplayContract(unittest.TestCase):
     def test_requests_made_while_a_chat_turn_runs_get_one_answer_each(self):
         # 11-20 09:43 call: 11 requests landed while one chat turn ran. Each socket took that turn's one
@@ -744,6 +745,7 @@ def replay_rows(rows, **kw):
     return r, asyncio.run(r.run())
 
 
+@patch("quiet_mode.enabled", lambda: False)
 class HermesPathNeverSilent(unittest.TestCase):
     """Task H, 11-27: the deep-answer path was slow or silent. Chat turns took 24.9, 232 and 338 s with one receipt
     and then silence; background agents answered in 5.5-16 s (calls 120608 and 121336). Call 114034 folded its one
@@ -822,6 +824,7 @@ class HermesPathNeverSilent(unittest.TestCase):
         self.assertEqual([x for _, x in said_to(r, "d1") if mobile_live.status_line(x)], [])
 
 
+@patch("quiet_mode.enabled", lambda: False)
 class OneStatusBudget(unittest.TestCase):
     """11-27 15:14 call: spoken status lines every few seconds. Each request ran its own receipt/progress/cap timer with
     only a 10 s progress-only guard, so concurrent requests each spoke (receipts 5 s apart), a deferred progress line
@@ -920,6 +923,26 @@ class RequestLedgerOnTheCall(unittest.TestCase):
         self.assertEqual([(x["kind"], x["ref"]) for x in item["receipts"]], [("kanban", "t_ab12")])
         self.assertFalse(r.counts.get("unproven_claims"))
 
+    def test_a_slow_proof_check_does_not_move_the_answer_on_the_replay_clock(self):
+        # z0live#219: the 12:32 call's answers carry PROOF lines, and each check shells out (`hermes kanban show`,
+        # ~2.9 s of real time) in a thread. The replay fed the next rows meanwhile, so the recorded clock ran ~300 s
+        # ahead and the answer was "spoken" 100-440 s late, by a different amount on every run. Off-loop work must
+        # take no time on the replay clock: the answer lands when Hermes answered.
+        import time as real
+        import mobile_live
+        rows = (turn(5, 9, "user", "Kick off the garden hill climb now", "u1") + delegation(9.0, "d1", "kick off the garden hill climb")
+                + turn(9.1, 10, "assistant", "Okay.", "a1")
+                + hermes("d1", 4, "Kicked it off, it is running now.\nPROOF: kanban t_ab12 garden hill climb")
+                + [{"t": 14.0 + i, "input_loud": i % 2 == 0} for i in range(400)])  # the call goes on meanwhile
+
+        def slow_check(kind, ref, profile=""):
+            real.sleep(0.4)  # what one real proof check costs, give or take
+            return True
+
+        with patch.object(mobile_live, "proof_exists", slow_check):
+            _, report = replay_rows(rows)
+        self.assertEqual(report["own_answer_s"].get("d1"), 4.0, "the proof check advanced the replay clock")
+
     def test_a_proof_line_that_does_not_check_out_is_not_proof(self):
         rows = (turn(5, 9, "user", "Kick off the garden hill climb now", "u1") + delegation(9.0, "d1", "kick off the garden hill climb")
                 + turn(9.1, 10, "assistant", "Okay.", "a1") + hermes("d1", 4, "Started it.\nPROOF: kanban t_nope"))
@@ -962,12 +985,27 @@ class RequestLedgerOnTheCall(unittest.TestCase):
                 + delegation(9.0, "d1", "install the new garden sensor driver") + turn(9.1, 10, "assistant", "On it.", "a1")
                 + hermes("d1", 300, "The driver is installed."))
         import mobile_live
-        r, _ = replay_rows(rows)
+        with patch.object(mobile_live.quiet_mode, "enabled", return_value=False):
+            r, _ = replay_rows(rows)
         status = [(round(t - 9, 1), x) for t, x in said_to(r, "d1") if mobile_live.status_line(x)]
         self.assertEqual(len(status), 1, status)
         self.assertIn("no proof that one started", status[0][1])
         self.assertTrue(120 <= status[0][0] <= 175, status)
         self.assertFalse(mobile_live.promises_new_work(status[0][1]))
+
+    def test_quiet_slow_answer_has_only_the_cap_then_the_answer(self):
+        rows = (turn(5, 9, "user", "Count the samples in the archive", "u1")
+                + delegation(9.0, "d1", "count the samples in the archive")
+                + turn(9.1, 10, "assistant", "I'll check.", "a1")
+                + hermes("d1", 150, "The archive has twelve samples."))
+        import mobile_live
+        with patch.object(mobile_live.quiet_mode, "enabled", return_value=True):
+            r, report = replay_rows(rows)
+        status = [(round(t - 9, 1), x) for t, x in said_to(r, "d1") if mobile_live.status_line(x)]
+        self.assertEqual(len(status), 1, status)
+        self.assertEqual(status[0][0], 90)
+        self.assertIn("No answer on that after 90 seconds", status[0][1])
+        self.assertEqual(report["answers"]["d1"], "The archive has twelve samples.")
 
 
 

@@ -92,6 +92,7 @@ class SpokenActions(IsolatedAsyncioTestCase):
         self.assertNotIn("False success.", self.speech)
         self.assertFalse(any(s.startswith("Sent to") for s in self.speech))
 
+    @mock.patch("quiet_mode.enabled", lambda: False)
     async def test_conductor_names_only_started_lanes_once(self):
         state = self.path.with_name("state.json")
         self.enterContext(mock.patch.object(live.tiers, "CONDUCTOR_STATE", state))
