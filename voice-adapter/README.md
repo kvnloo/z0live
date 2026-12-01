@@ -102,3 +102,26 @@ Proxy source: `dashboard_proxy.py` in this folder (vendored from the desktop hos
 To roll back voice routing without changing Hermes, remove only the named proxy
 activation drop-in, daemon-reload, and restart only the proxy. Then disable/stop the
 adapter service. Keep the earlier WebSocket subprotocol fix in the proxy.
+
+### Private phone approvals
+
+Studio can announce live `approval-telegram` requests on authenticated private `tek`
+phone calls. Set `Z0LIVE_APPROVAL_OWNER_USER_ID` and `Z0LIVE_APPROVAL_OWNER_PROVIDER`
+in the adapter environment to match the configured owner's verified dashboard
+`/api/auth/me` identity. Missing config and loopback-only identities fail closed.
+The optional `Z0LIVE_TELEGRAM_APPROVALS_CLI` setting identifies the Telegram
+transport's `bin/approvals`, not the legacy ntfy helper on `PATH`.
+
+The call checks for pending Telegram requests on a two-second loop, starting
+when it connects. It hands the next approval to the voice when the floor is free. Speak
+“approve” or “deny” followed by the announced eight-character code. Approve is
+once-only: the adapter does not grant session or permanent permissions. The
+Telegram copy is still sent and updated by its transport. Held, already answered,
+and expired requests are not announced. Shared calls and meeting passthrough
+do not get this private inbox. Focus and quiet-mode settings do not hide approvals
+on the private phone call.
+
+This change is Python adapter code, not a Hermes gateway reload. The voice release
+script can send **new** calls to a compatible replacement slot and drain the old
+slot without disconnecting open calls. An already-open call continues running its
+original adapter revision.

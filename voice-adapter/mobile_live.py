@@ -58,6 +58,7 @@ import call_limits  # noqa: E402 - sibling module (runs per call, the wait line,
 import tv_intent  # noqa: E402 - sibling module ("go to page one": the TV press the owner's words ask for)
 import tv_link  # noqa: E402 - sibling module (the TV server: its cached screen and one remote press)
 import voice_approvals  # noqa: E402 - sibling module (N230: Hermes approval notifications)
+import telegram_approvals  # noqa: E402 - private tek phone approval inbox
 import guest_voice  # noqa: E402
 import guest_join  # noqa: E402 - sibling module ("add Tek to the call": a second agent for this call only)
 import answer_delivery  # noqa: E402 - sibling module (what each voice has actually said)
@@ -1944,6 +1945,7 @@ class Call:
         self.call_recall = self.multi is None and call_recall.enabled()
         self.approvals: set[tuple[str, str, str]] = set()
         self.token = ""  # the app's own bearer, for submitting voice turns into its open chat
+        self.approval_owner = False  # bound to the verified dashboard identity at phone admission
         self.chat_lookup = None
         self.context_text = ""  # recent chat history text, for the ttft lane
         self.call_note = ""  # the brief the chat agent wrote for this call (call_brief.written), read once at start
@@ -2195,7 +2197,11 @@ class Call:
             did = f"turn-{final_id}"
             pending = self.protocol.pending_host
             action_did = pending[0][0] if pending else did
-            readback_final = self.route_readback(action_did, final_action)
+            handled = telegram_approvals.handle(self, final_action)
+            if handled:
+                self.controlled_final = True
+                self.protocol.asked.clear()
+            readback_final = not handled and self.route_readback(action_did, final_action)
             if readback_final:
                 handled = self.controlled_final = True
                 self.protocol.asked.clear()
@@ -2210,7 +2216,7 @@ class Call:
                     self.controlled_final = True
                     self.protocol.asked.clear()
                     self.protocol.last_request = final_action
-            if turn_preflight.allowed(self.profile):
+            if not handled and turn_preflight.allowed(self.profile):
                 self.spawn(self.refresh_turn_preflight(final_action, self.trace.turn_id))
             if not handled and live_status.topics(final_action) and not (
                     turn_preflight.allowed(self.profile)
@@ -2328,6 +2334,8 @@ class Call:
             self.spawn(self.audio_health())
             if not self.multi:
                 self.spawn(needs_voice.run(self))  # blockers out loud while the TV is away (the owner 11-28)
+                if telegram_approvals.private_phone(self) and telegram_approvals.CLI.is_file():
+                    self.spawn(telegram_approvals.watch(self))
                 self.spawn(finding_voice.run(self))  # shared TV is not authoritative in multi-caller rooms
                 self.env_sent_at, self.env_stamp = time.monotonic(), time.time()
                 self.env_dirty.set()  # first full read (TV page) at once, then every live_env.POLL_SECONDS
@@ -4535,6 +4543,7 @@ async def authenticate(request):
         # The real endpoint returns a provider/user identity, not just HTTP 200.
         if not isinstance(identity, dict) or not identity.get("authenticated", identity.get("user_id") or identity.get("user")):
             raise web.HTTPUnauthorized(text="Hermes identity missing")
+        return identity
 
 
 async def status(request):
@@ -4550,7 +4559,7 @@ async def status(request):
 
 
 async def session(request):
-    await authenticate(request)
+    identity = await authenticate(request)
     manager = request.app["manager"]
     if manager.draining:
         raise web.HTTPServiceUnavailable(text="Voice is restarting; call back in a moment")
@@ -4565,6 +4574,7 @@ async def session(request):
         raise web.HTTPBadRequest(text="A valid SDP offer is required") from None
     call = Call(manager, profile_name(request.headers.get("X-Hermes-Profile") or request.query.get("profile")))
     call.client = live_env.client_surface(request.headers, data)  # phone/desktop only from what the client sent
+    call.approval_owner = telegram_approvals.is_owner(identity or {})
     auth = request.headers.get("Authorization", "")
     if not call.multi:
         call.token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
