@@ -12,7 +12,6 @@ from voice_slots import Slots
 VOICE_PATHS = {
     "/api/audio/voice-live/status",
     "/api/audio/voice-live/session",
-    "/api/audio/voice-live/handoff",
     "/api/audio/voice-live/diagnostics",
 }
 VOICE_SLOTS = web.AppKey("voice_slots", Slots)

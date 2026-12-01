@@ -4696,6 +4696,8 @@ async def status(request):
 
 
 async def session(request):
+    if request.query.get("handoff") == "1":  # on this path so the running dashboard proxy routes it to the slot
+        return await phone_handoff(request)
     await authenticate(request)
     manager = request.app["manager"]
     if manager.draining:
@@ -4823,8 +4825,7 @@ def make_app():
     app.router.add_get("/api/audio/voice-live/status", status)
     app.router.add_post("/api/audio/voice-live/session", session)
     app.router.add_get("/api/audio/voice-live/diagnostics", diagnostics)
-    app.router.add_get(mobile_handoff.PATH, phone_handoff, allow_head=False)
-    app.router.add_post(mobile_handoff.PATH, phone_handoff)
+    app.router.add_get("/api/audio/voice-live/session", phone_handoff, allow_head=False)
     multi_caller.routes(app, authenticate)  # 404 unless Z0LIVE_MULTI_CALLER=on
     return app
 

@@ -13,7 +13,7 @@ from aiortc.contrib.media import MediaRelay
 from aiortc.mediastreams import MediaStreamError
 
 HOLD_SECONDS = 20
-PATH = "/api/audio/voice-live/handoff"
+PATH = "/api/audio/voice-live/session?handoff=1"  # the dashboard proxy already routes /session to the slot
 
 
 class Uplink(MediaStreamTrack):

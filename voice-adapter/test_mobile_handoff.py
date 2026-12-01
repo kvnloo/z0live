@@ -8,6 +8,7 @@ from aiortc import AudioStreamTrack, RTCConfiguration, RTCPeerConnection, RTCSes
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+import dashboard_proxy
 import mobile_handoff
 import mobile_live
 
@@ -186,13 +187,15 @@ class HandoffTests(unittest.IsolatedAsyncioTestCase):
             await hermes_app.close()
 
     async def test_discovery_only_lists_held_call_for_its_identity(self):
+        # The long-running dashboard proxy only sends its fixed voice paths to the adapter slot.
+        self.assertIn(mobile_handoff.PATH.split("?")[0], dashboard_proxy.VOICE_PATHS)
         call = CallFixture()
         app = web.Application()
         manager = mobile_live.Manager(None)
         manager.calls[call.id] = call
         app["manager"] = manager
-        app.router.add_get(mobile_handoff.PATH, mobile_live.phone_handoff)
-        app.router.add_post(mobile_handoff.PATH, mobile_live.phone_handoff)
+        app.router.add_get("/api/audio/voice-live/session", mobile_live.phone_handoff)
+        app.router.add_post("/api/audio/voice-live/session", mobile_live.session)
         with patch.dict(mobile_live.os.environ, {"Z0LIVE_ANDROID_HANDOFF_PROFILE": "tek"}), \
                 patch.object(mobile_live, "profile_name", lambda raw: raw if raw in ("tek", "z0") else ""):
             async with TestClient(TestServer(app)) as client:
