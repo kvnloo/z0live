@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -44,7 +45,9 @@ class MacOSReleaseLinksTest(unittest.TestCase):
         self.old.mkdir(parents=True)
         python = self.release / "voice-adapter/.venv/bin/python"
         python.parent.mkdir(parents=True)
-        python.symlink_to(sys.executable)
+        # A launcher, not a symlink: a --copies venv python finds its stdlib only through its own pyvenv.cfg.
+        python.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n")
+        python.chmod(0o755)
         self.release.chmod(0o555)
         self.addCleanup(self.release.chmod, 0o755)
         slots = base / "voice-slots"
