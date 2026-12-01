@@ -75,14 +75,18 @@ gui/$(id -u)/com.kvn.hermes-dashboard`; not during a call), then run `deploy/mac
 listen on 127.0.0.1 only.
 Read a call: `voice-adapter/trace_report.py <trace.jsonl>`.
 
-## Roll out an adapter release without dropping open calls
+## Roll out an adapter release
 
-One command: `deploy/macos/release.sh [commit]` builds `~/.local/share/z0live/releases/<sha>` (detached worktree and
-venv) and runs the rolling restart below. Safe while a call is open. `deploy-when-idle.sh` is only for `--install`.
+For a normal release, run `deploy/macos/release.sh [commit]` only when both `lsof -nP -iTCP:9168 -sTCP:ESTABLISHED`
+and `lsof -nP -iTCP:9169 -sTCP:ESTABLISHED` show no connections and TV `/api/now` explicitly reports `call.live=false`.
+Do not treat an unavailable TV status as idle. `deploy-when-idle.sh` is only for `--install`.
 
-After the idle-window install, prepare each adapter release in its own checkout or extracted directory. Build `voice-adapter/.venv` there with the Studio Python and install that release's `voice-adapter/requirements.lock`. Keep the source and venv unchanged while a slot points to that directory. Use a release that includes managed adapter startup and `/_z0live/ready`.
+The script exports a merged tree with `git archive`, builds its venv at the final path, then removes write permissions
+from the release. Latency receipts live under `~/.local/share/z0live/latency/receipts/<sha>`; the existing roller reads
+them through links in the export. When running from a worktree without a venv, set `Z0LIVE_RELEASE_PYTHON` to the
+Studio's existing adapter interpreter. The script refuses to replace a legacy worktree or interrupted build in place.
 
-From the installed control checkout, run:
+For an already prepared release, the underlying roller is:
 
 ```sh
 ./deploy/macos/rolling-restart.sh /absolute/path/to/prepared-release
@@ -92,9 +96,9 @@ The script checks that the active slot is serving, then starts the inactive slot
 
 Requests already forwarded to the old slot finish signaling before it receives `SIGTERM`. Open calls stay on their original WebRTC peers. The old adapter exits when those calls end or when `DRAIN_SECONDS` expires. A drain timeout can still end a call. The script never uses `kickstart -k` or sends `SIGKILL`.
 
-- If startup fails, new calls stay on the active slot. Check the candidate's log in `~/Library/Logs/z0live/`. Fix the staged release and rerun with the same directory.
+- If startup fails, new calls stay on the active slot. Check the candidate's log in `~/Library/Logs/z0live/`. Merge a fix and build a new release; do not edit the export.
 - If the script reports that the old slot is still draining, the cutover has already happened. Run `./deploy/macos/rolling-restart.sh` without arguments to finish. A new rollout cannot start until the previous slot exits.
-- To roll back a completed cutover, run another rollout with the previous release directory. Keep both directories until the rollback window ends. Do not edit `route.json` by hand or run `install.sh` while a call is open.
+- Keep the last three successful release dirs, and any extra dirs still pinned by a slot or needed by the rollback watcher. The release script does not delete existing releases. To roll back manually to a previous export, run `release.sh` with its commit so the latency receipts are refreshed against the current live slot. Do not edit `route.json` by hand or run `install.sh` while a call is open.
 - Voice configuration applies to the next call. It does not need a restart.
 
 ### Check the GPT-Live login

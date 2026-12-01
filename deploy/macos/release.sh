@@ -1,9 +1,8 @@
 #!/bin/bash
 # Deploy a commit to the voice adapter without dropping open calls.
 # Usage: deploy/macos/release.sh [commit]   (default: HEAD of this checkout)
-# Builds ~/.local/share/z0live/releases/<sha> (detached worktree + its own venv), runs the latency gate against the live
-# release, then hands it to the release's own rolling-restart.sh, which moves new calls to the spare slot and lets open
-# calls finish on the old one. Safe while a call is open.
+# Builds a read-only archive + venv in ~/.local/share/z0live/releases/<sha> (no Git worktree), runs the latency gate
+# against the live release, then hands it to the release's own rolling-restart.sh. Release only when voice is idle.
 #
 # Latency gate (voice-adapter/latency_gate.py, the same gate as CI): call start, lane answers, and adapter
 # turn-to-audio are benched against the live release on
@@ -32,11 +31,39 @@ if ! grep -qx "$TREE" <<<"$MAIN_TREES"; then
   exit 1
 fi
 DIR=$Z0/releases/$SHA
-if [ ! -x "$DIR/voice-adapter/.venv/bin/python" ]; then
-  [ -d "$DIR" ] || git -C "$REPO" worktree add -q --detach "$DIR" "$SHA"
-  PY=$(readlink -f "$REPO/voice-adapter/.venv/bin/python3")
-  "$PY" -m venv "$DIR/voice-adapter/.venv"
-  "$DIR/voice-adapter/.venv/bin/pip" install -q --disable-pip-version-check -r "$DIR/voice-adapter/requirements.lock"
+RECEIPTS=$Z0/latency/receipts/$SHA
+if [ ! -e "$DIR" ] && [ ! -L "$DIR" ]; then
+  (
+    mkdir -p "$Z0/releases" "$RECEIPTS"
+    # Reserve the final path: pip entry points embed the venv's absolute path.
+    mkdir "$DIR"
+    trap 'chmod -R -P u+w "$DIR"; rm -rf -- "$DIR"' EXIT
+    trap 'exit 1' HUP INT TERM
+    git -C "$REPO" archive "$SHA" | tar -x -C "$DIR"
+    PY=$(readlink -f "${Z0LIVE_RELEASE_PYTHON:-$REPO/voice-adapter/.venv/bin/python3}")
+    "$PY" -m venv "$DIR/voice-adapter/.venv"
+    "$DIR/voice-adapter/.venv/bin/pip" install -q --disable-pip-version-check -r "$DIR/voice-adapter/requirements.lock"
+    # Preserve the roller's receipt lookup, but never write into the export. Do not follow symlinks during chmod.
+    for LOGIN in stub real; do
+      ln -s "$RECEIPTS/.latency-gate-$LOGIN.json" "$DIR/.latency-gate-$LOGIN.json"
+    done
+    chmod -R -P a-w "$DIR"
+    trap - EXIT
+  )
+fi
+if [ -L "$DIR" ] || [ -w "$DIR" ] || [ -e "$DIR/.git" ] || [ -L "$DIR/.git" ] ||
+   [ ! -x "$DIR/voice-adapter/.venv/bin/python" ]; then
+  echo "release.sh: $DIR is not a prepared read-only export; leaving it untouched" >&2
+  exit 1
+fi
+for LOGIN in stub real; do
+  if [ "$(readlink "$DIR/.latency-gate-$LOGIN.json")" != "$RECEIPTS/.latency-gate-$LOGIN.json" ]; then
+    echo "release.sh: $DIR has no external $LOGIN latency receipt link; refusing" >&2
+    exit 1
+  fi
+done
+if [ ! -d "$RECEIPTS" ]; then
+  mkdir -p "$RECEIPTS"
 fi
 
 # --- latency gate: candidate vs the live release ---
@@ -67,8 +94,8 @@ if [ "$LIVE" != "$(readlink -f "$DIR")" ]; then
     "$GATE_PY" -B "$judge" gate "${args[@]}" --axes callstart,lanes,ttfw "$@"
   }
   for LOGIN in stub real; do
-    rm -f "$DIR/.latency-gate-$LOGIN.json"
-    if ! run_gate "$LOGIN" --receipt "$DIR/.latency-gate-$LOGIN.json"; then
+    rm -f "$RECEIPTS/.latency-gate-$LOGIN.json"
+    if ! run_gate "$LOGIN" --receipt "$RECEIPTS/.latency-gate-$LOGIN.json"; then
       echo "$(date '+%F %T') REFUSED $SHA: latency gate ($LOGIN login) vs live $LIVE_SHA" | tee -a "$Z0/deploy.log" >&2
       exit 1
     fi
