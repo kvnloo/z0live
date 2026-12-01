@@ -219,7 +219,7 @@ class Call:
                 if not len(frame):
                     self.drained.set()
                 frame = np.pad(frame, (0, FRAME - len(frame)))
-            now = time.monotonic()
+            now = BEAT[0] = time.monotonic()
             late = now - (t0 + i * FRAME / RATE)
             if late > 0.06:
                 self.trace('mic.late', ms=round(late * 1000, 1), frame=i)
@@ -308,6 +308,7 @@ class Call:
 
 
 SMART = None
+BEAT = [0.0]  # monotonic time of the last mic frame, for the stall watchdog
 PCM = {}  # utterance path -> 48 kHz int16, decoded before any call so decoding never stalls the paced loops
 
 
@@ -315,7 +316,8 @@ async def one_call(engine, n, utts, out, args, log):
     trace = Trace(out / f'{time.strftime("%H%M%S")}-local-{args.label}-{n:02d}.jsonl')
     trace('call.created', engine='local', model=f'liquid-asr+gemma4-e4b+liquid-tts/{args.endpoint}',
           rev=args.rev, endpoint=args.endpoint, probe_ms=args.probe_ms, max_ms=args.max_ms,
-          threshold=args.threshold, stream_tts=args.stream_tts, trim_lead=args.trim_lead)
+          threshold=args.threshold, stream_tts=args.stream_tts, trim_lead=args.trim_lead, threads=args.threads,
+          load=os.getloadavg()[0])
     call = Call(engine, trace, args)
     loops = [asyncio.create_task(call.mic_loop()), asyncio.create_task(call.out_loop())]
     try:
@@ -349,6 +351,21 @@ def free_port():
 
 async def main(args):
     global SMART
+    if os.environ.get('LOCAL_E2E_STALL_DUMP'):  # print the main thread's stack whenever the mic loop is late
+        import threading
+        import traceback
+        main_id = threading.main_thread().ident
+
+        def watch():
+            seen = 0.0
+            while True:
+                time.sleep(0.01)
+                beat = BEAT[0]
+                if beat and time.monotonic() - beat > 0.06 and beat != seen:
+                    seen = beat
+                    stack = ''.join(traceback.format_stack(sys._current_frames()[main_id])[-6:])
+                    print(f'STALL {round((time.monotonic() - beat) * 1000)}ms\n{stack}', flush=True)
+        threading.Thread(target=watch, daemon=True).start()
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
     logf = open(out / 'probe.log', 'a')
@@ -362,13 +379,14 @@ async def main(args):
         SMART(np.zeros(ASR_RATE, np.float32))
     models = args.liquid_dir.expanduser().resolve()
     liquid = models / RUNNER / RUNNER / 'llama-liquid-audio-server'
-    largs = ['-c', '2048', '-ngl', 'all', '-s', '42', '-m', models / LIQUID, '-mm', models / ('mmproj-' + LIQUID),
+    threads = ['-t', str(args.threads)] if args.threads else []
+    largs = [*threads, '-c', '2048', '-ngl', 'all', '-s', '42', '-m', models / LIQUID, '-mm', models / ('mmproj-' + LIQUID),
              '-mv', models / ('vocoder-' + LIQUID), '--tts-speaker-file', models / ('tokenizer-' + LIQUID)]
     async with ClientSession(timeout=ClientTimeout(total=60), trust_env=False) as http, AsyncExitStack() as stack:
         asr = await stack.enter_async_context(server(liquid, largs, out / 'asr.log', 'Server ready at {url}'))
         tts = await stack.enter_async_context(server(liquid, largs, out / 'tts.log', 'Server ready at {url}'))
         gemma = await stack.enter_async_context(server(args.llama_server, [
-            '-m', args.gemma.expanduser().resolve(strict=True), '-c', '4096', '-ngl', '99', '-np', '1', '--jinja',
+            *threads, '-m', args.gemma.expanduser().resolve(strict=True), '-c', '4096', '-ngl', '99', '-np', '1', '--jinja',
             '--no-webui', '--reasoning', 'off'], out / 'gemma.log', 'listening on {url}'))
         engine = Engine(http, asr, tts, gemma, args)
         warm = np.concatenate([p async for p in engine.tts('What is the capital of France?')])
@@ -403,6 +421,8 @@ def parse(argv=None):
     ap.add_argument('--stream-tts', action='store_true', help='speak each clause as soon as Gemma finishes it')
     ap.add_argument('--min-words', type=int, default=3)
     ap.add_argument('--trim-lead', action='store_true', help='drop TTS leading silence')
+    ap.add_argument('--threads', type=int, default=0,
+                    help='CPU threads per model server (0 = server default); spinning servers can starve the loops')
     ap.add_argument('--liquid-dir', type=Path, default=Path('/Volumes/storage/agents/poteto/z0live-e2e/models/'
                                                             'lfm25-audio'))
     ap.add_argument('--gemma', type=Path, default=Path.home() / '.local/share/z0live/models/gemma4-e4b.gguf')

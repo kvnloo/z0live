@@ -47,6 +47,7 @@ def turns_of(path):
     head = rows[0]
     mic_off = [r.get("at", r["t"]) for r in rows if r["ev"] == "audio.off" and r.get("dir") == "input"]
     spk_on = [r["t"] for r in rows if r["ev"] == "audio.on" and r.get("dir") == "output"]
+    late = [(r["t"], r["ms"]) for r in rows if r["ev"] == "mic.late"]  # local arm: paced mic loop ran late
     rx = [r for r in rows if r["ev"] == "rx" and r.get("src") == "provider"]
     commits = [r["t"] for r in rx if r.get("type") == "turn.done"
                and ((r.get("event") or {}).get("turn") or {}).get("role") == "user"]
@@ -87,6 +88,9 @@ def turns_of(path):
             rec["vad"] = round(commit - eos, 3)
             out.append(rec)
             continue
+        stall = max((ms for t, ms in late if eos - 0.3 <= t <= aud), default=0)
+        if stall:  # a late mic loop compresses silence on the adapter clock: flag it, it can flatter vad
+            rec["mic_late_ms"] = stall
         rec.update(vad=round(commit - eos, 3),
                    stt=round(stt - eos, 3) if stt is not None else None,
                    routing=round(route - commit, 3) if route is not None and route <= aud + 5 else None,
@@ -110,6 +114,7 @@ def summary(turns):
         v = [t.get(k) for t in ok if t.get(k) is not None]
         s[k] = {"n": len(v), "p50_ms": None if not v else int(pct(v, .5) * 1000),
                 "p95_ms": None if not v else int(pct(v, .95) * 1000)}
+    s["mic_late_over_60ms"] = sum(1 for t in ok if t.get("mic_late_ms", 0) > 60)
     s["target"] = "first_audio p50<=800ms and p95<=1500ms"
     fa = s["first_audio"]
     s["meets_target"] = bool(fa["n"] >= 50 and fa["p50_ms"] <= 800 and fa["p95_ms"] <= 1500)
