@@ -8,13 +8,14 @@ import unittest
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import av
 import numpy as np
 
 import guest_voice
 import mobile_live
+from xai_secret import MintError
 
 
 class FakeCall:
@@ -44,6 +45,43 @@ class Source:
 
     async def recv(self):
         return self.f
+
+
+class GuestStartupTest(unittest.IsolatedAsyncioTestCase):
+    async def test_mint_denial_notifies_primary_once_after_caller_speaks(self):
+        call = mobile_live.Call.__new__(mobile_live.Call)
+        guest = Mock(spec=guest_voice.GuestVoice, start=AsyncMock(side_effect=MintError(403)), close=AsyncMock())
+        call.guest = guest
+        call.closed = False
+        call.protocol = mobile_live.Protocol()
+        call.leg = None
+        call.subscription = Mock()
+        call.subscription.ready.is_set.return_value = True
+        provider = Mock(readyState="open")
+        call.subscription.channel = provider
+        call.heard_user = False
+        call.floor_busy = Mock(return_value=False)
+        call.trace = Mock(delegations={}, turn_id=0)
+        call.to_provider = deque(maxlen=8)
+        call.to_mobile = deque(maxlen=8)
+        call.mobile_dc = None
+
+        async def wait(seconds):
+            provider.send.assert_not_called()
+            call.heard_user = True
+
+        call.sleep = wait
+        await mobile_live.Call.start_guest(call, "")
+        await mobile_live.Call.start_guest(call, "")
+
+        guest.close.assert_awaited_once()
+        self.assertEqual([row.args[0] for row in call.trace.call_args_list if row.args[0].startswith("guest.")],
+                         ["guest.failed", "guest.notice_sent"])
+        provider.send.assert_called_once()
+        event = json.loads(provider.send.call_args.args[0])
+        self.assertEqual(event["channel"], "speakable")
+        self.assertIn("Grok couldn't join", event["content"][0]["text"])
+        self.assertIn("xAI did not accept", event["content"][0]["text"])
 
 
 class GuestTest(unittest.IsolatedAsyncioTestCase):
