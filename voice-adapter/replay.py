@@ -531,6 +531,8 @@ def report(replay: Replay) -> dict:
     for t, e in replay.sent:
         text = "".join(c.get("text", "") for c in e.get("content", []))
         did = e.get("delegation_item_id")
+        if text.startswith(FINAL) and text[len(FINAL):].strip() in (mobile_live.ACTION_ACK, mobile_live.DEVICE_ACK):
+            continue
         if text.startswith(FINAL) and status(text):
             receipts.setdefault(did, t)  # a receipt says the work runs; it is not an answer
             continue

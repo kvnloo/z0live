@@ -42,6 +42,7 @@ import numpy as np
 LOG = logging.getLogger("hermes.mobile.subscription_voice")
 import call_recall  # noqa: E402 - sibling module (the records' cited block for a spoken request)
 import chat_continuity  # noqa: E402 - sibling module (voice turns land in the owner's open chat)
+import delegation_auth
 import chat_notes  # noqa: E402 - sibling module (the bound chat is told when a call starts and ends)
 import call_brief  # noqa: E402 - sibling module (context packet in the session instructions)
 import turn_preflight  # noqa: E402
@@ -124,9 +125,9 @@ def _ttft_key():
 
 FAST_SYSTEM = ("You are the instant fast lane ({who}) on the owner's live voice call; this very answer is the fast lane he "
                "hears first. Answer in one or two short spoken sentences from the context. Never guess whether something "
-               "worked or what he heard. If the context can't answer it, reply with exactly SKIP (slower lanes are already "
-               "checking; never say so yourself). Most important fact first. Never invent numbers. "
-               "The owner's Hermes chat runs on his PC with adb to his phone: it can screenshot and read his screen, watch logs and run commands. Never say you can't see his screen or aren't connected to the call. Screen, phone and action requests: reply SKIP so the chat does them. "
+               "worked or what he heard. For a screen, phone or action request, acknowledge what he wants in one "
+               "sentence. Never say it has started or is done. For an unanswered factual question, reply exactly SKIP. "
+               "Most important fact first. Never invent numbers. "
                "His TV runs z0 lanes, the dashboard these calls drive; each question comes with what the TV shows now and "
                "what was said on the call so far: use them, and answer questions about the TV from them.")
 
@@ -226,12 +227,7 @@ UPSTREAM = f"http://{UPSTREAM_HOST}"
 SIGNALING = "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas"
 MODEL = "gpt-live-1-codex"
 GPT_VOICE = "sol"
-# A live-environment change goes to GPT-Live as a session.update (new instructions) beside a developer context note.
-# The subscription endpoint is not documented to honour session.update (11-16: it ignored signaling instructions),
-# so the context note is the delivery that is known to land; a provider error answering the update turns it off for
-# the call and never reaches the phone. Z0LIVE_GPT_SESSION_UPDATE=0 sends the note alone.
-GPT_SESSION_UPDATE = os.environ.get("Z0LIVE_GPT_SESSION_UPDATE", "1") != "0"
-ENV_UPDATE_ERROR_WINDOW = 5.0  # seconds after a session.update in which a provider error is attributed to it
+
 MAX_CALL_SECONDS = max(1, int(os.environ.get("HERMES_VOICE_MAX_CALL_SECONDS", "14400")))
 PROVIDER_CAP_SECONDS = max(10, int(os.environ.get("HERMES_VOICE_PROVIDER_CAP_SECONDS", "7200")))
 MAX_CALLS = 2
@@ -364,6 +360,9 @@ QUESTION_LEAD = re.compile(r"^\W*(?:(?:and|so|okay|ok|well|hey|um|uh)\W+)*(what|
                            r"summari[sz]e|report)\b", re.I)
 POLITE_LEAD = re.compile(r"^\W*(?:(?:and|so|okay|ok|well|please)\W+)*(?:can|could|would|will)\s+you\b|\b(?:go ahead and|let'?s|"
                          r"i need you to|i want you to|you should|please)\b", re.I)
+DEVICE_CHECK = re.compile(r"\b(?:look at|check|inspect|see|screenshot|read)\b.{0,50}\b(?:screen|phone|display)\b", re.I)
+ACTION_ACK = "Got it. I'll let you know what Hermes finds."
+DEVICE_ACK = "Got it. You want Hermes to check what you're seeing."
 # An answer that says it did NOT do the work is honest as it is: no caveat, and the item is blocked, not promised.
 NEGATED = re.compile(r"\b(did not|didn't|could not|couldn't|can't|cannot|unable|wasn't able|was not able|haven't|hasn't|have not|"
                      r"has not|never|failed|fails|refused|blocked|not (?:started|run|running|possible|done|able|yet)|"
@@ -1946,6 +1945,8 @@ class Call:
         self.call_recall = self.multi is None and call_recall.enabled()
         self.approvals: set[tuple[str, str, str]] = set()
         self.token = ""  # the app's own bearer, for submitting voice turns into its open chat
+        self.delegation_credential: delegation_auth.CallTickets | None = None
+        self.workers_running: set[tuple[str, int]] = set()
         self.chat_lookup = None
         self.context_text = ""  # recent chat history text, for the ttft lane
         self.call_note = ""  # the brief the chat agent wrote for this call (call_brief.written), read once at start
@@ -1961,8 +1962,6 @@ class Call:
         self.env_sent_at = float("-inf")
         self.env_dirty = asyncio.Event()
         self.tv_state: dict | None = None  # the TV server's /api/needs `tv` verdict (needs_voice), None = not read yet
-        self.gpt_session_update = GPT_SESSION_UPDATE  # off for the rest of the call once the endpoint rejects it
-        self.env_update_at = float("-inf")  # when a GPT session.update was last sent (its error is attributed to it)
 
         if self.engine not in ("gpt-live", "grok"):  # on_device (STT -> model -> TTS) is not built yet
             self.trace("engine.unavailable", wanted=self.engine, using="gpt-live")
@@ -2109,16 +2108,18 @@ class Call:
         if not isinstance(event, dict):
             return
         kind = str(event.get("type", ""))[:80]
+        if kind in (delegation_auth.REQUEST, delegation_auth.REPLY):
+            if kind == delegation_auth.REPLY and not from_provider and self.delegation_credential:
+                self.delegation_credential.receive(event)
+            return
         room = getattr(self, "multi", None)
         if room and not from_provider and kind not in (
                 "session.input_audio.mute", "session.input_audio.unmute", "session.close", "session.closed"):
             return
-        if from_provider and kind == "error" and self.env_update_rejected(event):
-            return  # the endpoint refused the environment session.update: the context note carries it instead
-        if (from_provider and kind == "session.updated"
-                and time.monotonic() - self.__dict__.get("env_update_at", float("-inf")) <= ENV_UPDATE_ERROR_WINDOW):
-            self.counts["env_session_update_ok"] += 1
-            self.trace("env.session_update_accepted")
+        if from_provider and not self.leg and kind == "error":
+            error = event.get("error")
+            if isinstance(error, dict) and error.get("code") == "immutable_field_update":
+                self.trace("env.session_update_rejected", detail=str(error.get("message", ""))[:300], code=error["code"])
         readback_final = False
         self.trace("rx", src="provider" if from_provider else "mobile", type=kind, event=slim(event))
         self.counts[("provider:" if from_provider else "mobile:") + kind] += 1
@@ -2501,7 +2502,8 @@ class Call:
             mode = json.loads(tiers.CONDUCTOR_STATE.read_text()).get("mode") or None
         except (OSError, ValueError, AttributeError):
             mode = None
-        return {"layout": text, "running": lane_layout.running(), "mode": mode}
+        return {"layout": text, "running": lane_layout.running(), "mode": mode,
+                "call_workers": len(getattr(self, "workers_running", ()))}
 
     def environment_facts(self, tv: bool = True) -> dict:
         """Every environment fact read now from its owner (files, read-only sqlite and, with tv, one loopback read of
@@ -2560,9 +2562,7 @@ class Call:
         return changed
 
     def deliver_environment(self, reason: str):
-        """The newest block to whichever engine runs this call: Grok gets new instructions (session.update, only
-        `instructions`); GPT-Live gets a session.update (while the endpoint accepts it) and a silent developer
-        note; a second voice gets it too. Lanes and Hermes prompts read environment_text() when they are built."""
+        """Refresh Grok instructions or append silent GPT-Live context. GPT-Live instructions are immutable."""
         self.env_stamp = time.time()
         text = Call.environment_text(self, self.env_stamp)
         if not text or self.closed:
@@ -2578,36 +2578,14 @@ class Call:
             sent = self.leg.refresh(self.voice_persona())
             self.trace("env.sent", reason=reason, engine=engine, via="session.update" if sent else "pending", chars=len(text))
         else:
-            via = ["context"]
-            if self.gpt_session_update and self.provider_ready:
-                self.env_update_at = time.monotonic()
-                self.send({"type": "session.update", "session": {"instructions": self.voice_persona()}}, True,
-                          turn_id=self.trace.turn_id)
-                via.insert(0, "session.update")
             for event in self.brief_events("Live environment update. " + text):
                 self.send(event, True, turn_id=self.trace.turn_id)
-            self.trace("env.sent", reason=reason, engine=engine, via="+".join(via), chars=len(text))
+            self.trace("env.sent", reason=reason, engine=engine, via="context", chars=len(text))
         if isinstance(self.guest, guest_voice.GuestVoice):
             self.refresh_guest_context()
         elif isinstance(self.guest, GPTGuest) and self.guest.config and not self.guest.closed:
             self.guest.note(text)
 
-    def env_update_rejected(self, event) -> bool:
-        """A provider error just after a GPT session.update is that update's: swallow it (never the phone's), and
-        send the environment as context only for the rest of the call."""
-        if (time.monotonic() - self.__dict__.get("env_update_at", float("-inf")) > ENV_UPDATE_ERROR_WINDOW
-                or not self.__dict__.get("gpt_session_update")):
-            return False
-        err = event.get("error") if isinstance(event.get("error"), dict) else {}
-        detail = " ".join(str(x) for x in (err.get("message"), err.get("type"), err.get("code"), err.get("param"),
-                                           event.get("message")) if x)
-        if not re.search(r"session\.update|unknown|unsupported|invalid|not (allowed|supported)", detail, re.I):
-            return False
-        self.gpt_session_update = False
-        self.env_update_at = float("-inf")
-        self.counts["env_session_update_rejected"] += 1
-        self.trace("env.session_update_rejected", detail=detail[:300])
-        return True
 
     async def watch_environment(self):
         """One per call: re-read the environment every live_env.POLL_SECONDS (or at once when something marks it
@@ -2775,6 +2753,11 @@ class Call:
             self.ack_due = True  # the voice's reply to this request is its ack (STATUS_GAP)
             self.spawn(self.receipt(did, job))
             self.latest_did = did  # an older question's lanes go quiet once this one starts
+            action = request_kind(request) == "action" or bool(DEVICE_CHECK.search(request))
+            if action and TIERS_ON and not self.approvals:
+                self.action_ack(did, request)
+            if action and TIERS_ON and not self.multi and not self.leg and not self.approvals:
+                self.spawn(self.call_workers(did, request))
             self.watch_lane_cards(did, request)
             if TIERS_ON:
                 self.spawn(self.tier_lanes(did, request))
@@ -2998,6 +2981,9 @@ class Call:
             return False
         self.counts["lane_layout_" + ("ok" if result.get("ok") else "refused")] += 1
         speech = result.get("receipt") or result.get("say") or ""
+        if cmd and cmd["action"] == "list" and result.get("ok") and "layout" in result:
+            count = len(getattr(self, "workers_running", ()))
+            speech = f"{lane_layout.describe(result['layout'])} {count} workers running on this call."
         self.trace("lanes.layout", did=did, request=(request or "")[:300], cmd=cmd, ok=result.get("ok"), say=speech[:300],
                    error=result.get("error"))
         if not self.closed:
@@ -3289,6 +3275,8 @@ class Call:
         self.ledger_open(did, request)
         try:
             snap = await self.status_read(topics, request)
+            if "lanes" in topics:
+                snap["call_workers"] = len(getattr(self, "workers_running", ()))
             text = live_status.render(snap)
         except Exception as exc:  # noqa: BLE001 - a broken reader is said, never guessed over
             snap, text = None, f"I couldn't read the live records just now ({type(exc).__name__}), so I can't say."
@@ -3401,6 +3389,47 @@ class Call:
         summary = lane_cards.spoken_summary(lane["card"]["summary"])
         # Never turn a proof warning into a purported result.
         return summary if summary and await self.gate_claims(did, summary, source) == summary else ""
+
+    def action_ack(self, did, request):
+        acks = self.__dict__.setdefault("action_acks", set())
+        if self.closed or self.latest_did != did or did in acks:
+            return
+        acks.add(did)
+        text = DEVICE_ACK if DEVICE_CHECK.search(request) else ACTION_ACK
+        self.trace("lanes.action_ack", did=did, text=text)
+        self.speak_for(did, text)
+
+    async def call_workers(self, did, request):
+        layout, _ = lane_layout.current()
+        bindings = lane_layout.call_workers(layout)
+        running = self.workers_running
+        async def work(key, binding):
+            if len(running) >= 6:  # speculative work never waits behind a newer request
+                return
+            model = binding["model"]
+            started = time.monotonic()
+            running.add(key)
+            ok = False
+            self.trace("lanes.worker_start", did=did, worker=key[1], model=model, running=len(running))
+            try:
+                focus = ("verification and risks", "the shortest safe approach", "missing evidence")[key[1] % 3]
+                out = await tiers.ask(self.manager.http, binding,
+                                      f"Give a short read-only suggestion about {focus}. You have no tools. "
+                                      "Do not claim to have checked or taken action; label assumptions.", request, 20)
+                text = str(out.get("text") or "").strip()[:800]
+                item = self.item_of.get(did)
+                ok = bool(text and not tiers.SKIP.search(text))
+                if item and ok:
+                    self.ledger_do(request_ledger.result, item, f"worker:{model}",
+                                   "Unverified suggestion: " + text, True, [], False)
+            except (OSError, aiohttp.ClientError, RuntimeError, ValueError, TimeoutError) as exc:
+                self.trace("lanes.worker_failed", did=did, worker=key[1], error=type(exc).__name__)
+            finally:
+                running.discard(key)
+                self.trace("lanes.worker_stop", did=did, worker=key[1], running=len(running), ok=ok,
+                           s=round(time.monotonic() - started, 3))
+
+        await asyncio.gather(*(work((did, i), binding) for i, binding in enumerate(bindings[:6])))
 
     async def tier_lanes(self, did, request):
         """Tier races are trace-only: an unchecked count or diagnosis must never reach the speaker."""
@@ -3991,7 +4020,7 @@ class Call:
                 # No fallback once submitted: a lost acknowledgement or final reply does not mean the turn didn't run.
                 # The typed hook injects context without changing the caller's visible request.
                 answer = await asyncio.wait_for(chat_continuity.ask_chat(
-                    self.manager.http, self.token, self.profile, sid, request, DELEGATION_TIMEOUT_SECONDS,
+                    self.manager.http, self.delegation_credential or self.token, self.profile, sid, request, DELEGATION_TIMEOUT_SECONDS,
                     only_if_idle=True), DELEGATION_TIMEOUT_SECONDS)
             except chat_continuity.ChatBusy:
                 self.trace("delegation.chat_busy", did=did, chat=sid)
@@ -4065,7 +4094,7 @@ class Call:
 
         try:
             answer, chat, created = await asyncio.wait_for(topic_sessions.ask_topic(
-                self.manager.http, chat_continuity.WS, self.token, self.profile, group, compose,
+                self.manager.http, chat_continuity.WS, self.delegation_credential or self.token, self.profile, group, compose,
                 known=self.topics.chats.get(group.key, ""),
                 on_submit=lambda chat, created, status: self.trace(
                     "delegation.topic", did=did, group=group.key, why=why, chat=chat, created=created,
@@ -4095,7 +4124,7 @@ class Call:
                                                      turn_preflight.read(request, self.profile))
             prompt = self.side_request(request, memory, sid, did, recall=recall)
             return await chat_continuity.ask_background(
-                self.manager.http, self.token, self.profile, sid,
+                self.manager.http, self.delegation_credential or self.token, self.profile, sid,
                 f"{preflight}\n\n{prompt}" if preflight else prompt,
                 lambda task: self.trace("delegation.background", did=did, task=task))
 
@@ -4548,6 +4577,7 @@ async def authenticate(request):
             raise web.HTTPUnauthorized(text="Hermes identity missing")
 
 
+
 async def status(request):
     await authenticate(request)
     try:
@@ -4579,10 +4609,14 @@ async def session(request):
     auth = request.headers.get("Authorization", "")
     if not call.multi:
         call.token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        if call.profile != "guest" and data.get("z0live_ws_ticket") == 1:
+            call.delegation_credential = delegation_auth.CallTickets(call.send)
     manager.calls[call.id] = call
     try:
         async with asyncio.timeout(55):
             result = await call.start(sdp, data.get("history"))
+        if call.delegation_credential:
+            result["z0live_ws_ticket"] = 1
         return web.json_response(result)
     except (ValueError, RuntimeError, TimeoutError) as exc:
         await call.close("setup_failed")

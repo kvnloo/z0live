@@ -50,12 +50,18 @@ Run `install.sh` only in an idle maintenance window. It builds `voice-adapter/.v
   Set `Z0LIVE_CLAUDE_CONFIG_DIR` there to select another Claude CLI config directory. When unset, Claude CLI uses its normal lookup; the adapter does not forward an inherited `CLAUDE_CONFIG_DIR` or service secrets to its fast-lane Claude children.
 - adb: `~/.local/bin/adb` (Google platform-tools). Phone needs Wireless debugging on.
 
+### Keep delegation working across mobile sign-in refreshes
+
+Compatible Android builds negotiate `z0live_ws_ticket: 1` when opening a call. The app mints a one-use ticket through its existing dashboard login for each new delegation socket. The adapter requests another ticket on an HTTP 403 upgrade refusal before submitting any turn. Older clients keep the bearer they opened the call with. No deployment secret is needed.
+
 ## Change the lanes live
 
 Say it on the call, or type it in any chat that forwards to the call: "gimme 2 fast lanes, 1 large, no
 council", "make the large lanes Opus", "switch to preset B". The core parses it (`lanes_intent.py`), applies
 it to this call only and the voice confirms in one sentence. Presets live in `desktop/z0live_desktop/lanes.py`;
 the default layout file is `$Z0INT_HOME/config/z0live-lanes.json` (`z0live.lanes.v1`, validated by `lanes_v1.py`).
+
+The research layout also feeds advisory workers on action requests while answer tiers are enabled. The call uses Claude entries for private transcripts and starts at most six advisory jobs at a time. Advisory workers have no tools and do not carry out the requested action. The lane status reports jobs in flight on this call, not the TV pool total.
 
 ## Front door (one app URL, every call traced)
 
