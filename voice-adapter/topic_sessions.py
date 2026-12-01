@@ -233,7 +233,7 @@ class Refused(RuntimeError):
     """An explicit JSON-RPC refusal, distinct from losing the socket after sending a request."""
 
 
-async def ask_topic(http, ws_url: str, token: str | delegation_auth.Credential, profile: str, group: Group,
+async def ask_topic(http, ws_url: str, token: str | delegation_auth.CallTickets, profile: str, group: Group,
                     compose, known: str = "",
                     on_submit=None, on_delta=None) -> tuple[str, str, bool]:
     """Submit one request as a turn of the group's chat; (final text, stored session id, created).

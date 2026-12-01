@@ -272,7 +272,7 @@ class ChatBusy(RuntimeError):
 JOINED = frozenset({"steered", "redirected"})  # prompt.submit receipts for a prompt folded into the running turn
 
 
-async def _socket(http, token: str | delegation_auth.Credential, profile: str, sid: str):
+async def _socket(http, token: str | delegation_auth.CallTickets, profile: str, sid: str):
     """An /api/ws socket resumed onto the chat: (ws, rpc, live sid, scope)."""
     ids = itertools.count(1)
     ws = await delegation_auth.connect(http, WS, token, profile)
@@ -298,7 +298,7 @@ async def _socket(http, token: str | delegation_auth.Credential, profile: str, s
     return ws, rpc, live, scope
 
 
-async def ask_background(http, token: str | delegation_auth.Credential, profile: str, sid: str, request: str,
+async def ask_background(http, token: str | delegation_auth.CallTickets, profile: str, sid: str, request: str,
                          on_receipt=None) -> str:
     """Run one voice request as a Hermes background agent beside the chat's running turn (the dashboard's
     prompt.background, the app's /background): the RPC returns a task id at once, and the answer arrives as
@@ -332,7 +332,7 @@ async def ask_background(http, token: str | delegation_auth.Credential, profile:
         await ws.close()
 
 
-async def ask_chat(http, token: str | delegation_auth.Credential, profile: str, sid: str, request: str, timeout: float,
+async def ask_chat(http, token: str | delegation_auth.CallTickets, profile: str, sid: str, request: str, timeout: float,
                    only_if_idle: bool = False) -> str | None:
     """Submit one voice request into the chat and return the final text of the turn it started, or None when the
     chat was busy and the request joined the running turn: that turn's one final answers both, and it already

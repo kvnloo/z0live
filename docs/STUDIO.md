@@ -52,9 +52,7 @@ Run `install.sh` only in an idle maintenance window. It builds `voice-adapter/.v
 
 ### Keep delegation working across mobile sign-in refreshes
 
-The phone must authenticate each new call. To let an open call run agents after the phone rotates its bearer, provision a separate dashboard deployment token through the host's secret store. Configure the gated Hermes dashboard with `HERMES_DASHBOARD_SESSION_TOKEN=file:<absolute-path>` and enable the session-token auth provider. The file must be readable only by the service account. Do not put phone credentials in this file.
-
-In `voice.env`, point `Z0LIVE_DELEGATION_TOKEN_FILE` at the same file. Set `Z0LIVE_DELEGATION_PROFILE` to the caller's Hermes profile. Set `Z0LIVE_DELEGATION_PROVIDER` and `Z0LIVE_DELEGATION_USER_ID` to the allowed caller's verified identity from `/api/auth/me`. The adapter uses the deployment token only for that identity and profile, on the local dashboard socket. A refused upgrade can reread the file once before sending any turn. Remove the four adapter settings to return to app-only credentials.
+Compatible Android builds negotiate `z0live_ws_ticket: 1` when opening a call. The app mints a one-use ticket through its existing dashboard login for each new delegation socket. The adapter requests another ticket on an HTTP 403 upgrade refusal before submitting any turn. Older clients keep the bearer they opened the call with. No deployment secret is needed.
 
 ## Change the lanes live
 

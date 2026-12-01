@@ -1,10 +1,8 @@
 import asyncio
-import os
-import tempfile
+import json
 import threading
 import unittest
-from collections.abc import Callable
-from pathlib import Path
+
 from unittest.mock import patch
 
 from aiohttp import ClientSession, web
@@ -20,51 +18,55 @@ class GatedDashboard(Dashboard):
         super().__init__()
         self.allowed = {'phone-before', 'server-before'}
         self.dials = []
-        self.refused: Callable[[], int] | None = None
+
 
     async def handler(self, request):
-        token = request.query.get('token')
+        ticket = next((part.strip().removeprefix('hermes-gateway-ticket.')
+                       for part in request.headers.get('Sec-WebSocket-Protocol', '').split(',')
+                       if part.strip().startswith('hermes-gateway-ticket.')), '')
+        token = ticket or request.query.get('token')
         self.dials.append(token)
         if token not in self.allowed:
-            if self.refused is not None:
-                self.refused()
             raise web.HTTPForbidden()
+        if ticket:
+            self.allowed.remove(token)
         return await super().handler(request)
 
 
 class CredentialTests(unittest.IsolatedAsyncioTestCase):
     async def test_open_call_survives_phone_refresh_and_retries_a_refused_upgrade_once(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / 'token'
-            path.write_text('server-before')
-            credential = auth.Credential('phone-before', path)
-            async with GatedDashboard() as dash, ClientSession() as http:
-                async def ask(text):
-                    return await topic_sessions.ask_topic(http, dash.url, credential, 'fixture', GROK, lambda _: text)
+        async with GatedDashboard() as dash, ClientSession() as http:
+            call = live.Call(live.Manager(http), profile='fixture')
+            self.addAsyncCleanup(call.close, 'test')
+            minted = iter(('ticket-before', 'expired-ticket', 'ticket-after'))
 
-                self.assertIn('before', (await ask('before'))[0])
-                dash.allowed = {'phone-after', 'server-after'}
-                dash.refused = lambda: path.write_text('server-after')
-                self.assertIn('after', (await ask('after'))[0])
-                self.assertEqual(dash.dials, ['server-before', 'server-before', 'server-after'])
-                self.assertEqual([p['text'] for m, p in dash.seen if m == 'prompt.submit'], ['before', 'after'])
-                self.assertEqual({p['profile'] for m, p in dash.seen if m == 'prompt.submit'}, {'fixture'})
+            def send(event):
+                ticket = next(minted)
+                if ticket != 'expired-ticket':
+                    dash.allowed.add(ticket)
+                reply = {'type': auth.REPLY, 'id': event['id'], 'ticket': 'wrong-peer'}
+                call.message(json.dumps(reply), True)
+                call.message(json.dumps({**reply, 'ticket': ticket}), False)
 
-    async def test_another_identity_cannot_use_the_deployment_credential(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / 'token'
-            path.write_text('server-before')
-            with patch.dict(os.environ, {'Z0LIVE_DELEGATION_TOKEN_FILE': str(path),
-                                         'Z0LIVE_DELEGATION_PROFILE': 'fixture',
-                                         'Z0LIVE_DELEGATION_PROVIDER': 'idp',
-                                         'Z0LIVE_DELEGATION_USER_ID': 'owner'}):
-                credential = auth.Credential.for_call('other-phone', 'fixture', {'provider': 'idp', 'user_id': 'other'})
-            async with GatedDashboard() as dash, ClientSession() as http:
-                with self.assertRaises(topic_sessions.NotStarted) as caught:
-                    await topic_sessions.ask_topic(http, dash.url, credential, 'fixture', GROK, lambda _: 'never submitted')
-                self.assertNotIn('other-phone', str(caught.exception))
-                self.assertEqual(dash.dials, ['other-phone'])
-                self.assertEqual(dash.seen, [])
+            call.delegation_credential = credential = auth.CallTickets(send)
+
+            async def ask(text):
+                return await topic_sessions.ask_topic(http, dash.url, credential, 'fixture', GROK, lambda _: text)
+
+            self.assertIn('before', (await ask('before'))[0])
+            dash.allowed = {'phone-after'}
+            self.assertIn('after', (await ask('after'))[0])
+            self.assertEqual(dash.dials, ['ticket-before', 'expired-ticket', 'ticket-after'])
+            self.assertEqual([p['text'] for m, p in dash.seen if m == 'prompt.submit'], ['before', 'after'])
+            self.assertEqual({p['profile'] for m, p in dash.seen if m == 'prompt.submit'}, {'fixture'})
+
+    async def test_legacy_bearer_refusal_does_not_leak_credential(self):
+        async with GatedDashboard() as dash, ClientSession() as http:
+            with self.assertRaises(topic_sessions.NotStarted) as caught:
+                await topic_sessions.ask_topic(http, dash.url, 'other-phone', 'fixture', GROK, lambda _: 'never submitted')
+            self.assertNotIn('other-phone', str(caught.exception))
+            self.assertEqual(dash.dials, ['other-phone'])
+            self.assertEqual(dash.seen, [])
 
 
 class CallWorkerTests(unittest.IsolatedAsyncioTestCase):

@@ -1,62 +1,66 @@
-"""Credentials for new dashboard sockets; a refusal here cannot replay a submitted turn."""
-import os
-from dataclasses import dataclass, field
-from pathlib import Path
+"""Use the native caller's one-use dashboard tickets before submitting work."""
+import asyncio
+import re
+import uuid
 from urllib.parse import urlsplit
 
 from aiohttp import ClientError, WSServerHandshakeError
 
+REQUEST = 'z0live.auth.ticket.request'
+REPLY = 'z0live.auth.ticket.reply'
 
-@dataclass(frozen=True)
-class Credential:
-    app: str = field(repr=False)
-    service_file: Path | None = None
 
-    @classmethod
-    def for_call(cls, app, profile, identity):
-        expected = tuple(os.environ.get(k, '') for k in (
-            'Z0LIVE_DELEGATION_PROFILE', 'Z0LIVE_DELEGATION_PROVIDER', 'Z0LIVE_DELEGATION_USER_ID'))
-        path = os.environ.get('Z0LIVE_DELEGATION_TOKEN_FILE', '')
-        actual = (profile, identity.get('provider'), identity.get('user_id'))
-        return cls(app, Path(path) if path and all(expected) and actual == expected else None)
+class CallTickets:
+    def __init__(self, send):
+        self.send = send
+        self.pending = {}
 
-    def current(self, fallback):
-        if self.service_file is None:
-            return fallback
+    async def next(self):
+        nonce = uuid.uuid4().hex
+        result = self.pending[nonce] = asyncio.get_running_loop().create_future()
         try:
-            return self.service_file.read_text().strip() or fallback
-        except OSError:
-            return fallback
+            self.send({'type': REQUEST, 'id': nonce})
+            ticket = await asyncio.wait_for(result, 3)
+        except TimeoutError:
+            raise OSError('caller did not return a dashboard ticket') from None
+        finally:
+            self.pending.pop(nonce, None)
+        if not ticket:
+            raise OSError('caller could not mint a dashboard ticket')
+        return ticket
+
+    def receive(self, event):
+        nonce, ticket = event.get('id'), event.get('ticket')
+        future = self.pending.get(nonce) if isinstance(nonce, str) else None
+        if future is not None and not future.done():
+            future.set_result(ticket if isinstance(ticket, str) and re.fullmatch(r'[\w.-]{1,512}', ticket, re.ASCII) else '')
 
 
 async def connect(http, url, token, profile):
     headers = {'X-Hermes-Profile': profile} if profile else {}
     params = {'profile': profile} if profile else {}
 
-    async def dial(value):
+    async def dial(bearer='', ticket=''):
+        protocols = ('hermes-gateway-v1', 'hermes-gateway-ticket.' + ticket) if ticket else ()
         try:
-            return await http.ws_connect(url, params={**params, 'token': value}, headers=headers,
+            return await http.ws_connect(url, params={**params, **({'token': bearer} if not ticket else {})},
+                                         headers=headers, **({'protocols': protocols} if protocols else {}),
                                          heartbeat=30, max_msg_size=0)
         except WSServerHandshakeError as exc:
-            # Its request_info contains the bearer query parameter. Never propagate it to a trace.
             raise HandshakeRefused(exc.status) from None
         except ClientError as exc:
             raise OSError(f'dashboard WebSocket connection failed: {type(exc).__name__}') from None
 
-    local = urlsplit(url).hostname in ('127.0.0.1', '::1')
-    credential = token if isinstance(token, Credential) else Credential(token)
-    if not local or credential.service_file is None:
-        return await dial(credential.app)
-    first = credential.current(credential.app)
+    if not isinstance(token, CallTickets):
+        return await dial(bearer=token)
+    if urlsplit(url).hostname not in ('127.0.0.1', '::1'):
+        raise OSError('dashboard ticket route is not loopback')
     try:
-        return await dial(first)
+        return await dial(ticket=await token.next())
     except HandshakeRefused as exc:
         if exc.status != 403:
             raise
-        second = credential.current(credential.app)
-        if second == first:
-            raise
-        return await dial(second)
+    return await dial(ticket=await token.next())
 
 
 class HandshakeRefused(OSError):

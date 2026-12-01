@@ -1948,7 +1948,7 @@ class Call:
         self.call_recall = self.multi is None and call_recall.enabled()
         self.approvals: set[tuple[str, str, str]] = set()
         self.token = ""  # the app's own bearer, for submitting voice turns into its open chat
-        self.delegation_credential: delegation_auth.Credential | None = None
+        self.delegation_credential: delegation_auth.CallTickets | None = None
         self.workers_running: set[tuple[str, int]] = set()
         self.chat_lookup = None
         self.context_text = ""  # recent chat history text, for the ttft lane
@@ -2113,6 +2113,10 @@ class Call:
         if not isinstance(event, dict):
             return
         kind = str(event.get("type", ""))[:80]
+        if kind in (delegation_auth.REQUEST, delegation_auth.REPLY):
+            if kind == delegation_auth.REPLY and not from_provider and self.delegation_credential:
+                self.delegation_credential.receive(event)
+            return
         room = getattr(self, "multi", None)
         if room and not from_provider and kind not in (
                 "session.input_audio.mute", "session.input_audio.unmute", "session.close", "session.closed"):
@@ -3923,7 +3927,7 @@ class Call:
         run in a session of its own. The run outlives the call (AFTER_CALL); its answer stays in that chat/session."""
         waiting = [d for d, _ in self.chat_slots.waiting] + [d for d, _ in self.host_slots.waiting]
         sid = self.chat or self.__dict__.get("call_note_chat") or ""
-        http, token, profile = self.manager.http, self.delegation_credential or self.token, self.profile
+        http, token, profile = self.manager.http, self.token, self.profile
         for did, request in call_limits.handoffs(waiting, self.waiting_requests):
             try:
                 context = self.host_context(did)
@@ -4593,7 +4597,7 @@ async def authenticate(request):
         # The real endpoint returns a provider/user identity, not just HTTP 200.
         if not isinstance(identity, dict) or not identity.get("authenticated", identity.get("user_id") or identity.get("user")):
             raise web.HTTPUnauthorized(text="Hermes identity missing")
-        return identity
+
 
 
 async def status(request):
@@ -4609,7 +4613,7 @@ async def status(request):
 
 
 async def session(request):
-    identity = await authenticate(request)
+    await authenticate(request)
     manager = request.app["manager"]
     if manager.draining:
         raise web.HTTPServiceUnavailable(text="Voice is restarting; call back in a moment")
@@ -4627,12 +4631,14 @@ async def session(request):
     auth = request.headers.get("Authorization", "")
     if not call.multi:
         call.token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-        if call.profile != "guest" and isinstance(identity, dict):
-            call.delegation_credential = delegation_auth.Credential.for_call(call.token, call.profile, identity)
+        if call.profile != "guest" and data.get("z0live_ws_ticket") == 1:
+            call.delegation_credential = delegation_auth.CallTickets(call.send)
     manager.calls[call.id] = call
     try:
         async with asyncio.timeout(55):
             result = await call.start(sdp, data.get("history"))
+        if call.delegation_credential:
+            result["z0live_ws_ticket"] = 1
         return web.json_response(result)
     except (ValueError, RuntimeError, TimeoutError) as exc:
         await call.close("setup_failed")
