@@ -8,6 +8,8 @@ Per user turn (provider turn.done role=user), all times from trace `t` (adapter 
   stt          speech_end -> last input_transcript.added at/before commit            [transcript final]
   routing      commit -> assistant turn.created / delegation.created / status.answer (first after commit)
   first_token  speech_end -> first assistant output_transcript.added after speech_end
+  first_token  (cascade) first LLM token
+  tts_first    speech_end -> first TTS PCM chunk (`tts.first_pcm`, cascade engines only; may be silent)
   first_audio  speech_end -> first output `audio.on` after speech_end  (first audible byte sent to the phone)
 gpt-live is speech-to-speech: STT, model and TTS run inside one provider turn, so `stt`, `first_token`
 and `first_audio` are provider-side milestones, not separate services. Turns with no assistant audio
@@ -63,8 +65,7 @@ def turns_of(path):
             rec["skip"] = "no_mic_end"
             out.append(rec)
             continue
-        stt = max((x["t"] for x in rx if x.get("type") == "input_transcript.added" and x["t"] <= commit + 0.01),
-                  default=None)
+        prev = max((c for c in commits if c < commit), default=float("-inf"))
         route = next((x["t"] for x in rows if x["t"] >= commit and (
             (x["ev"] == "rx" and x.get("type") in ("turn.created", "delegation.created")
              and (x.get("type") == "delegation.created"
@@ -72,6 +73,15 @@ def turns_of(path):
             or x["ev"] in ("status.answer", "delegation.start"))), None)
         tok = next((x["t"] for x in rx if x.get("type") == "output_transcript.added" and x["t"] >= eos), None)
         aud = next((a for a in spk_on if a >= eos - 0.05), None)
+        # transcript final: the last input transcript of this turn, before its audio (a cascade transcribes
+        # after the commit; gpt-live before it)
+        stt = max((x["t"] for x in rx if x.get("type") == "input_transcript.added"
+                   and prev < x["t"] <= max(commit + 0.01, aud if aud is not None and aud <= nxt else commit)),
+                  default=None)
+        tts = next((x["t"] for x in rows if x["ev"] == "tts.first_pcm" and x["t"] >= commit), None)
+        if not rec["text"] and stt is not None:  # a cascade commits before it transcribes
+            rec["text"] = next(((x.get("event") or {}).get("item") or {}).get("text", "")[:120] for x in rx
+                               if x["t"] == stt and x.get("type") == "input_transcript.added")
         if aud is None or aud > nxt:
             rec["skip"] = "no_reply"
             rec["vad"] = round(commit - eos, 3)
@@ -81,13 +91,14 @@ def turns_of(path):
                    stt=round(stt - eos, 3) if stt is not None else None,
                    routing=round(route - commit, 3) if route is not None and route <= aud + 5 else None,
                    first_token=round(tok - eos, 3) if tok is not None and tok <= nxt else None,
+                   tts_first=round(tts - eos, 3) if tts is not None and tts <= aud else None,
                    first_audio=round(aud - eos, 3),
                    commit_to_audio=round(aud - commit, 3))
         out.append(rec)
     return out
 
 
-STAGES = ("vad", "stt", "routing", "first_token", "commit_to_audio", "first_audio")
+STAGES = ("vad", "stt", "routing", "first_token", "tts_first", "commit_to_audio", "first_audio")
 
 
 def summary(turns):
