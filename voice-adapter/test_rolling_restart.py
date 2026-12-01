@@ -24,7 +24,7 @@ AUTH = {"Authorization": "Bearer synthetic-probe"}
 
 
 class InProcessJobs:
-    def __init__(self, loop, sockets, slots):
+    def __init__(self, loop, sockets, slots=None):
         self.loop = loop
         self.sockets = sockets
         self.apps = {port: live.make_app(slots) for port in sockets}
