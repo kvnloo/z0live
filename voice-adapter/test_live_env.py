@@ -3,6 +3,7 @@ engine at start and on change (GPT-Live context note, Grok instructions refresh)
 the tier/fast lanes and every Hermes request. No network: every source is patched."""
 import asyncio
 import contextlib
+import errno
 import json
 import os
 import tempfile
@@ -35,6 +36,7 @@ def sources(**over):
                   engine_setting="gpt-live", layout=None, running=3)
     values.update(over)
     with patch.object(live_env, "plugin_info", return_value=values["plugin"]), \
+            patch.dict(os.environ, {"Z0LIVE_TV_IP": ""}), \
             patch.object(live_env, "plugin_enabled", return_value=values["enabled"]), \
             patch.object(live_env, "profile_model", return_value=values["profile_model"]), \
             patch.object(live_env, "session_model", return_value=values["session_model"]), \
@@ -70,7 +72,7 @@ class RenderTests(unittest.TestCase):
     def test_silent_sources_say_unknown_and_nothing_is_defaulted(self):
         text = live_env.render({"now": STARTED + 60, "started": STARTED})
         for line in ("release unknown", "Caller's device: unknown", "Voice engine on this call: unknown, model unknown",
-                     "chat model unknown", "TV (z0 lanes app): on/off unknown; page showing: unknown",
+                     "chat model unknown", "TV network: unknown (no probe result)", "z0 app: unknown (heartbeat unknown)",
                      "Second voice / guests: unknown", "Hermes work dispatch: unknown", "home disk free: unknown"):
             self.assertIn(line, text)
         for guess in ("gpt-live-1-codex", "GPT-Live", "Opus", "phone", "official Hermes mobile app"):
@@ -95,12 +97,14 @@ class RenderTests(unittest.TestCase):
 
     def test_the_clock_and_drifting_counts_are_not_a_change(self):
         a = {"engine": "gpt-live", "now": 1.0, "disk": {"free_gb": 1}, "board": {"running": 1},
-             "tv": {"present": True, "why": "fresh 1 s"}, "lanes": {"layout": "x", "running": 1}}
+             "tv": {"foreground": True, "reachable": True, "heartbeat_at": 1, "checked_at": 1},
+             "lanes": {"layout": "x", "running": 1}}
         b = {"engine": "gpt-live", "now": 2.0, "disk": {"free_gb": 2}, "board": {"running": 2},
-             "tv": {"present": True, "why": "fresh 2 s"}, "lanes": {"layout": "x", "running": 2}}
+             "tv": {"foreground": True, "reachable": True, "heartbeat_at": 2, "checked_at": 2},
+             "lanes": {"layout": "x", "running": 2}}
         self.assertEqual(live_env.stable(a), live_env.stable(b))
         self.assertNotEqual(live_env.stable(a), live_env.stable({**b, "engine": "grok"}))
-        self.assertNotEqual(live_env.stable(a), live_env.stable({**b, "tv": {"present": False}}))
+        self.assertNotEqual(live_env.stable(a), live_env.stable({**b, "tv": {**b["tv"], "reachable": False}}))
 
 
 class SourceTests(unittest.TestCase):
@@ -161,13 +165,49 @@ class PersonaTests(unittest.TestCase):
 
 
 class CallEnvironmentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tv_network_can_answer_when_the_app_heartbeat_is_stale(self):
+        call, sent = new_call()
+        call.observe_tv_presence({"present": False, "power": None, "why": "tv power no answer",
+                                  "app_age_s": 90})
+        with sources(), patch.dict(os.environ, {"Z0LIVE_TV_IP": "192.0.2.10"}), \
+                patch("socket.create_connection"):
+            await call.read_environment()
+        call.deliver_environment("changed")
+        note = "".join(c["text"] for e in sent if e["type"] == "session.context.append" for c in e["content"])
+        self.assertIn("TV network: reachable (TCP :8002", note)
+        self.assertIn("z0 app: not in foreground (heartbeat 1 min ago)", note)
+        self.assertIn("Ask a lane to check the TV", note)
+        self.assertNotIn("tv power no answer", note)
+        self.assertNotIn("away or off", note)
+
+    async def test_failed_tcp_probe_does_not_override_a_fresh_app_heartbeat(self):
+        call, _ = new_call()
+        call.observe_tv_presence({"present": False, "app_age_s": 2})
+        with sources(), patch.dict(os.environ, {"Z0LIVE_TV_IP": "192.0.2.10"}), \
+                patch("socket.create_connection", side_effect=TimeoutError):
+            await call.read_environment()
+        note = call.environment_text()
+        self.assertIn("TV network: unreachable (TCP :8002", note)
+        self.assertIn("z0 app: in foreground", note)
+
+    async def test_refused_port_is_reachable_and_a_blocked_probe_is_unknown(self):
+        call, _ = new_call()
+        cases = ((ConnectionRefusedError(errno.ECONNREFUSED, "refused"), "TV network: reachable (TCP :8002, "),
+                 (OSError(errno.EHOSTUNREACH, "No route to host"),
+                  "TV network: unknown (TCP :8002 failed: EHOSTUNREACH, "))
+        for error, line in cases:
+            with sources(), patch.dict(os.environ, {"Z0LIVE_TV_IP": "192.0.2.10"}), \
+                    patch("socket.create_connection", side_effect=error):
+                await call.read_environment()
+            self.assertIn(line, call.environment_text())
+
     async def test_startup_updates_coalesce_until_first_reply(self):
         call, sent = new_call()
         call.gpt_first_reply = False
         with sources():
             await call.read_environment()
             call.deliver_environment("opening")
-            call.observe_tv_presence({"present": False, "why": "new state"})
+            call.observe_tv_presence({"present": False, "app_age_s": 90})
             await call.read_environment()
             call.deliver_environment("changed")
         self.assertEqual(sent, [])
@@ -176,11 +216,11 @@ class CallEnvironmentTests(unittest.IsolatedAsyncioTestCase):
         call.deliver_environment("after_first_reply")
         notes = "".join(c["text"] for e in sent if e["type"] == "session.context.append" for c in e["content"])
         self.assertEqual(notes.count("Live environment update."), 1)
-        self.assertIn("new state", notes)
+        self.assertIn("z0 app: not in foreground", notes)
 
     async def test_gpt_call_block_names_the_live_leg_profile_chat_model_start_and_tv(self):
         call, _ = new_call()
-        call.observe_tv_presence({"present": True, "why": "heartbeat 2 s"})
+        call.observe_tv_presence({"present": True, "app_age_s": 2})
         with sources(session_model="fixture-chat-model"):
             call.chat = "fixture-session"
             await call.read_environment()
@@ -191,7 +231,7 @@ class CallEnvironmentTests(unittest.IsolatedAsyncioTestCase):
                      "voice sol.",
                      "profile fixture-profile; chat model fixture-chat-model (from the chat this call is bound to); "
                      "bound to a chat", "This call started at 09:42:58", "2 min ago as of 09:45:03",
-                     "TV (z0 lanes app): on (its app's heartbeat is fresh) (heartbeat 2 s); page showing: factory",
+                     "TV network: unknown (no probe result)", "z0 app: in foreground", "; app page: factory",
                      "Background TV agent jobs running: 3", "Second voice / guests: none",
                      "Hermes work dispatch: running"):
             self.assertIn(fact, text)
@@ -252,7 +292,7 @@ class CallEnvironmentTests(unittest.IsolatedAsyncioTestCase):
             call.env_changed()  # an unchanged re-read: nothing sent
             await asyncio.sleep(0.2)
             self.assertEqual(sent, [])
-            call.observe_tv_presence({"present": False, "why": "tv app silent"})
+            call.observe_tv_presence({"present": False, "app_age_s": 60})
             for _ in range(50):
                 if sent:
                     break
@@ -261,7 +301,7 @@ class CallEnvironmentTests(unittest.IsolatedAsyncioTestCase):
             call.env_changed()
             await asyncio.wait_for(task, 1)
         notes = "".join(c["text"] for e in sent if e["type"] == "session.context.append" for c in e["content"])
-        self.assertIn("TV (z0 lanes app): away or off (tv app silent)", notes)
+        self.assertIn("z0 app: not in foreground (heartbeat 1 min ago)", notes)
 
     async def test_lanes_and_hermes_requests_carry_the_block_in_the_user_turn(self):
         call, _ = new_call()

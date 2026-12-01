@@ -1968,7 +1968,7 @@ class Call:
         self.env_key = ""
         self.env_sent_at = float("-inf")
         self.env_dirty = asyncio.Event()
-        self.tv_state: dict | None = None  # the TV server's /api/needs `tv` verdict (needs_voice), None = not read yet
+        self.tv_heartbeat_at: float | None = None
 
         if self.engine not in ("gpt-live", "grok"):  # on_device (STT -> model -> TTS) is not built yet
             self.trace("engine.unavailable", wanted=self.engine, using="gpt-live")
@@ -2520,8 +2520,7 @@ class Call:
         return sum(map(len, tiers.for_request(tiers.load()).values())) if TIERS_ON else 0
 
     def environment_facts(self, tv: bool = True) -> dict:
-        """Every environment fact read now from its owner (files, read-only sqlite and, with tv, one loopback read of
-        the TV server): run it in a thread. A source that does not answer leaves its fact None (unknown)."""
+        """Read live facts off the event loop. Skip TV I/O during call setup and use prior observations, if any."""
         engine, model, voice = self.voice_facts()
         root = Path(__file__).resolve().parents[1]
         chat_model = None
@@ -2529,10 +2528,10 @@ class Call:
             chat_model = {"model": used, "source": "session"}
         elif (cfg := live_env.profile_model(self.profile)):
             chat_model = {**cfg, "source": "config"}
-        state = self.tv_state
-        screen = live_env.tv_now(0.8) if tv else None
-        if not tv and self.env_facts:  # the setup read skips the TV: keep the page an earlier read found
-            screen = {"page": (self.env_facts.get("tv") or {}).get("page")}
+        tv_facts = ({**live_env.tv_network(), "page": (live_env.tv_now() or {}).get("page")} if tv
+                    else dict((self.env_facts or {}).get("tv") or {}))
+        now, heartbeat_at = time.time(), self.tv_heartbeat_at
+        tv_facts.update(heartbeat_at=heartbeat_at, foreground=live_env.tv_foreground(heartbeat_at, now))
         return {
             # A release directory is named for its commit; a dev checkout's name is not one (unknown, not a guess).
             "release": RELEASE if re.fullmatch(r"[0-9a-f]{7,40}", RELEASE) else None, "rev": ADAPTER_REV,
@@ -2540,10 +2539,8 @@ class Call:
             "plugin_enabled": live_env.plugin_enabled(self.profile), "profile": self.profile or "default",
             "client": self.client, "engine": engine, "model": model, "voice": voice,
             "next_engine": configured_engine(), "chat_model": chat_model, "chat": self.chat or None,
-            "started": self.started_wall, "now": time.time(),
-            "tv": {"present": state.get("present") if isinstance(state, dict) else None,
-                   "why": state.get("why") if isinstance(state, dict) else None,
-                   "page": (screen or {}).get("page")},
+            "started": self.started_wall, "now": now,
+            "tv": tv_facts,
             "lanes": self.lane_facts(), "guests": self.guest_facts(),
             "dispatch": live_env.dispatch_state(self.profile),
             "board": live_env.board_counts(live_status.kanban_db()), "disk": live_env.disk_free(),
@@ -3559,13 +3556,12 @@ class Call:
         return self.speak_requested or not self.tv_present
 
     def observe_tv_presence(self, tv):
-        # serve.py owns the heartbeat freshness threshold (and checks power and manual away).
         self.tv_present = isinstance(tv, dict) and tv.get("present") is True
-        before = self.__dict__.get("tv_state")
-        self.tv_state = tv if isinstance(tv, dict) else None  # None: the TV server didn't answer (unknown)
-        seen = lambda s: s.get("present") if isinstance(s, dict) else None  # noqa: E731
-        if seen(before) != seen(self.tv_state):
-            Call.env_changed(self)  # TV on/off is an environment change: tell the voice now, not at the next poll
+        now = time.time()
+        self.tv_heartbeat_at = live_env.tv_heartbeat_at(tv if isinstance(tv, dict) else None, now)
+        observed = ((self.__dict__.get("env_facts") or {}).get("tv") or {}).get("foreground")
+        if live_env.tv_foreground(self.tv_heartbeat_at, now) != observed:
+            Call.env_changed(self)
 
     def route_readback(self, did, text):
         if lane_cards.away_requested(text):
