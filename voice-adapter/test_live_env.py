@@ -1,5 +1,5 @@
 """Facts come from live sources and say "unknown" when a source is silent; the block reaches the live voice
-engine at start and on change (GPT-Live session.update + context note, Grok instructions refresh), the second voice,
+engine at start and on change (GPT-Live context note, Grok instructions refresh), the second voice,
 the tier/fast lanes and every Hermes request. No network: every source is patched."""
 import asyncio
 import contextlib
@@ -198,33 +198,20 @@ class CallEnvironmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(call.voice_persona().startswith(live.PERSONA))
         self.assertIn(text.splitlines()[1], call.voice_persona())
 
-    async def test_gpt_delivery_is_session_update_plus_context_note(self):
+    async def test_gpt_delivery_appends_latest_environment_without_mutating_session(self):
         call, sent = new_call()
-        await asyncio.to_thread(read, call)
-        call.deliver_environment("changed")
-        update = [e for e in sent if e["type"] == "session.update"]
-        self.assertEqual(len(update), 1)
-        self.assertEqual(set(update[0]["session"]), {"instructions"})  # model, voice, delegation untouched
-        self.assertIn("model gpt-live-1-codex", update[0]["session"]["instructions"])
-        notes = "".join(c["text"] for e in sent if e["type"] == "session.context.append" for c in e["content"])
-        self.assertIn("Live environment update.", notes)
-        self.assertIn("Voice engine on this call: GPT-Live", notes)
-
-    async def test_a_rejected_session_update_never_reaches_the_phone_and_context_carries_on(self):
-        call, sent = new_call()
-        await asyncio.to_thread(read, call)
-        call.deliver_environment("changed")
-        to_phone = []
-        call.send = lambda event, to_provider=False, **_: (sent if to_provider else to_phone).append(event)
-        call.message(json.dumps({"type": "error", "error": {"message": "Unknown event type: session.update"}}), True)
-        self.assertEqual(to_phone, [])
-        self.assertFalse(call.gpt_session_update)
-        sent.clear()
-        call.deliver_environment("clock")
-        self.assertEqual({e["type"] for e in sent}, {"session.context.append"})
-        # an unrelated provider error later still reaches the phone
-        call.message(json.dumps({"type": "error", "error": {"message": "rate limited"}}), True)
-        self.assertEqual([e["type"] for e in to_phone], ["error"])
+        for reason, setting in (("changed", "grok"), ("clock", "gpt-live")):
+            with self.subTest(reason=reason):
+                await asyncio.to_thread(read, call, engine_setting=setting)
+                sent.clear()
+                call.deliver_environment(reason)
+                self.assertEqual({(e["type"], e.get("channel")) for e in sent},
+                                 {("session.context.append", "developer")})
+                notes = "".join(c["text"] for e in sent for c in e["content"])
+                self.assertIn("Live environment update.", notes)
+                self.assertIn("Voice engine on this call: GPT-Live", notes)
+                next_engine = "The engine setting now says Grok Voice (xAI); that applies to the next call"
+                self.assertEqual(next_engine in notes, setting == "grok")
 
     async def test_grok_call_says_grok_and_refreshes_only_its_instructions(self):
         call, _ = new_call(engine="grok")
