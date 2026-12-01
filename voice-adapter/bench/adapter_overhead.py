@@ -317,6 +317,7 @@ def main(argv=None):
         prof.enable()
         run_once(a.turns)
         prof.disable()
+        prof.dump_stats(a.profile + ".prof")
         with open(a.profile, "w") as f:
             pstats.Stats(prof, stream=f).sort_stats("cumulative").print_stats(80)
             pstats.Stats(prof, stream=f).sort_stats("tottime").print_stats(60)
