@@ -17,7 +17,7 @@ import os
 import sys
 from pathlib import Path
 
-DEFAULT = "python"
+DEFAULT = "rust"
 NATIVE = Path(__file__).resolve().parent / "native"
 _ENC = json.JSONEncoder(ensure_ascii=False, default=str)
 _encode = _ENC.encode
