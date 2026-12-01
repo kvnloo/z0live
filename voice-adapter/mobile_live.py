@@ -42,6 +42,7 @@ import numpy as np
 LOG = logging.getLogger("hermes.mobile.subscription_voice")
 import call_recall  # noqa: E402 - sibling module (the records' cited block for a spoken request)
 import chat_continuity  # noqa: E402 - sibling module (voice turns land in the owner's open chat)
+import delegation_auth
 import chat_notes  # noqa: E402 - sibling module (the bound chat is told when a call starts and ends)
 import call_brief  # noqa: E402 - sibling module (context packet in the session instructions)
 import turn_preflight  # noqa: E402
@@ -122,9 +123,9 @@ def _ttft_key():
 
 FAST_SYSTEM = ("You are the instant fast lane ({who}) on the owner's live voice call; this very answer is the fast lane he "
                "hears first. Answer in one or two short spoken sentences from the context. Never guess whether something "
-               "worked or what he heard. If the context can't answer it, reply with exactly SKIP (slower lanes are already "
-               "checking; never say so yourself). Most important fact first. Never invent numbers. "
-               "The owner's Hermes chat runs on his PC with adb to his phone: it can screenshot and read his screen, watch logs and run commands. Never say you can't see his screen or aren't connected to the call. Screen, phone and action requests: reply SKIP so the chat does them. "
+               "worked or what he heard. For a screen, phone or action request, acknowledge what he wants in one "
+               "sentence. Never say it has started or is done. For an unanswered factual question, reply exactly SKIP. "
+               "Most important fact first. Never invent numbers. "
                "His TV runs z0 lanes, the dashboard these calls drive; each question comes with what the TV shows now and "
                "what was said on the call so far: use them, and answer questions about the TV from them.")
 
@@ -362,6 +363,7 @@ QUESTION_LEAD = re.compile(r"^\W*(?:(?:and|so|okay|ok|well|hey|um|uh)\W+)*(what|
                            r"summari[sz]e|report)\b", re.I)
 POLITE_LEAD = re.compile(r"^\W*(?:(?:and|so|okay|ok|well|please)\W+)*(?:can|could|would|will)\s+you\b|\b(?:go ahead and|let'?s|"
                          r"i need you to|i want you to|you should|please)\b", re.I)
+DEVICE_CHECK = re.compile(r"\b(?:look at|check|inspect|see|screenshot|read)\b.{0,50}\b(?:screen|phone|display)\b", re.I)
 # An answer that says it did NOT do the work is honest as it is: no caveat, and the item is blocked, not promised.
 NEGATED = re.compile(r"\b(did not|didn't|could not|couldn't|can't|cannot|unable|wasn't able|was not able|haven't|hasn't|have not|"
                      r"has not|never|failed|fails|refused|blocked|not (?:started|run|running|possible|done|able|yet)|"
@@ -1944,6 +1946,8 @@ class Call:
         self.call_recall = self.multi is None and call_recall.enabled()
         self.approvals: set[tuple[str, str, str]] = set()
         self.token = ""  # the app's own bearer, for submitting voice turns into its open chat
+        self.delegation_credential: delegation_auth.Credential | None = None
+        self.workers_running: set[tuple[str, int]] = set()
         self.chat_lookup = None
         self.context_text = ""  # recent chat history text, for the ttft lane
         self.call_note = ""  # the brief the chat agent wrote for this call (call_brief.written), read once at start
@@ -2499,7 +2503,8 @@ class Call:
             mode = json.loads(tiers.CONDUCTOR_STATE.read_text()).get("mode") or None
         except (OSError, ValueError, AttributeError):
             mode = None
-        return {"layout": text, "running": lane_layout.running(), "mode": mode}
+        return {"layout": text, "running": lane_layout.running(), "mode": mode,
+                "call_workers": len(getattr(self, "workers_running", ()))}
 
     def environment_facts(self, tv: bool = True) -> dict:
         """Every environment fact read now from its owner (files, read-only sqlite and, with tv, one loopback read of
@@ -2773,6 +2778,11 @@ class Call:
             self.ack_due = True  # the voice's reply to this request is its ack (STATUS_GAP)
             self.spawn(self.receipt(did, job))
             self.latest_did = did  # an older question's lanes go quiet once this one starts
+            action = request_kind(request) == "action" or bool(DEVICE_CHECK.search(request))
+            if action and TIERS_ON and not self.approvals:
+                self.action_ack(did, request)
+            if action and TIERS_ON and not self.multi and not self.leg and not self.approvals:
+                self.spawn(self.call_workers(did, request))
             self.watch_lane_cards(did, request)
             if TIERS_ON:
                 self.spawn(self.tier_lanes(did, request))
@@ -2996,6 +3006,9 @@ class Call:
             return False
         self.counts["lane_layout_" + ("ok" if result.get("ok") else "refused")] += 1
         speech = result.get("receipt") or result.get("say") or ""
+        if cmd and cmd["action"] == "list" and result.get("ok") and "layout" in result:
+            count = len(getattr(self, "workers_running", ()))
+            speech = f"{lane_layout.describe(result['layout'])} {count} workers running on this call."
         self.trace("lanes.layout", did=did, request=(request or "")[:300], cmd=cmd, ok=result.get("ok"), say=speech[:300],
                    error=result.get("error"))
         if not self.closed:
@@ -3287,6 +3300,8 @@ class Call:
         self.ledger_open(did, request)
         try:
             snap = await self.status_read(topics, request)
+            if "lanes" in topics:
+                snap["call_workers"] = len(getattr(self, "workers_running", ()))
             text = live_status.render(snap)
         except Exception as exc:  # noqa: BLE001 - a broken reader is said, never guessed over
             snap, text = None, f"I couldn't read the live records just now ({type(exc).__name__}), so I can't say."
@@ -3399,6 +3414,44 @@ class Call:
         summary = lane_cards.spoken_summary(lane["card"]["summary"])
         # Never turn a proof warning into a purported result.
         return summary if summary and await self.gate_claims(did, summary, source) == summary else ""
+
+    def action_ack(self, did, request):
+        text = ("Got it. You want Hermes to check what you're seeing." if DEVICE_CHECK.search(request)
+                else "Got it. I'll let you know what Hermes finds.")
+        if self.say_first(did, text, lane=False):
+            self.trace("lanes.action_ack", did=did, text=text)
+
+    async def call_workers(self, did, request):
+        layout, _ = lane_layout.current()
+        bindings = lane_layout.call_workers(layout)
+        running = self.workers_running
+        async def work(key, binding):
+            if len(running) >= 6:  # speculative work never waits behind a newer request
+                return
+            model = binding["model"]
+            started = time.monotonic()
+            running.add(key)
+            ok = False
+            self.trace("lanes.worker_start", did=did, worker=key[1], model=model, running=len(running))
+            try:
+                focus = ("verification and risks", "the shortest safe approach", "missing evidence")[key[1] % 3]
+                out = await tiers.ask(self.manager.http, binding,
+                                      f"Give a short read-only suggestion about {focus}. You have no tools. "
+                                      "Do not claim to have checked or taken action; label assumptions.", request, 20)
+                text = str(out.get("text") or "").strip()[:800]
+                item = self.item_of.get(did)
+                ok = bool(text and not tiers.SKIP.search(text))
+                if item and ok:
+                    self.ledger_do(request_ledger.result, item, f"worker:{model}",
+                                   "Unverified suggestion: " + text, True, [], False)
+            except (OSError, aiohttp.ClientError, RuntimeError, ValueError, TimeoutError) as exc:
+                self.trace("lanes.worker_failed", did=did, worker=key[1], error=type(exc).__name__)
+            finally:
+                running.discard(key)
+                self.trace("lanes.worker_stop", did=did, worker=key[1], running=len(running), ok=ok,
+                           s=round(time.monotonic() - started, 3))
+
+        await asyncio.gather(*(work((did, i), binding) for i, binding in enumerate(bindings[:6])))
 
     async def tier_lanes(self, did, request):
         """Tier races are trace-only: an unchecked count or diagnosis must never reach the speaker."""
@@ -3865,7 +3918,7 @@ class Call:
         run in a session of its own. The run outlives the call (AFTER_CALL); its answer stays in that chat/session."""
         waiting = [d for d, _ in self.chat_slots.waiting] + [d for d, _ in self.host_slots.waiting]
         sid = self.chat or self.__dict__.get("call_note_chat") or ""
-        http, token, profile = self.manager.http, self.token, self.profile
+        http, token, profile = self.manager.http, self.delegation_credential or self.token, self.profile
         for did, request in call_limits.handoffs(waiting, self.waiting_requests):
             try:
                 context = self.host_context(did)
@@ -3981,7 +4034,7 @@ class Call:
                 # No fallback once submitted: a lost acknowledgement or final reply does not mean the turn didn't run.
                 # The typed hook injects context without changing the caller's visible request.
                 answer = await asyncio.wait_for(chat_continuity.ask_chat(
-                    self.manager.http, self.token, self.profile, sid, request, DELEGATION_TIMEOUT_SECONDS,
+                    self.manager.http, self.delegation_credential or self.token, self.profile, sid, request, DELEGATION_TIMEOUT_SECONDS,
                     only_if_idle=True), DELEGATION_TIMEOUT_SECONDS)
             except chat_continuity.ChatBusy:
                 self.trace("delegation.chat_busy", did=did, chat=sid)
@@ -4055,7 +4108,7 @@ class Call:
 
         try:
             answer, chat, created = await asyncio.wait_for(topic_sessions.ask_topic(
-                self.manager.http, chat_continuity.WS, self.token, self.profile, group, compose,
+                self.manager.http, chat_continuity.WS, self.delegation_credential or self.token, self.profile, group, compose,
                 known=self.topics.chats.get(group.key, ""),
                 on_submit=lambda chat, created, status: self.trace(
                     "delegation.topic", did=did, group=group.key, why=why, chat=chat, created=created,
@@ -4085,7 +4138,7 @@ class Call:
                                                      turn_preflight.read(request, self.profile))
             prompt = self.side_request(request, memory, sid, did, recall=recall)
             return await chat_continuity.ask_background(
-                self.manager.http, self.token, self.profile, sid,
+                self.manager.http, self.delegation_credential or self.token, self.profile, sid,
                 f"{preflight}\n\n{prompt}" if preflight else prompt,
                 lambda task: self.trace("delegation.background", did=did, task=task))
 
@@ -4535,6 +4588,7 @@ async def authenticate(request):
         # The real endpoint returns a provider/user identity, not just HTTP 200.
         if not isinstance(identity, dict) or not identity.get("authenticated", identity.get("user_id") or identity.get("user")):
             raise web.HTTPUnauthorized(text="Hermes identity missing")
+        return identity
 
 
 async def status(request):
@@ -4550,7 +4604,7 @@ async def status(request):
 
 
 async def session(request):
-    await authenticate(request)
+    identity = await authenticate(request)
     manager = request.app["manager"]
     if manager.draining:
         raise web.HTTPServiceUnavailable(text="Voice is restarting; call back in a moment")
@@ -4568,6 +4622,8 @@ async def session(request):
     auth = request.headers.get("Authorization", "")
     if not call.multi:
         call.token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        if call.profile != "guest" and isinstance(identity, dict):
+            call.delegation_credential = delegation_auth.Credential.for_call(call.token, call.profile, identity)
     manager.calls[call.id] = call
     try:
         async with asyncio.timeout(55):

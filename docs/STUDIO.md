@@ -50,12 +50,20 @@ Run `install.sh` only in an idle maintenance window. It builds `voice-adapter/.v
   Set `Z0LIVE_CLAUDE_CONFIG_DIR` there to select another Claude CLI config directory. When unset, Claude CLI uses its normal lookup; the adapter does not forward an inherited `CLAUDE_CONFIG_DIR` or service secrets to its fast-lane Claude children.
 - adb: `~/.local/bin/adb` (Google platform-tools). Phone needs Wireless debugging on.
 
+### Keep delegation working across mobile sign-in refreshes
+
+The phone must authenticate each new call. To let an open call run agents after the phone rotates its bearer, provision a separate dashboard deployment token through the host's secret store. Configure the gated Hermes dashboard with `HERMES_DASHBOARD_SESSION_TOKEN=file:<absolute-path>` and enable the session-token auth provider. The file must be readable only by the service account. Do not put phone credentials in this file.
+
+In `voice.env`, point `Z0LIVE_DELEGATION_TOKEN_FILE` at the same file. Set `Z0LIVE_DELEGATION_PROFILE` to the caller's Hermes profile. Set `Z0LIVE_DELEGATION_PROVIDER` and `Z0LIVE_DELEGATION_USER_ID` to the allowed caller's verified identity from `/api/auth/me`. The adapter uses the deployment token only for that identity and profile, on the local dashboard socket. A refused upgrade can reread the file once before sending any turn. Remove the four adapter settings to return to app-only credentials.
+
 ## Change the lanes live
 
 Say it on the call, or type it in any chat that forwards to the call: "gimme 2 fast lanes, 1 large, no
 council", "make the large lanes Opus", "switch to preset B". The core parses it (`lanes_intent.py`), applies
 it to this call only and the voice confirms in one sentence. Presets live in `desktop/z0live_desktop/lanes.py`;
 the default layout file is `$Z0INT_HOME/config/z0live-lanes.json` (`z0live.lanes.v1`, validated by `lanes_v1.py`).
+
+The research layout also feeds advisory workers on action requests while answer tiers are enabled. The call uses Claude entries for private transcripts and starts at most six advisory jobs at a time. Advisory workers have no tools and do not carry out the requested action. The lane status reports jobs in flight on this call, not the TV pool total.
 
 ## Front door (one app URL, every call traced)
 

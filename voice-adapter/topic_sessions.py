@@ -39,6 +39,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import delegation_auth
+
 ENABLED = os.environ.get("Z0LIVE_TOPIC_SESSIONS", "1") != "0"
 STICKY_SECONDS = float(os.environ.get("Z0LIVE_TOPIC_STICKY_SECONDS", "300"))
 # How many of a group's requests may wait in its chat at once (the running turn plus queued turns). Past that, a
@@ -231,7 +233,8 @@ class Refused(RuntimeError):
     """An explicit JSON-RPC refusal, distinct from losing the socket after sending a request."""
 
 
-async def ask_topic(http, ws_url: str, token: str, profile: str, group: Group, compose, known: str = "",
+async def ask_topic(http, ws_url: str, token: str | delegation_auth.Credential, profile: str, group: Group,
+                    compose, known: str = "",
                     on_submit=None, on_delta=None) -> tuple[str, str, bool]:
     """Submit one request as a turn of the group's chat; (final text, stored session id, created).
 
@@ -241,11 +244,9 @@ async def ask_topic(http, ws_url: str, token: str, profile: str, group: Group, c
     queued after it (queued: true): never a steer into the running turn (114034). Errors before the submit raise
     NotStarted; after it, the request ran (or is running), so the caller must not run it again."""
     ids = itertools.count(1)
-    headers = {"X-Hermes-Profile": profile} if profile else {}
-    params = {"token": token, **({"profile": profile} if profile else {})}
     scope = {"profile": profile} if profile else {}
     try:
-        ws = await http.ws_connect(ws_url, params=params, headers=headers, heartbeat=30, max_msg_size=0)
+        ws = await delegation_auth.connect(http, ws_url, token, profile)
     except Exception as exc:  # noqa: BLE001 - nothing was submitted
         raise NotStarted(f"dashboard socket: {type(exc).__name__}: {exc}"[:300]) from exc
 

@@ -284,6 +284,8 @@ def render(facts: dict, now: float | None = None) -> str:
     lane_line = f"- Lanes attached: {_v(lanes.get('layout'))}"
     if lanes.get("running") is not None:
         lane_line += f" TV conductor lanes running now: {lanes['running']}"
+    if lanes.get("call_workers") is not None:
+        lane_line += f" Workers running on this call: {lanes['call_workers']}"
     lane_line += f"; conductor mode {lanes['mode']}." if lanes.get("mode") else "."
     lines.append(lane_line)
 
