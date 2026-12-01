@@ -122,14 +122,20 @@ class GrokLeg:
         """Hand a subscription-dialect event to the Call as if the provider sent it."""
         self.call.message(json.dumps(event), True)
 
+    url = URL
+
+    async def headers(self) -> dict:
+        return {"Authorization": f"Bearer {await asyncio.to_thread(mint_secret)}"}
+
+    def session(self) -> dict:
+        return {"voice": VOICE, "instructions": self.persona, "turn_detection": {"type": "server_vad"},
+                "tools": [TOOL], "audio": {"input": {"format": {"type": "audio/pcm", "rate": RATE_IN}},
+                                           "output": {"format": {"type": "audio/pcm", "rate": RATE_IN}}}}
+
     async def start(self):
-        secret = await asyncio.to_thread(mint_secret)
-        self.ws = await self.call.manager.http.ws_connect(URL, headers={"Authorization": f"Bearer {secret}"},
+        self.ws = await self.call.manager.http.ws_connect(self.url, headers=await self.headers(),
                                                           max_msg_size=4 * 1024 * 1024, heartbeat=20)
-        await self.raw({"type": "session.update", "session": {
-            "voice": VOICE, "instructions": self.persona, "turn_detection": {"type": "server_vad"}, "tools": [TOOL],
-            "audio": {"input": {"format": {"type": "audio/pcm", "rate": RATE_IN}},
-                      "output": {"format": {"type": "audio/pcm", "rate": RATE_IN}}}}})
+        await self.raw({"type": "session.update", "session": self.session()})
         self.tasks.append(asyncio.create_task(self.reader()))
 
     @property

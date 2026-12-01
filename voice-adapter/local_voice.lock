@@ -1,0 +1,27 @@
+# The local voice engine's own venv (deploy/macos/local-voice.sh setup); measured working 12-01 (t_f8f0b79a B2).
+aiohappyeyeballs==2.7.1
+aiohttp==3.14.5
+aiosignal==1.4.0
+attrs==26.1.0
+av==19.0.2
+filelock==4.3.2
+flatbuffers==25.12.19
+frozenlist==1.8.0
+fsspec==2026.9.0
+hf-xet==1.8.0
+huggingface_hub==2.5.0
+idna==3.20
+multidict==7.2.1
+numpy==2.5.5
+onnxruntime==1.32.0
+packaging==26.4
+propcache==0.5.4
+protobuf==7.36.2
+PyYAML==6.0.4
+regex==2026.11.30
+safetensors==0.8.0
+tokenizers==0.23.3
+tqdm==4.70.1
+transformers==5.25.0
+typing_extensions==4.16.0
+yarl==1.25.1

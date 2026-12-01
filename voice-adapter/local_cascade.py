@@ -188,8 +188,8 @@ class Cascade:
                  message('user', audio_message(pcm16))], reset_context=True, max_tokens=512)]
         return ''.join(parts).strip()
 
-    def reply(self, history, user):
-        return self.text(self.gemma_url, [message('system', SYSTEM), *history[-6:], message('user', user)],
+    def reply(self, history, user, system=SYSTEM):
+        return self.text(self.gemma_url, [message('system', system), *history[-6:], message('user', user)],
                          temperature=0, max_tokens=96, chat_template_kwargs={'enable_thinking': False})
 
     async def tts(self, text):
