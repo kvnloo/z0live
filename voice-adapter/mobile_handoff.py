@@ -124,8 +124,8 @@ class Handoff:
 
     @property
     def held(self):
-        return (self.expiry is not None and not self.call.closed and not self.resumed
-                and self.departed_peer.connectionState == "closed")
+        # hold() already detached the old peer's media and is closing it; waiting for "closed" only races.
+        return self.expiry is not None and not self.call.closed and not self.resumed
 
     @property
     def parked(self):
