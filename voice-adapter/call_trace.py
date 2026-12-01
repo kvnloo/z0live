@@ -1,7 +1,6 @@
 """Local JSONL and optional caller PCM for a single voice call."""
 from collections import deque
 import hashlib
-import json
 import logging
 import os
 import re
@@ -10,6 +9,8 @@ import unicodedata
 import wave
 
 import av
+
+import trace_codec
 
 LOG = logging.getLogger(__name__)
 _TAMIL_NO = "(?:இல்லை|இல்ல|illai|illa)"
@@ -76,7 +77,8 @@ class Trace:
             day = directory / time.strftime("%Y-%m-%d")
             day.mkdir(parents=True, exist_ok=True, mode=0o700)
             self.path = day / f"{time.strftime('%H%M%S')}-{call_id}.jsonl"
-            self.f = open(self.path, "a", buffering=1, encoding="utf-8", opener=private_file)
+            # Unbuffered bytes: one write(2) per line, as line buffering did, without the text layer (t_844bd60f).
+            self.f = open(self.path, "ab", buffering=0, opener=private_file)
             if os.environ.get("Z0LIVE_TRACE_AUDIO") == "1":
                 self.audio = CallerAudio(self.path.with_suffix(".wav"))
         except OSError as exc:
@@ -85,8 +87,8 @@ class Trace:
     def __call__(self, ev, **data):
         if self.f:
             try:
-                self.f.write(json.dumps({"t": round(time.monotonic() - self.t0, 3), "wall": round(time.time(), 3),
-                                         "ev": ev, **data}, ensure_ascii=False, default=str) + "\n")
+                self.f.write(trace_codec.line({"t": round(time.monotonic() - self.t0, 3), "wall": round(time.time(), 3),
+                                               "ev": ev, **data}))
             except (OSError, ValueError):
                 pass
 

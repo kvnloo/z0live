@@ -36,6 +36,7 @@ from aiortc import RTCPeerConnection, RTCSessionDescription, RTCConfiguration
 from aiortc.mediastreams import MediaStreamError
 from aiortc import MediaStreamTrack
 from call_trace import Trace, context_sent
+import trace_codec  # noqa: E402 - the trace's JSON encoder (python | rust | go; t_844bd60f)
 from guest_floor import Address, Addressing, Answer, Floor, GREETING, IDLE_SECONDS, Leg, substantive
 import numpy as np
 
@@ -967,7 +968,7 @@ _SILENCE = {1920: bytes(1920), 3840: bytes(3840)}
 
 
 def slim(event, limit=1500):
-    raw = json.dumps(event, ensure_ascii=False, default=str)
+    raw = trace_codec.dumps(event)
     return event if len(raw) <= limit else {"type": event.get("type"), "truncated": raw[:limit]}
 
 

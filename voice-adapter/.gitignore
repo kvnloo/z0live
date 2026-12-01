@@ -3,3 +3,7 @@ __pycache__/
 *.wav
 *.mp3
 *receipt.json
+native/*.so
+native/*.dylib
+native/*.h
+native/rust/target/
