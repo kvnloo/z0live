@@ -1,4 +1,9 @@
-"""Preview: replace a departed phone peer, not its provider or Call."""
+"""Preview: replace the phone peer of a live GPT-Live call, not its provider or Call.
+
+Two departures are attachable. Held: the Hermes app closed its peer or sent session.close (X); the call
+waits HOLD_SECONDS for a replacement. Parked: the Hermes app muted its mic but kept the peer (Home); only a
+replacement that reports the phone left the Hermes app may take it over, and the old peer is closed only
+once the replacement is ready, so the downlink never pauses for discovery."""
 import asyncio
 from fractions import Fraction
 
@@ -93,6 +98,7 @@ class Handoff:
         self.relay = MediaRelay()
         self.output = None
         self.expiry = None
+        self.reason = None
         self.departed_peer = None
         self.candidate = None
         self.resumed = False
@@ -106,6 +112,7 @@ class Handoff:
         if self.call.closed or not self.negotiated or self.resumed or not self.output:
             return False
         if self.expiry is None:
+            self.reason = reason
             self.departed_peer = self.call.mobile
             self.uplink.attach(None)
             self.call.mobile_dc = None
@@ -116,16 +123,25 @@ class Handoff:
         return True
 
     @property
-    def available(self):
-        return (self.expiry is not None and not self.call.closed and self.candidate is None
-                and not self.resumed and self.departed_peer.connectionState == "closed")
+    def held(self):
+        return (self.expiry is not None and not self.call.closed and not self.resumed
+                and self.departed_peer.connectionState == "closed")
+
+    @property
+    def parked(self):
+        return (self.expiry is None and not self.call.closed and not self.resumed and self.negotiated
+                and self.output is not None and self.call.muted and self.call.mobile.connectionState == "connected")
+
+    def available(self, left):
+        return self.candidate is None and (self.held or (left and self.parked))
 
     async def expire(self):
         await asyncio.sleep(HOLD_SECONDS)
-        await self.call.close("handoff_expired")
+        self.call.trace("handoff.expired")
+        await self.call.close(self.reason)  # the original reason, so the desktop continuation still runs
 
-    async def offer(self, sdp):
-        if not self.available:
+    async def offer(self, sdp, left=False):
+        if not self.available(left):
             raise RuntimeError("Call is not available for handoff")
         peer = self.candidate = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         mic = channel = None
@@ -150,6 +166,16 @@ class Handoff:
                 if self.resumed and self.call.mobile is peer and not self.call.closed:
                     self.call.message(raw, False)
                 elif raw == '{"type":"handoff.ready"}' and self.candidate is peer and not self.call.closed:
+                    if not (self.held or self.parked):  # the owner came back to the Hermes app meanwhile
+                        self.candidate = None
+                        self.call.spawn(peer.close())
+                        return
+                    if self.expiry is None:  # parked: retire the Hermes app's peer only now
+                        self.departed_peer = self.call.mobile
+                        self.reason = "parked"
+                        self.call.spawn(self.departed_peer.close())
+                    else:
+                        self.expiry.cancel()
                     self.call.mobile = peer
                     self.call.mobile_dc = dc
                     self.call.to_mobile.clear()
@@ -158,8 +184,7 @@ class Handoff:
                     output.start(self.relay.subscribe(self.output, buffered=False))
                     self.resumed = True
                     self.candidate = None
-                    self.expiry.cancel()
-                    self.call.trace("handoff.resumed")
+                    self.call.trace("handoff.resumed", departure=self.reason)
                     dc.send('{"type":"handoff.resumed"}')
 
             @dc.on("close")

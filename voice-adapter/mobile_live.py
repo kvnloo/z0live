@@ -2018,7 +2018,7 @@ class Call:
                 self.flush(channel, self.to_mobile)
             @channel.on("message")
             def received(raw):
-                if not self.handoff or self.handoff.expiry is None:
+                if self.mobile is initial_peer and not (self.handoff and self.handoff.expiry):
                     self.message(raw, False)
             if channel.readyState == "open":
                 opened()
@@ -4543,7 +4543,7 @@ class Call:
 
     async def maybe_handoff(self, reason):
         """The owner left the call screen: hand the conversation to z0live on the phone (opt-out: HERMES_VOICE_HANDOFF=off)."""
-        if getattr(self, "multi", None) or getattr(self, "handoff", None):
+        if getattr(self, "multi", None) or (getattr(self, "handoff", None) and self.handoff.resumed):
             return
         how = handoff.mode()
         if how == "off" or reason not in handoff.PHONE_CLOSES or not self.protocol.exchanges:
@@ -4680,7 +4680,6 @@ async def authenticate(request):
         # The real endpoint returns a provider/user identity, not just HTTP 200.
         if not isinstance(identity, dict) or not identity.get("authenticated", identity.get("user_id") or identity.get("user")):
             raise web.HTTPUnauthorized(text="Hermes identity missing")
-        return identity
 
 
 
@@ -4697,7 +4696,7 @@ async def status(request):
 
 
 async def session(request):
-    identity = await authenticate(request)
+    await authenticate(request)
     manager = request.app["manager"]
     if manager.draining:
         raise web.HTTPServiceUnavailable(text="Voice is restarting; call back in a moment")
@@ -4710,10 +4709,11 @@ async def session(request):
             raise ValueError("A valid SDP offer is required")
     except (ValueError, AttributeError):
         raise web.HTTPBadRequest(text="A valid SDP offer is required") from None
-    profile = handoff_profile(request)
-    principal = handoff_principal(identity, profile)
-    call = Call(manager, profile, handoff_identity=principal) if principal else Call(manager, profile)
+    principal = handoff_principal(request)
+    call = Call(manager, principal[0], handoff_identity=principal) if principal else Call(manager, handoff_profile(request))
     call.client = live_env.client_surface(request.headers, data)  # phone/desktop only from what the client sent
+    if call.handoff:
+        call.trace("handoff.armed")  # the phone's tailnet identity arrived; no login or address is traced
     auth = request.headers.get("Authorization", "")
     if not call.multi:
         call.token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
@@ -4735,28 +4735,32 @@ def handoff_profile(request):
     return profile_name(request.headers.get("X-Hermes-Profile") or request.query.get("profile"))
 
 
-def handoff_principal(identity, profile):
-    if not profile or os.environ.get("Z0LIVE_ANDROID_HANDOFF_PROFILE") != profile or not identity:
+def handoff_principal(request):
+    """The tailnet user and phone that opened the call. tailscale serve sets both headers for a tailnet client,
+    so the companion on the same phone needs no copy of the Hermes login. Off unless the profile opts in."""
+    profile = handoff_profile(request)
+    if not profile or os.environ.get("Z0LIVE_ANDROID_HANDOFF_PROFILE") != profile:
         return None
-    provider, org, user = (identity.get(k) for k in ("provider", "org_id", "user_id"))
-    if isinstance(provider, str) and provider and provider != "loopback" and isinstance(user, str) and user:
-        return profile, provider, org, user
-    return None
+    login = request.headers.get("Tailscale-User-Login", "").strip()
+    node = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    return (profile, login, node) if login and node.startswith("100.") else None
 
 
 async def phone_handoff(request):
-    principal = handoff_principal(await authenticate(request), handoff_profile(request))
+    principal = handoff_principal(request)
     if not principal:
         raise web.HTTPNotFound()
     calls = request.app["manager"].calls
     if request.method == "GET":
-        eligible = [c for c in calls.values() if c.handoff and c.handoff.identity == principal and c.handoff.available]
+        left = request.query.get("left") == "1"
+        eligible = [c for c in calls.values()
+                    if c.handoff and c.handoff.identity == principal and c.handoff.available(left)]
         if len(eligible) != 1:
             raise web.HTTPNotFound()
         return web.json_response({"session": {"id": eligible[0].id}}, headers={"Cache-Control": "no-store"})
     try:
         data = await request.json()
-        call_id, sdp = data.get("id"), data.get("sdp")
+        call_id, sdp, left = data.get("id"), data.get("sdp"), data.get("left") is True
         if not isinstance(call_id, str) or not isinstance(sdp, str) or not sdp.startswith("v=0") or len(sdp) > 131072:
             raise ValueError
     except (AttributeError, ValueError):
@@ -4766,7 +4770,7 @@ async def phone_handoff(request):
         raise web.HTTPNotFound()
     try:
         async with asyncio.timeout(8):
-            answer = await call.handoff.offer(sdp)
+            answer = await call.handoff.offer(sdp, left)
     except (RuntimeError, ValueError, TimeoutError):
         raise web.HTTPConflict(text="Call cannot be reattached") from None
     return web.json_response({"session": {"id": call.id}, "transport": {"type": "webrtc", "sdp": answer}},
