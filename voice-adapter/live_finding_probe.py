@@ -4,7 +4,7 @@ subscription) with the real TV server (:8793) and conductor. Does not touch the 
     .venv/bin/python live_finding_probe.py OUT_DIR [SLUG]
 
 1. queues the exact finding slug in the conductor inbox, then opens the first spoken exchange;
-2. waits for finding.ask_spoken (the voice reads the page's Ask Kevin);
+2. waits for finding.ask_spoken (the voice reads the page's Ask card);
 3. says "What is F3?" (the TV should ring F3: finding.hl), then "Let's do B." (finding.decision).
 OUT_DIR gets the call trace (*.jsonl) and report.json: the finding.* events, the assistant transcript, now.json pushes.
 PROBE_ADAPTER=<path> runs another adapter revision.

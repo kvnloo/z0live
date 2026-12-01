@@ -1,14 +1,14 @@
-"""Finding pages start the conversation (Kevin 11-28: "go to the page and then highlight the result").
+"""Finding pages start the conversation (owner 11-28: "go to the page and then highlight the result").
 
 The TV server (atlas-engine apps/z0live-tv, contract in FINDING-PAGES.md) draws a `finding` page: headline, key
-numbers, a ranked chart, root cause, next step and an "Ask Kevin" card with lettered choices. While a call is open:
+numbers, a ranked chart, root cause, next step and an "Ask" card with lettered choices. While a call is open:
 
   * ask:      when the TV shows a finding page (GET /api/now -> show.view == "finding"), the voice reads that page's
               spoken ask (GET /api/finding?slug= -> say) once per page per call, and the TV rings the Ask card (hl=ask).
-              Never before the call's first exchange (the voice never speaks first), never over Kevin or a reply.
-  * decision: Kevin's next answer (a letter, "option B", or his own words; a question or a bare "okay" keeps waiting)
+              Never before the call's first exchange (the voice never speaks first), never over the caller or a reply.
+  * decision: the caller's next answer (a letter, "option B", or his own words; a question or a bare "okay" keeps waiting)
               is the decision for that page: appended to DECISIONS and traced as finding.decision.
-  * ring:     when the voice (or Kevin) talks about one item of the page on screen (a bar key like F3, a bar or number
+  * ring:     when the voice (or the caller) talks about one item of the page on screen (a bar key like F3, a bar or number
               label, "the root cause", "the next step"), the TV rings it: a view line {"view": "finding", "args":
               {"slug", "hl"}} appended to the conductor's inbox (the conductor stays the one writer of now.json).
 
@@ -56,7 +56,7 @@ def _words(text):
 
 
 def parse_answer(text, choices):
-    """Kevin's words after an ask -> (letter or None, choice text or None, kind). kind: 'letter' (he named one),
+    """The caller's words after an ask -> (letter or None, choice text or None, kind). kind: 'letter' (he named one),
     'words' (his words match one choice), 'free' (a decision in his own words), None (not an answer yet: a question,
     a backchannel)."""
     t = " ".join(str(text or "").split())
@@ -140,7 +140,7 @@ class Page:
 
     def __init__(self):
         self.asked = set()  # (slug, spec mtime) read aloud this call
-        self.pending = None  # {"slug", "question", "choices", "at"} waiting for Kevin's answer
+        self.pending = None  # {"slug", "question", "choices", "at"} waiting for the caller's answer
         self.hl = {}  # slug -> key last ringed
         self.hl_at = 0.0
         self.reading = False  # the voice is reading the ask: its words are not "talking about" an item
@@ -158,7 +158,7 @@ class Page:
         self.reading = True
 
     def answer(self, text, now):
-        """A finished Kevin turn -> a decision dict, or None (no ask waiting, or not an answer yet)."""
+        """A finished caller turn -> a decision dict, or None (no ask waiting, or not an answer yet)."""
         self.reading = False
         p = self.pending
         if not p:
@@ -230,7 +230,7 @@ async def speak(call, text):
     if call.leg:
         if not call.leg.ready or call.leg.ws is None or call.leg.ws.closed:
             return False
-        await call.leg.note("Kevin's TV now shows a finding page that ends with a question for him. Read this aloud "
+        await call.leg.note("The caller's TV now shows a finding page that ends with a question for him. Read this aloud "
                             "once, as written, then stop and wait for his answer: " + text, call.trace.turn_id)
         await call.leg.raw({"type": "response.create"})
         return True
@@ -273,7 +273,7 @@ async def step(call, st, seen, specs):
     fresh = [x for x in list(proto.exchanges) if id(x) not in seen]
     seen.clear()
     seen.update(id(x) for x in proto.exchanges)
-    for role, said in fresh:  # finished turns first: Kevin's answer to an ask
+    for role, said in fresh:  # finished turns first: the caller's answer to an ask
         if role == "user":
             d = st.answer(said, now)
             if d:
