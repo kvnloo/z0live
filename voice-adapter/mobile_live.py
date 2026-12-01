@@ -4159,9 +4159,13 @@ class Call:
                     + f"\n\nRequest: {request}")
 
         action = request_kind(request) == "action"
-        stream_rule = ("For the voice call, do not announce that you are checking. Only after checking the evidence, "
-                       "start the final answer with FINDING: followed by one complete verified sentence, then a space. "
-                       "If you revise an earlier spoken fact, start with correction: and state the verified fact once. "
+        # The first verified fact goes out mid-turn (offer_finding), not after the last of ~5 model steps (11-30 calls:
+        # 5.8 s a step, first useful word p50 50 s).
+        stream_rule = ("For the voice call, do not announce that you are checking. The moment one tool result proves a "
+                       "fact that answers the request, write that fact as text before your next tool call: FINDING: "
+                       "followed by one complete verified sentence, then a space. Write nothing before it. Keep "
+                       "checking only if the answer needs more. Start your final answer with that same FINDING "
+                       "sentence; if it turned out wrong, start with correction: and state the verified fact once. "
                        "Do not stack apologies.\n\n")
         partial = ""
 
