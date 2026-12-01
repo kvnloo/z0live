@@ -12,6 +12,7 @@ Pure functions plus small read-only readers; the Call (mobile_live.py) owns deli
 """
 from __future__ import annotations
 
+import errno
 import ipaddress
 import json
 import os
@@ -193,12 +194,19 @@ def tv_network() -> dict:
         ip = str(ipaddress.ip_address(os.environ.get("Z0LIVE_TV_IP", "")))
     except ValueError:
         return {}
+    # Refused means the TV answered. Only a timeout says nothing answered. Other errors (EHOSTUNREACH also comes from
+    # macOS Local Network privacy denying this process) leave reachability unknown, with the error named.
+    error = None
     try:
         with socket.create_connection((ip, TV_PORT), timeout=0.8):
             reachable = True
-    except OSError:
+    except ConnectionRefusedError:
+        reachable = True
+    except TimeoutError:
         reachable = False
-    return {"reachable": reachable, "checked_at": time.time()}
+    except OSError as exc:
+        reachable, error = None, errno.errorcode.get(exc.errno or 0, type(exc).__name__)
+    return {"reachable": reachable, "checked_at": time.time(), "error": error}
 
 
 def tv_heartbeat_at(state: dict | None, observed_at: float) -> float | None:
@@ -309,7 +317,8 @@ def render(facts: dict, now: float | None = None) -> str:
     tv = facts.get("tv") or {}
     network = {True: "reachable", False: "unreachable", None: UNKNOWN}[tv.get("reachable")]
     checked_at = tv.get("checked_at")
-    probe = f"TCP :{TV_PORT}, {_minutes(now - checked_at)} ago" if now and checked_at else "no probe result"
+    error = f" failed: {tv['error']}" if tv.get("error") else ""
+    probe = f"TCP :{TV_PORT}{error}, {_minutes(now - checked_at)} ago" if now and checked_at else "no probe result"
     lines.append(f"- TV network: {network} ({probe}).")
     foreground = {True: "in foreground", False: "not in foreground", None: UNKNOWN}[tv.get("foreground")]
     heartbeat_at = tv.get("heartbeat_at")

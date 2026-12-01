@@ -3,6 +3,7 @@ engine at start and on change (GPT-Live context note, Grok instructions refresh)
 the tier/fast lanes and every Hermes request. No network: every source is patched."""
 import asyncio
 import contextlib
+import errno
 import json
 import os
 import tempfile
@@ -188,6 +189,17 @@ class CallEnvironmentTests(unittest.IsolatedAsyncioTestCase):
         note = call.environment_text()
         self.assertIn("TV network: unreachable (TCP :8002", note)
         self.assertIn("z0 app: in foreground", note)
+
+    async def test_refused_port_is_reachable_and_a_blocked_probe_is_unknown(self):
+        call, _ = new_call()
+        cases = ((ConnectionRefusedError(errno.ECONNREFUSED, "refused"), "TV network: reachable (TCP :8002, "),
+                 (OSError(errno.EHOSTUNREACH, "No route to host"),
+                  "TV network: unknown (TCP :8002 failed: EHOSTUNREACH, "))
+        for error, line in cases:
+            with sources(), patch.dict(os.environ, {"Z0LIVE_TV_IP": "192.0.2.10"}), \
+                    patch("socket.create_connection", side_effect=error):
+                await call.read_environment()
+            self.assertIn(line, call.environment_text())
 
     async def test_startup_updates_coalesce_until_first_reply(self):
         call, sent = new_call()
