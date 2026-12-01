@@ -57,6 +57,9 @@ const context = await browser.newContext({
   permissions: ['microphone', 'camera'],
   bypassCSP: true,   // the app's CSP would block inject.js's loopback socket to the adapter
   userAgent: cfg.userAgent || undefined,
+  // An optional, pre-provisioned test identity; normal meeting admission still applies.
+  storageState: recipe.name === 'google-meet' && new URL(url).origin === 'https://meet.google.com'
+    ? (process.env.Z0LIVE_PASSTHRU_STATE || undefined) : undefined,
 });
 await context.grantPermissions(['microphone', 'camera'], { origin: new URL(url).origin }).catch(() => {});
 await context.addInitScript({ content: `window.__Z0_PASSTHRU_CFG__ = ${JSON.stringify({ ws: cfg.ws, token: cfg.token, name: cfg.name })};\n` + readFileSync(join(here, 'inject.js'), 'utf8') });
@@ -123,6 +126,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     else if (m.cmd === 'unshare') await unshare();
     else if (m.cmd === 'leave') await shutdown();
     else if (m.cmd === 'status') say('status', { stats: await stats(), sharing: !!sharePage });
+    else if (m.cmd === 'shot' && process.env.Z0LIVE_PASSTHRU_DEBUG === '1' && m.path) { await page.screenshot({ path: m.path }); say('shot', { path: m.path }); }
     else if (m.cmd === 'eval' && process.env.Z0LIVE_PASSTHRU_DEBUG) say('eval', { out: String(await page.evaluate(m.js)).slice(0, 800) });
   } catch (e) { say('cmd.failed', { cmd: m.cmd, detail: String(e).slice(0, 300) }); }
 }).on('close', shutdown);
