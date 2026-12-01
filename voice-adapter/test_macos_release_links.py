@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import shutil
@@ -5,8 +6,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from latency_gate import check_receipts
+import rolling_restart
 
 
 @unittest.skipUnless(sys.platform == "darwin", "macOS release uses BSD mv")
@@ -43,14 +45,11 @@ class MacOSReleaseLinksTest(unittest.TestCase):
         python = self.release / "voice-adapter/.venv/bin/python"
         python.parent.mkdir(parents=True)
         python.symlink_to(sys.executable)
-        receipts = base / "latency/receipts" / sha
-        for login in ("stub", "real"):
-            name = f".latency-gate-{login}.json"
-            (self.release / name).symlink_to(receipts / name)
         self.release.chmod(0o555)
         self.addCleanup(self.release.chmod, 0o755)
         slots = base / "voice-slots"
         slots.mkdir()
+        self.slots = slots
         (slots / "route.json").write_text('{"active": 9168, "phase": "steady"}')
         self.active = slots / "release-9168"
         self.active.symlink_to(self.release)
@@ -101,13 +100,34 @@ else:
             self.assertEqual((target / "voice-adapter/voice_slots.py").read_bytes(), committed)
             self.assertFalse(any(p.stat().st_mode & 0o222 for p in [target, *target.rglob("*")]
                                  if not p.is_symlink()))
+            escapes = [str(p.relative_to(target)) for p in target.rglob("*")
+                       if p.is_symlink() and not p.resolve().is_relative_to(target.resolve())]
+            self.assertEqual(escapes, [], "release symlinks must stay inside the export")
+            receipts = self.slots.parent / "latency/receipts" / sha
             for login in ("stub", "real"):
-                receipt = target / f".latency-gate-{login}.json"
-                self.assertTrue(receipt.is_symlink())
-                self.assertNotIn(target, receipt.resolve().parents)
-                self.assertIn(f'"login": "{login}"', receipt.read_text())
-            self.assertIsNone(check_receipts(target, self.old))
+                name = f".latency-gate-{login}.json"
+                self.assertFalse(os.path.lexists(target / name))
+                self.assertEqual(json.loads((receipts / name).read_text())["login"], login)
             self.assertEqual(self.run_release().returncode, 0)
+
+            # Exercise the roller CLI against the same live base as the fixture gate, without launchd.
+            self.active.unlink()
+            self.active.symlink_to(self.old)
+            real = receipts / ".latency-gate-real.json"
+            passing = real.read_text()
+            with patch.object(sys, "argv", ["rolling_restart.py", "roll", str(self.slots), str(target)]), \
+                 patch.dict(os.environ, {"Z0LIVE_LATENCY_ROLLBACK": ""}), \
+                 patch.object(rolling_restart, "roll") as roll:
+                real.unlink()
+                with self.assertRaisesRegex(RuntimeError, "no latency gate receipt"):
+                    rolling_restart.main()
+                real.write_text(json.dumps({**json.loads(passing), "verdict": "fail"}))
+                with self.assertRaisesRegex(RuntimeError, r"failed the latency gate \(real\)"):
+                    rolling_restart.main()
+                roll.assert_not_called()
+                real.write_text(passing)
+                rolling_restart.main()
+                roll.assert_called_once()
         finally:
             # TemporaryDirectory cleanup must be able to remove the frozen tree.
             if target.exists():

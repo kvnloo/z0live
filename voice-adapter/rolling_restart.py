@@ -148,7 +148,8 @@ def admit_release(slots, release, environ=os.environ):
     if environ.get("Z0LIVE_LATENCY_ROLLBACK") == str(release) and spare.exists() and spare.resolve() == release:
         return
     live = slots.release(route.active)
-    why = check_receipts(release, live.resolve() if live.exists() else None)
+    why = check_receipts(release, live.resolve() if live.exists() else None,
+                         receipts_root=slots.directory.parent / "latency/receipts")
     if why:
         raise RuntimeError(f"Latency gate: {why}")
 
