@@ -88,9 +88,10 @@ and `lsof -nP -iTCP:9169 -sTCP:ESTABLISHED` show no connections and TV `/api/now
 Do not treat an unavailable TV status as idle. `deploy-when-idle.sh` is only for `--install`.
 
 The script exports a merged tree with `git archive`, builds its venv at the final path, then removes write permissions
-from the release. Latency receipts live under `~/.local/share/z0live/latency/receipts/<sha>`; the existing roller reads
-them through links in the export. When running from a worktree without a venv, set `Z0LIVE_RELEASE_PYTHON` to the
-Studio's existing adapter interpreter. The script refuses to replace a legacy worktree or interrupted build in place.
+from the release. The roller reads latency receipts directly from `~/.local/share/z0live/latency/receipts/<sha>`,
+using the release directory's basename. No receipt links are needed in the export. When running from a worktree
+without a venv, set `Z0LIVE_RELEASE_PYTHON` to the Studio's existing adapter interpreter. The script refuses to
+replace a legacy worktree or interrupted build in place.
 
 For an already prepared release, the underlying roller is:
 

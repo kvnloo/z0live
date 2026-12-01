@@ -233,11 +233,13 @@ class ReceiptTests(unittest.TestCase):
             d.mkdir(parents=True)
         self.slots = Slots(base / "voice-slots")
         self.slots.directory.mkdir()
+        self.receipts_root = base / "latency/receipts"
+        (self.receipts_root / self.cand.name).mkdir(parents=True)
         rolling_restart.pin_release(self.slots, 9168, self.live)
         self.slots.write(Route(9168))
 
     def receipt(self, login, verdict="pass", base="live111", cand="cand222"):
-        gate.receipt_path(self.cand, login).write_text(json.dumps(
+        gate.receipt_path(self.receipts_root, self.cand, login).write_text(json.dumps(
             {"verdict": verdict, "base_release": base, "candidate_release": cand, "regressed": ["status_s"]}))
 
     def test_roll_refuses_a_release_without_passing_receipts(self):
@@ -246,6 +248,14 @@ class ReceiptTests(unittest.TestCase):
         self.receipt("stub")
         self.receipt("real", verdict="fail")
         with self.assertRaisesRegex(RuntimeError, "failed the latency gate"):
+            rolling_restart.admit_release(self.slots, self.cand, environ={})
+
+    def test_in_export_receipts_cannot_substitute_for_external_receipts(self):
+        for login in ("stub", "real"):
+            self.receipt(login)
+            path = gate.receipt_path(self.receipts_root, self.cand, login)
+            path.rename(self.cand / path.name)
+        with self.assertRaisesRegex(RuntimeError, "no latency gate receipt"):
             rolling_restart.admit_release(self.slots, self.cand, environ={})
 
     def test_a_receipt_against_an_older_live_release_is_stale(self):
