@@ -451,7 +451,7 @@ CALL_CONTEXT = ("This request comes from a live voice call; answer in a few shor
                 "(a kanban card, a session, a job), report its status and latest receipts instead of starting it again.")
 # Hermes runs one call may have going at once on the host path (no linked chat). Past it a request waits for a free
 # run, and the voice says it is queued instead of claiming a hand-off that has not happened.
-HOST_MAX = 3
+HOST_MAX = call_limits.host_max(os.environ)  # 3 (Z0LIVE_HOST_MAX, clamped to 1..12)
 VOICE_APPROVALS = voice_approvals.enabled()
 # The line past HOST_MAX (or past the chat turn plus SIDE_MAX): at most QUEUE_MAX requests wait, first in, first
 # out. Past that a request is refused out loud at once and never runs, so nothing waits without the caller knowing.
