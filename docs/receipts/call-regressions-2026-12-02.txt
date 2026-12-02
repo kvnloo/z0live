@@ -1,4 +1,4 @@
-z0live call regressions receipt, 2026-12-02, host studio.local, code commit 9aec65c (PR kvnloo/z0live#262)
+z0live call regressions receipt, 2026-12-02, host studio.local, code commit a5012e7 (PR kvnloo/z0live#262)
 trace store (read-only): ~/.local/share/z0live/voice-traces
 
 ## trace inventory
@@ -82,7 +82,7 @@ test_every_real_call_in_the_trace_store_has_a_fixture ... ok
 test_no_fixture_carries_a_transcript ... ok
 test_short_and_aborted_sessions_start_and_close ... ok
 test_the_ledger_lists_every_fixture_once ... ok
-Ran 66 tests in 352.470s
+Ran 66 tests in 334.948s
 OK
 call tests ok: 61 of 61
 
@@ -91,13 +91,13 @@ bug: 9ffb28f 'Keep action acknowledgements separate from final answers': the ack
 test: test_call_2026_11_27_121336_088b5544 (fixtures/calls/2026-11-27-121336-088b5544.jsonl.gz)
 --- at 9ffb28f^ (before the fix), this PR's test + fixtures:
 AssertionError: 1 not less than or equal to 0 : 2026-11-27/121336-hermes-subscription-088b554400074cf686e93d4c81f247e3.jsonl: duplicate_finals grew from 0 to 1: {"Got it. I'll let you know what Hermes finds.": 3}
-Ran 1 test in 48.058s
+Ran 1 test in 48.166s
 FAILED (failures=1)
 --- at 9ffb28f (the fix):
-Ran 1 test in 16.098s
+Ran 1 test in 15.928s
 OK
 --- at this PR's head:
-Ran 1 test in 16.047s
+Ran 1 test in 15.939s
 OK
 
 ## store untouched
