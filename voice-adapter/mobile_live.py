@@ -43,6 +43,7 @@ LOG = logging.getLogger("hermes.mobile.subscription_voice")
 import call_recall  # noqa: E402 - sibling module (the records' cited block for a spoken request)
 import chat_continuity  # noqa: E402 - sibling module (voice turns land in the owner's open chat)
 import delegation_auth
+import running_host  # noqa: E402 - sibling module (host-path asks go to the profile's running Hermes host)
 import chat_notes  # noqa: E402 - sibling module (the bound chat is told when a call starts and ends)
 import call_brief  # noqa: E402 - sibling module (context packet in the session instructions)
 import turn_preflight  # noqa: E402
@@ -537,6 +538,11 @@ VOICE_LOCKS = defaultdict(threading.Lock)
 
 
 def _hermes_once(request: str, profile: str, resume: str, own_lane: bool = False):
+    # The profile's already-running Hermes host first (warm, with tools); a fresh process only when it has none or
+    # it fails (running_host.py, t_9bc7048d).
+    warm = running_host.ask(request, profile, resume, DELEGATION_TIMEOUT_SECONDS)
+    if warm is not None:
+        return warm
     args = SCOPE + [HERMES_BIN] + (["-p", profile] if profile else []) + [
         # Explicit --source: a source inherited from a parent Hermes (HERMES_SESSION_SOURCE=kanban)
         # makes the run fail before any model call ("couldn't start the model connection: invalid_params").

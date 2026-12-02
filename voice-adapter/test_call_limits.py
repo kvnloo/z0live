@@ -24,6 +24,17 @@ class Caps(unittest.TestCase):
         self.assertEqual(queue_max({"Z0LIVE_QUEUE_MAX": ""}), 8)
         self.assertEqual(side_max({"Z0LIVE_SIDE_MAX": " 5 "}), 5)
 
+    def test_host_max_defaults_overrides_bounds_and_junk(self):
+        self.assertEqual(host_max({}), 3)
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": "6"}), 6)
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": " 4 "}), 4)
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": "0"}), 1)
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": "-5"}), 1)
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": "12"}), 12)
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": "99"}), 12)
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": "lots"}), 3)
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": ""}), 3)
+
 
 class HostMax(unittest.TestCase):
     def test_default_is_three(self):
