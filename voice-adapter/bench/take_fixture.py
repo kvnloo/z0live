@@ -11,6 +11,7 @@ still echo the voice's, and names, promises, requests and backchannels read as t
 `line` place each script line on the trace clock (the caller's first sound is line 0) and say who it was for.
 """
 import gzip
+import os
 import json
 import re
 import sys
@@ -164,21 +165,29 @@ def leaks(rows: list[dict]) -> list[str]:
     return found
 
 
-def measure(rows: list[dict], runs: int = 3) -> dict:
-    """What the replay shows, as the worst of `runs` replays: a replay's recorded clock is not exact (a call's `lost`
-    count moves by a cut-off answer or two between identical runs), so the ledger keeps the highest count seen."""
-    import asyncio
+def report_of(fixture: Path) -> dict:
+    """replay.report for one fixture, run in a fresh process: a replay leaves state behind in the adapter's modules, so
+    one call's counts depended on which calls were replayed before it."""
+    import subprocess
 
+    env = {**os.environ, "HERMES_VOICE_ENGINE": os.environ.get("HERMES_VOICE_ENGINE", "gpt-live")}
+    done = subprocess.run([sys.executable, str(Path(__file__).resolve()), "report", str(fixture)], capture_output=True,
+                          text=True, env=env, check=True)
+    return json.loads(done.stdout.splitlines()[-1])
+
+
+def summary(result: dict) -> dict:
     size = lambda v: len(v) if isinstance(v, (list, dict)) else v
-    seen = []
-    for _ in range(runs):
-        result = asyncio.run(replay.Replay(rows).run())
-        own = sorted(result["own_answer_s"].values())
-        seen.append({**{k: size(result[k]) for k in RATCHET}, "delegations": result["delegations"],
-                     "own_answer_median_s": own[len(own) // 2] if own else None,
-                     "own_answer_max_s": own[-1] if own else None})
-    return {k: (max(r[k] for r in seen if r[k] is not None) if any(r[k] is not None for r in seen) else None)
-            for k in seen[0]}
+    own = sorted(result["own_answer_s"].values())
+    return {**{k: size(result[k]) for k in RATCHET}, "delegations": result["delegations"],
+            "own_answer_median_s": own[len(own) // 2] if own else None, "own_answer_max_s": own[-1] if own else None}
+
+
+def measure(fixture: Path, runs: int = 3) -> dict:
+    """The worst of `runs` fresh-process replays: identical replays of one call differ by an answer cut off or two
+    (`lost`), because the replay's clock is not exact. A test fails only if every attempt is over this."""
+    seen = [summary(report_of(fixture)) for _ in range(runs)]
+    return {k: max((r[k] for r in seen if r[k] is not None), default=None) for k in seen[0]}
 
 
 def build(store: Path = STORE, out: Path = CALLS) -> dict:
@@ -194,12 +203,17 @@ def build(store: Path = STORE, out: Path = CALLS) -> dict:
             name = f"{call_id(trace)}.jsonl.gz"
             write_rows(out / name, rows)
             calls.append({"id": call_id(trace), "trace": f"{trace.parent.name}/{trace.name}", "events": n,
-                          "fixture": f"fixtures/calls/{name}", "baseline": measure(rows)})
+                          "fixture": f"fixtures/calls/{name}"})
         else:
             c = session_class(trace)
             short[c] = short.get(c, 0) + 1
             if c not in reps or n < reps[c][0]:  # the smallest of each shape is its fixture
                 reps[c] = (n, trace)
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(3) as pool:  # three replay processes at a time
+        for call, base in zip(calls, pool.map(lambda c: measure(out.parent.parent / c["fixture"]), calls)):
+            call["baseline"] = base
     assert not leaked, sorted(leaked)  # a transcript escaped the scrambler: review, then allow only provider errors
     sessions = {}
     for c, (n, trace) in sorted(reps.items()):
@@ -252,7 +266,13 @@ def check(store: Path = STORE, ledger_path: Path = CALLS / "ledger.json") -> lis
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["calls"]:
+    if sys.argv[1:2] == ["report"]:  # one fixture's replay report as JSON (report_of runs this in a fresh process)
+        import asyncio
+        from unittest.mock import patch
+
+        with patch("quiet_mode.enabled", lambda: False):  # as test_replay: the adapter's default, not the owner's opt-out
+            print(json.dumps(asyncio.run(replay.Replay(read_rows(Path(sys.argv[2]))).run()), default=str))
+    elif sys.argv[1:2] == ["calls"]:
         led = build(Path(sys.argv[2]) if len(sys.argv) > 2 else STORE)
         print(f"{len(led['calls'])} real calls, {sum(v['count'] for v in led['short_sessions'].values())} short sessions")
     elif sys.argv[1:2] == ["check"]:
