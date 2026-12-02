@@ -111,4 +111,4 @@ Every real call in `~/.local/share/z0live/voice-traces` (50 or more events) has 
     python bench/take_fixture.py check               # exit 1 if a new real call has no fixture
     python bench/take_fixture.py calls               # cut the missing fixtures, rewrite the ledger and INDEX.md (reads the store only)
 
-A call's failure counts (lost, promised, duplicate finals, held, ...) and answer times are pinned: a change may lower them, not raise them. Re-cut after a fix lowers a count.
+A call's failure counts (lost, promised, duplicate finals, held, ...) and answer times are pinned: a change may lower them, not raise them (lost, promised, held and finals-into-a-reply move with real-time scheduling, so they get a small allowance). Re-cut after a fix lowers a count.
