@@ -51,7 +51,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for ownership and failure semantics. New 
 }
 ```
 
-`client` is exactly `lawnchair|assistant|dash|web`. `context` and `tools` are optional. Tool schemas
+`client` is exactly `lawnchair|assistant|dash|web|t3code`. `context` and `tools` are optional. Tool schemas
 use OpenAI Realtime function format (not Chat Completions' nested `function`). Max 32 app tools,
 48k characters in tools; unique names; builtins cannot be overridden. Context max 16k characters.
 The broker registers these schemas, but **the client executes app tools locally** with its own
