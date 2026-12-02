@@ -36,7 +36,7 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         self.calls = {"call": self.call}
         app["manager"] = SimpleNamespace(calls=self.calls)
         self.client = await self.enterAsyncContext(TestClient(TestServer(app, host="127.0.0.1")))
-        self.enterContext(patch.object(plugin, "PROGRESS_PORT", self.client.port))
+        self.enterContext(patch.object(plugin, "_progress_port", lambda: self.client.port))
         self.say = plugin.make_say([LINE])
 
     async def test_plugin_to_gpt_speakable_event(self):
