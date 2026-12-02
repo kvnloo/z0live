@@ -1,5 +1,5 @@
 """Host-path asks go to the Hermes host that is already running for the profile (desktop/hermes_host.py's API
-server) instead of starting a fresh `hermes chat --oneshot` process per ask (t_9bc7048d, Kevin 12-01). The
+server) instead of starting a fresh `hermes chat --oneshot` process per ask (t_9bc7048d). The
 12-01 acceptance test timed the per-ask process at 12-18 s for "what time is it". The warm host has the
 profile's tools and the same state.db, so a voice session continues across both routes.
 
