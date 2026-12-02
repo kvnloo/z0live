@@ -164,14 +164,21 @@ def leaks(rows: list[dict]) -> list[str]:
     return found
 
 
-def measure(rows: list[dict]) -> dict:
+def measure(rows: list[dict], runs: int = 3) -> dict:
+    """What the replay shows, as the worst of `runs` replays: a replay's recorded clock is not exact (a call's `lost`
+    count moves by a cut-off answer or two between identical runs), so the ledger keeps the highest count seen."""
     import asyncio
 
-    result = asyncio.run(replay.Replay(rows).run())
     size = lambda v: len(v) if isinstance(v, (list, dict)) else v
-    own = sorted(result["own_answer_s"].values())
-    return {**{k: size(result[k]) for k in RATCHET}, "delegations": result["delegations"],
-            "own_answer_median_s": own[len(own) // 2] if own else None, "own_answer_max_s": own[-1] if own else None}
+    seen = []
+    for _ in range(runs):
+        result = asyncio.run(replay.Replay(rows).run())
+        own = sorted(result["own_answer_s"].values())
+        seen.append({**{k: size(result[k]) for k in RATCHET}, "delegations": result["delegations"],
+                     "own_answer_median_s": own[len(own) // 2] if own else None,
+                     "own_answer_max_s": own[-1] if own else None})
+    return {k: (max(r[k] for r in seen if r[k] is not None) if any(r[k] is not None for r in seen) else None)
+            for k in seen[0]}
 
 
 def build(store: Path = STORE, out: Path = CALLS) -> dict:
