@@ -1,0 +1,24 @@
+A-shipped	6f016d7+climb	stt=liquid25,tts=liquid25,brain=gemma 	4.14	6.41	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/A-shipped.json
+C-whisper-lure-gemma	6f016d7+climb	stt=whisper,tts=lure,brain=gemma 	6.41	4.25	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/C-whisper-lure-gemma.json
+a1-l3stt-l25tts	6f016d7+climb	stt=liquid3,tts=liquid25,brain=gemma 	4.25	6.68	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/a1-l3stt-l25tts.json
+a2-l3stt-lure	6f016d7+climb	stt=liquid3,tts=lure,brain=gemma 	6.68	24.51	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/a2-l3stt-lure.json
+c1-l25stt-l3tts	6f016d7+climb	stt=liquid25,tts=liquid3,brain=gemma 	9.43	10.19	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/c1-l25stt-l3tts.json
+c2-whisper-l3tts	6f016d7+climb	stt=whisper,tts=liquid3,brain=gemma 	9.24	3.99	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/c2-whisper-l3tts.json
+b-whisper-lure-lfm3	6f016d7+climb	stt=whisper,tts=lure,brain=lfm3 	3.83	6.91	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/b-whisper-lure-lfm3.json
+ab-l3both	6f016d7+climb	stt=liquid3,tts=liquid3,brain=gemma --share-l3	6.91	26.16	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/ab-l3both.json
+abc-l3both-lfm3	6f016d7+climb	stt=liquid3,tts=liquid3,brain=lfm3 --share-l3	8.72	9.09	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/abc-l3both-lfm3.json
+A-shipped-A2	6f016d7+climb	stt=liquid25,tts=liquid25,brain=gemma 	9.06	5.09	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/A-shipped-A2.json
+abc-l3both-lfm3-abc2	6f016d7+climb	stt=liquid3,tts=liquid3,brain=lfm3 --share-l3	5.09	14.13	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/abc-l3both-lfm3-abc2.json
+b3-l25-l25-lfm3	6f016d7+climb	stt=liquid25,tts=liquid25,brain=lfm3 	9.12	24.09	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/b3-l25-l25-lfm3.json
+ab-l3both-2	6f016d7+climb	stt=liquid3,tts=liquid3,brain=gemma --share-l3	9.90	13.64	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/ab-l3both-2.json
+e1-abc-audioQ4_0	6f016d7+climb	stt=liquid3,tts=liquid3,brain=lfm3 --share-l3 --lfm3-quant Q4_0	9.50	9.22	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/e1-abc-audioQ4_0.json
+e2-abc-audioQ8_0	6f016d7+climb	stt=liquid3,tts=liquid3,brain=lfm3 --share-l3 --lfm3-quant Q8_0	9.22	3.23	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/e2-abc-audioQ8_0.json
+e3-abc-brainQ4KM	6f016d7+climb	stt=liquid3,tts=liquid3,brain=lfm3 --share-l3 --brain-quant Q4_K_M	3.53	4.68	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/e3-abc-brainQ4KM.json
+e4-abc-threads4	6f016d7+climb	stt=liquid3,tts=liquid3,brain=lfm3 --share-l3 --threads 4	4.68	4.50	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/e4-abc-threads4.json
+A-shipped-A3	6f016d7+climb	stt=liquid25,tts=liquid25,brain=gemma 	4.54	6.41	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/A-shipped-A3.json
+abc-l3both-lfm3-abc3	6f016d7+climb	stt=liquid3,tts=liquid3,brain=lfm3 --share-l3	6.41	7.10	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/abc-l3both-lfm3-abc3.json
+f1-ab-audioQ8_0-f1	6f016d7+climb	stt=liquid3,tts=liquid3,brain=gemma --share-l3 --lfm3-quant Q8_0	6.92	6.73	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/f1-ab-audioQ8_0-f1.json
+f2-ab-audioQ8_0-threads4	6f016d7+climb	stt=liquid3,tts=liquid3,brain=gemma --share-l3 --lfm3-quant Q8_0 --threads 4	6.73	8.47	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/f2-ab-audioQ8_0-threads4.json
+f3-ab-audioQ4KM-threads4	6f016d7+climb	stt=liquid3,tts=liquid3,brain=gemma --share-l3 --threads 4	8.47	4.69	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/f3-ab-audioQ4KM-threads4.json
+A-shipped-A4	6f016d7+climb	stt=liquid25,tts=liquid25,brain=gemma 	4.69	6.34	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/A-shipped-A4.json
+f1-ab-audioQ8_0-f1b	6f016d7+climb	stt=liquid3,tts=liquid3,brain=gemma --share-l3 --lfm3-quant Q8_0	6.34	5.03	18	/Volumes/storage/agents/poteto/z0live-e2e/runs/f1-ab-audioQ8_0-f1b.json

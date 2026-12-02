@@ -212,7 +212,7 @@ PCM = {}  # utterance path -> 48 kHz int16, decoded before any call so decoding 
 
 async def one_call(engine, n, utts, out, args, log):
     trace = Trace(out / f'{time.strftime("%H%M%S")}-local-{args.label}-{n:02d}.jsonl')
-    trace('call.created', engine='local', model=f'liquid-asr+gemma4-e4b+liquid-tts/{args.endpoint}',
+    trace('call.created', engine='local', model=args.stack or f'liquid-asr+gemma4-e4b+liquid-tts/{args.endpoint}',
           rev=args.rev, endpoint=args.endpoint, probe_ms=args.probe_ms, max_ms=args.max_ms,
           threshold=args.threshold, stream_tts=args.stream_tts, trim_lead=args.trim_lead, threads=args.threads,
           load=os.getloadavg()[0])
@@ -275,18 +275,23 @@ async def main(args):
     if args.endpoint == 'smart':
         SMART = SmartTurn(SMART_TURN)
         SMART(np.zeros(ASR_RATE, np.float32))
-    models = args.liquid_dir.expanduser().resolve()
-    liquid = models / RUNNER / RUNNER / 'llama-liquid-audio-server'
-    threads = ['-t', str(args.threads)] if args.threads else []
-    largs = [*threads, '-c', '2048', '-ngl', 'all', '-s', '42', '-m', models / LIQUID, '-mm', models / ('mmproj-' + LIQUID),
-             '-mv', models / ('vocoder-' + LIQUID), '--tts-speaker-file', models / ('tokenizer-' + LIQUID)]
     async with ClientSession(timeout=ClientTimeout(total=60), trust_env=False) as http, AsyncExitStack() as stack:
-        asr = await stack.enter_async_context(server(liquid, largs, out / 'asr.log', 'Server ready at {url}'))
-        tts = await stack.enter_async_context(server(liquid, largs, out / 'tts.log', 'Server ready at {url}'))
-        gemma = await stack.enter_async_context(server(args.llama_server, [
-            *threads, '-m', args.gemma.expanduser().resolve(strict=True), '-c', '4096', '-ngl', '99', '-np', '1', '--jinja',
-            '--no-webui', '--reasoning', 'off'], out / 'gemma.log', 'listening on {url}'))
-        engine = Engine(http, asr, tts, gemma, args)
+        if args.stack:
+            import climb_slots
+            engine = await stack.enter_async_context(climb_slots.build(args.stack, http, args, out))
+        else:
+            models = args.liquid_dir.expanduser().resolve()
+            liquid = models / RUNNER / RUNNER / 'llama-liquid-audio-server'
+            threads = ['-t', str(args.threads)] if args.threads else []
+            largs = [*threads, '-c', '2048', '-ngl', 'all', '-s', '42', '-m', models / LIQUID, '-mm',
+                     models / ('mmproj-' + LIQUID), '-mv', models / ('vocoder-' + LIQUID),
+                     '--tts-speaker-file', models / ('tokenizer-' + LIQUID)]
+            asr = await stack.enter_async_context(server(liquid, largs, out / 'asr.log', 'Server ready at {url}'))
+            tts = await stack.enter_async_context(server(liquid, largs, out / 'tts.log', 'Server ready at {url}'))
+            gemma = await stack.enter_async_context(server(args.llama_server, [
+                *threads, '-m', args.gemma.expanduser().resolve(strict=True), '-c', '4096', '-ngl', '99', '-np', '1',
+                '--jinja', '--no-webui', '--reasoning', 'off'], out / 'gemma.log', 'listening on {url}'))
+            engine = Engine(http, asr, tts, gemma, args)
         warm = np.concatenate([p async for p in engine.tts('What is the capital of France?')])
         heard = await engine.asr(decimate(warm[:len(warm) // 3 * 3]))
         said = ''.join([t async for t in engine.reply([], heard)])
@@ -326,6 +331,22 @@ def parse(argv=None):
     ap.add_argument('--gemma', type=Path, default=Path.home() / '.local/share/z0live/models/gemma4-e4b.gguf')
     ap.add_argument('--llama-server', type=Path, default=Path.home() /
                     '.local/opt/llama.cpp/b12527/llama-b12527/llama-server')
+    ap.add_argument('--stack', help='climb_slots spec stt=..,tts=..,brain=.. (default: the shipped #253 stack)')
+    ap.add_argument('--lfm3-quant', default='Q4_K_M')
+    ap.add_argument('--lfm3-mmproj', default='Q8_0')
+    ap.add_argument('--brain-quant', default='Q8_0')
+    ap.add_argument('--llama-extra', nargs='*', default=[], help='extra llama-server flags for LFM3 servers')
+    ap.add_argument('--share-l3', action='store_true', help='one LFM3-Audio server for speech in and out')
+    ap.add_argument('--voice', default='male')
+    ap.add_argument('--stt-python', default=str(Path.home() / '.local/share/z0live/venvs/lure-r810/bin/python'))
+    ap.add_argument('--whisper-model', default='mlx-community/whisper-large-v3-turbo')
+    ap.add_argument('--lure-python', default=str(Path.home() / '.local/share/z0live/venvs/lure-r810/bin/python'))
+    ap.add_argument('--lure-model', type=Path, default=Path.home() / 'workspace/sandbox/tek/lure-studio/data/lure-turbo')
+    ap.add_argument('--lure-voice', type=Path, default=Path.home() / 'workspace/sandbox/tek/lure-studio/data/jean-ref.wav')
+    ap.add_argument('--lure-voice-text', default="Okay so, honestly, I've been driving around all day, and I just want the thing to work, you know?")
+    ap.add_argument('--lure-seed', type=int, default=1234)
+    ap.add_argument('--lure-first-chunk-frames', type=int, default=4)
+    ap.add_argument('--no-lure-snapshot', dest='lure_snapshot', action='store_false')
     return ap.parse_args(argv)
 
 

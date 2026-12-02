@@ -48,7 +48,7 @@ async def server(binary, args, log, ready):
             binary, '--host', '127.0.0.1', '--port', str(port), '--offline', *args,
             stdout=stream, stderr=stream, cwd=binary.parent, env=env)
     try:
-        deadline = time.monotonic() + 90
+        deadline = time.monotonic() + float(os.environ.get('LOCAL_SERVER_READY_S', 90))
         with log.open('rb') as reader:
             while proc.returncode is None and time.monotonic() < deadline:
                 if any(ready.format(url=url).encode() in line for line in reader):
