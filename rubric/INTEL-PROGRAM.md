@@ -14,6 +14,19 @@ user turn. Each p90 uses nearest rank and has its own sample count; a missing en
 A KEEP needs: pre-registered hypothesis, one change, a harness number beyond its noise band, tests green, and (for
 claims about user experience) a later rubric window that moves. Offline bench wins alone are "KEEP(bench)", never "improved".
 
+## Replay corpus: climbing when live calls are scarce
+Few new calls is not a gate. Never exit with "no new calls, no lever" (12-01: 27 calls in 7 days gave 6 empty wakes).
+When fewer than 20 calls arrived since the last KEEP, score the picked lever on a FROZEN replay corpus and continue:
+- traces: ~/.local/share/z0live/voice-traces/2026-11-19 .. 2026-11-30 (about 1,650 files; 11-25..11-28 are the dense days).
+  Freeze the set per lever and record its date range and file count in the ledger row.
+- harnesses: voice-adapter/bench/call_scorecard.py --from 2026-11-19 --through 2026-11-30 (base vs lever on the same
+  snapshot via --conductor/--lane-root), bench/lane_replay.py (+ lane-replay-synthetic.json), bench/take_fixture.py with
+  fixtures/takes/*.jsonl, and bench/local_voice_replay.py for speech timing.
+- noise band: run the base twice on the same frozen set. A lever must beat the base by more than the base-vs-base gap.
+- the outcome on replay is KEEP(replay) or REVERT. That satisfies "a replay of production traces beats the base beyond its
+  noise band" in Auto-deploy B; step A confirms on live calls as they arrive.
+- free disk below 25 GiB blocks the DEPLOY only, never replay scoring or the PR.
+
 ## Every wake (ONE iteration, then stop)
 1. Gates: no open call (lsof -nP -iTCP:9168 -sTCP:ESTABLISHED empty; newest voice-traces file older than 2 min) for anything touching
    the live stack. Lock ~/.local/share/z0live/rubric/lock (`<pid> <epoch>`): exit only if the pid is alive (`kill -0 <pid>`) AND the lock is < 90 min old; a dead pid or older lock is stale: delete it and go on. Remove the lock and your worktree (`git worktree remove --force`) at the end of every wake, also on failure. Studio free disk >= 40 GiB for local model
