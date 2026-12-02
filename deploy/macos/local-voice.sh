@@ -22,7 +22,10 @@ PORT=${Z0LIVE_LOCAL_VOICE_PORT:-8656}
 D="gui/$(id -u)"
 LOG=$Z0/deploy.log
 say() { echo "$(date '+%F %T') local-voice: $*" | tee -a "$LOG"; }
-engine() { "${Z0LIVE_PY:-python3}" "$REPO/bin/z0live" engine "$@"; }
+# The lanes config only validates with the voice slots' env (voice.env read as run.sh does for "voice-slot",
+# e.g. Z0LIVE_SR_URL); `engine` refuses to write otherwise.
+engine() { (set -a; set -- voice-slot "$@"; [ -f "$HOME/.config/z0live/voice.env" ] && . "$HOME/.config/z0live/voice.env"
+            set +a; shift; "${Z0LIVE_PY:-python3}" "$REPO/bin/z0live" engine "$@"); }
 
 setup() {
   mkdir -p "$HOME_DIR" "$MODELS" "$HOME/Library/Logs/z0live/local-voice"
