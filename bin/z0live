@@ -113,7 +113,12 @@ def main():
     if args.command == "engine":
         from z0live_desktop import lanes as lanes_mod
 
-        current = lanes_mod.Lanes().get()
+        lanes = lanes_mod.Lanes()
+        current = lanes.get()
+        if args.name and lanes.issues:  # the file was rejected: writing would replace it with the default preset
+            print(dumps({"error": "lanes config rejected; not changing the engine", "issues": lanes.issues,
+                         "config": str(lanes.path)}), file=sys.stderr)
+            return 1
         if args.name:
             cfg = json.loads(json.dumps(current))
             cfg["lanes"]["voice"]["actor"] = ENGINE_ACTORS[args.name]

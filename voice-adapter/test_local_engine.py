@@ -234,6 +234,18 @@ class EngineCommandTests(unittest.TestCase):
             self.assertEqual((out["engine"], json.loads(cfg.read_text())["lanes"]["voice"]["actor"]),
                              ("gpt-live", "voice_plan"))
 
+    def test_engine_refuses_to_replace_a_config_it_cannot_validate(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "lanes.json"
+            cfg.write_text('{"schema": "z0live.lanes.v1", "revision": "owner", "lanes": {}}')
+            before = cfg.read_text()
+            env = {**os.environ, "Z0LIVE_LANES": str(cfg), "Z0INT_HOME": d}
+            out = subprocess.run([sys.executable, str(HERE.parent / "bin/z0live"), "engine", "local"], env=env,
+                                 capture_output=True, text=True)
+            self.assertEqual(out.returncode, 1)
+            self.assertIn("rejected", out.stderr)
+            self.assertEqual(cfg.read_text(), before)
+
 
 if __name__ == "__main__":
     unittest.main()
