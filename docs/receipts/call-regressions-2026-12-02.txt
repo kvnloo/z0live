@@ -87,7 +87,7 @@ OK
 call tests ok: 61 of 61
 
 ## a fixed bug failing on its pre-fix commit
-bug: 9ffb28f 'Keep action acknowledgements separate from final answers': the ack "Got it. I'll let you know what Hermes finds." went to the voice as a final answer, three times, on Kevin's 2026-11-27 12:13 call.
+bug: 9ffb28f 'Keep action acknowledgements separate from final answers': the ack "Got it. I'll let you know what Hermes finds." went to the voice as a final answer, three times, on the owner's 2026-11-27 12:13 call.
 test: test_call_2026_11_27_121336_088b5544 (fixtures/calls/2026-11-27-121336-088b5544.jsonl.gz)
 --- at 9ffb28f^ (before the fix), this PR's test + fixtures:
 AssertionError: 1 not less than or equal to 0 : 2026-11-27/121336-hermes-subscription-088b554400074cf686e93d4c81f247e3.jsonl: duplicate_finals grew from 0 to 1: {"Got it. I'll let you know what Hermes finds.": 3}
