@@ -53,6 +53,20 @@ class VoiceLoginTests(StoreCase):
         self.assertEqual(headers["ChatGPT-Account-ID"], "acct-unit")
         self.assertNotIn(self.token, json.dumps([body, result]))
 
+    def test_t3code_client_mints_like_legacy_clients(self):
+        with patch.object(core, "request_json", return_value={"value": "ephemeral", "expires_at": 123}):
+            result = self.store.new_session(
+                self.device,
+                {"client": "t3code", "transports": ["realtime"], "tools": [], "context": {"app": "com.t3tools.t3code"}},
+            )
+        self.assertEqual(result["transport"], "realtime")
+        self.assertEqual(result["value"], "ephemeral")
+        self.assertTrue(result["session_id"])
+
+    def test_unknown_client_is_still_rejected(self):
+        with self.assertRaisesRegex(ValueError, "t3code"):
+            self.store.new_session(self.device, {"client": "nope"})
+
     def test_bidi_signaling_uses_explicit_host_override(self):
         with (patch.dict(os.environ, {"Z0LIVE_OPENAI_HERMES_PROFILE": " voice-override "}),
               patch.object(self.store.live, "signaler", return_value=("v=0", "rtc_unit")) as signal,
