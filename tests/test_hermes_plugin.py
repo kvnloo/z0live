@@ -148,3 +148,35 @@ class PluginTests(unittest.TestCase):
         with patch.object(z, "HTTPConnection") as connection:
             self.assertIn("error", self.call("say", text="private fixture"))
             connection.assert_not_called()
+
+
+class ProgressPortTests(unittest.TestCase):
+    """z0live_say posts to the active voice slot named by route.json, not a fixed port."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.enterContext(patch.object(z, "VOICE_SLOTS_DIR", str(self.dir)))
+
+    def route(self, text):
+        (self.dir / "route.json").write_text(text)
+
+    def test_follows_the_active_slot(self):
+        for active in (9168, 9169):
+            self.route(json.dumps({"active": active, "phase": "steady"}))
+            self.assertEqual(z._progress_port(), active)
+
+    def test_falls_back_to_9168(self):
+        self.assertEqual(z._progress_port(), 9168)  # no route.json
+        for bad in ('{"active": 1234, "phase": "steady"}', "not json", '{"phase": "steady"}'):
+            self.route(bad)
+            self.assertEqual(z._progress_port(), 9168)
+
+    def test_say_posts_to_the_active_slot(self):
+        self.route('{"active": 9169, "phase": "steady"}')
+        with patch.object(z, "_secret", lambda name: "synthetic-token"), \
+                patch.object(z, "HTTPConnection") as connection:
+            connection.return_value.getresponse.return_value.__enter__.return_value.status = 204
+            out = json.loads(z.make_say(["Still checking."])({"text": "Still checking."}, session_id="s1"))
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(connection.call_args.args[:2], ("127.0.0.1", 9169))
