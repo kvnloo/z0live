@@ -1,7 +1,7 @@
 """How many Hermes runs one call may have going, how many may wait, and what happens to the waiting ones at hang-up."""
 import unittest
 
-from call_limits import handoffs, queue_max, side_max
+from call_limits import handoffs, host_max, queue_max, side_max
 
 
 class Caps(unittest.TestCase):
@@ -23,6 +23,25 @@ class Caps(unittest.TestCase):
         self.assertEqual(side_max({"Z0LIVE_SIDE_MAX": "lots"}), 12)
         self.assertEqual(queue_max({"Z0LIVE_QUEUE_MAX": ""}), 8)
         self.assertEqual(side_max({"Z0LIVE_SIDE_MAX": " 5 "}), 5)
+
+
+class HostMax(unittest.TestCase):
+    def test_default_is_three(self):
+        self.assertEqual(host_max({}), 3)
+
+    def test_reads_its_own_env_var(self):
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": "5"}), 5)
+        self.assertEqual(host_max({"Z0LIVE_SIDE_MAX": "5"}), 3)
+
+    def test_clamped_to_one_through_twelve(self):
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": "0"}), 1)
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": "1"}), 1)
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": "2"}), 2)
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": "12"}), 12)
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": "13"}), 12)
+
+    def test_junk_falls_back_to_three(self):
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": "many"}), 3)
 
 
 class Handoffs(unittest.TestCase):
