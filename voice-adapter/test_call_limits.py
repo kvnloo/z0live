@@ -1,7 +1,7 @@
 """How many Hermes runs one call may have going, how many may wait, and what happens to the waiting ones at hang-up."""
 import unittest
 
-from call_limits import handoffs, queue_max, side_max
+from call_limits import handoffs, host_max, queue_max, side_max
 
 
 class Caps(unittest.TestCase):
@@ -23,6 +23,17 @@ class Caps(unittest.TestCase):
         self.assertEqual(side_max({"Z0LIVE_SIDE_MAX": "lots"}), 12)
         self.assertEqual(queue_max({"Z0LIVE_QUEUE_MAX": ""}), 8)
         self.assertEqual(side_max({"Z0LIVE_SIDE_MAX": " 5 "}), 5)
+
+    def test_host_max_defaults_overrides_bounds_and_junk(self):
+        self.assertEqual(host_max({}), 3)
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": "6"}), 6)
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": " 4 "}), 4)
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": "0"}), 1)
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": "-5"}), 1)
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": "12"}), 12)
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": "99"}), 12)
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": "lots"}), 3)
+        self.assertEqual(host_max({"Z0LIVE_HOST_MAX": ""}), 3)
 
 
 class Handoffs(unittest.TestCase):
