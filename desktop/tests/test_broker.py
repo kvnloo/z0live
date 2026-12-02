@@ -87,6 +87,26 @@ class BrokerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.new_session(self.device, {"client": "invalid"})
 
+    def test_t3code_client_mints_realtime_session(self):
+        with patch(
+            "z0live_desktop.core.mint",
+            return_value={"value": "explicitly-mocked-t3code-secret", "expires_at": 1},
+        ):
+            res = self.store.new_session(
+                self.device,
+                {
+                    "client": "t3code",
+                    "transports": ["realtime"],
+                    "tools": [],
+                    "context": {"app": "com.t3tools.t3code"},
+                },
+            )
+        self.assertEqual(res["value"], "explicitly-mocked-t3code-secret")
+        self.assertTrue(res["session_id"])
+        ctx = self.store.context(self.device, res["session_id"])
+        self.assertEqual(ctx["context"]["app"], "com.t3tools.t3code")
+        self.assertNotIn("hermes_conversation", ctx["context"])
+
     def test_batch_atomic_dedupe_and_jsonl(self):
         event = self.event(data={"event_id": "retry-id"})
         self.assertEqual(self.store.add_events(self.device, [event])["accepted"], 1)

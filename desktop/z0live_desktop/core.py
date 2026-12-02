@@ -512,8 +512,9 @@ class Store:
             "assistant",
             "dash",
             "web",
+            "t3code",
         }:
-            raise ValueError("client must be lawnchair, assistant, dash or web")
+            raise ValueError("client must be lawnchair, assistant, dash, web or t3code")
         context = body.get("context", {})
         if not isinstance(context, dict) or len(dumps(context)) > 16000:
             raise ValueError("context must be an object of at most 16000 characters")
