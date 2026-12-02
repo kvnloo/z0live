@@ -188,11 +188,14 @@ class FakeChat:
                     # A fresh side agent beside the chat's turn: {task_id} at once, then background.complete
                     # {task_id, text} on the chat's sockets once its own work is done (methods_prompt.py).
                     did = next((d for d, text in reversed(self.replay.requests) if text in params["text"]), None)
-                    self.replay.submitted.append((self.replay.now, did, params["text"]))
+                    # The agent starts when the adapter asked for it. This frame crossed a real socket: the feeder may
+                    # have moved the clock to the next row meanwhile (the answer then landed 0.1 s late on some runs).
+                    at = self.replay.asked_at.get(did, self.replay.now)
+                    self.replay.submitted.append((at, did, params["text"]))
                     self.replay.backgrounded.append(did)
                     work, answer = self.replay.hermes.get(did, (5.0, f"answer for {did}"))
                     task_id = f"bg_{len(self.replay.backgrounded)}"
-                    self.side.append((self.replay.now + work, task_id, answer))
+                    self.side.append((at + work, task_id, answer))
                     await ws.send_json({"id": rid, "result": {"task_id": task_id}})
         finally:
             self.sockets.discard(ws)
@@ -297,6 +300,7 @@ class Replay:
         self.fold_submits = any(r.get("chat_fold_submits") for r in self.rows)
         self.guest_asked: list[tuple[float, str]] = []  # (t, request) the guest voice's own Hermes received
         self.answering: set[str] = set()  # background task ids whose answer was sent and has not reached the adapter
+        self.asked_at: dict[str, float] = {}  # did -> replay time the adapter asked for its background agent
 
     def later(self, seconds, value):
         future = asyncio.get_running_loop().create_future()
@@ -353,7 +357,13 @@ class Replay:
 
     async def run(self):
         import chat_continuity
+        import mobile_live
         asked = chat_continuity.ask_background
+        background = mobile_live.Call.ask_background
+
+        async def call_ask_background(call, did, request, sid):
+            self.asked_at[did] = self.now  # before any real-socket hop (FakeChat's prompt.background reads it)
+            return await background(call, did, request, sid)
 
         async def ask_background(http, token, profile, sid, request, on_receipt=None):
             """chat_continuity.ask_background, telling the fake chat when its answer has reached the adapter."""
@@ -369,7 +379,8 @@ class Replay:
                 self.answering.difference_update(task)
 
         with patch.object(asyncio, "to_thread", inline), \
-                patch.object(chat_continuity, "ask_background", ask_background):
+                patch.object(chat_continuity, "ask_background", ask_background), \
+                patch.object(mobile_live.Call, "ask_background", call_ask_background):
             return await self.replay()
 
     async def replay(self):
