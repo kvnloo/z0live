@@ -434,6 +434,8 @@ def proof_exists(kind: str, ref: str, profile: str = "") -> bool:
 # Delegated requests run as background agents beside the chat (2.8-16 s on 11-27) even when it is idle: chat turns
 # took 24.9-338 s. Z0LIVE_CHAT_TURNS=1 puts a request into an idle chat's own turn instead (never a running one).
 CHAT_TURNS = os.environ.get("Z0LIVE_CHAT_TURNS", "") == "1"
+# Issue #265 A/B: Z0LIVE_SOLO_FLOOR=1 builds the delivery floor for a solo call too. Off by default (Kevin decides).
+SOLO_FLOOR = os.environ.get("Z0LIVE_SOLO_FLOOR", "0") == "1"
 # The call opens with a <=1500-char read-only brief of the owner's other threads (call_brief.cross_thread, 11-28 F4).
 CROSS_BRIEF = os.environ.get("Z0LIVE_CROSS_BRIEF", "1") != "0"
 CROSS_BRIEF_WAIT = float(os.environ.get("Z0LIVE_CROSS_BRIEF_WAIT", "1.0"))
@@ -2012,6 +2014,11 @@ class Call:
         if self.duplex:  # each voice's request is only the caller's words to that voice
             self.protocol.own = lambda said: self.guest.own_words("primary", said)
             self.guest.protocol.own = lambda said: self.guest.own_words("guest", said)
+        elif SOLO_FLOOR and not self.leg and not self.multi:
+            # Issue #265 (off by default): a solo call gets the floor with no second voice, as read_history builds it
+            # for people > 1 (resend, resume a cut answer, hold finals until a reply ends, mute hand-off promises).
+            self.duplex = GPTGuest(self, None)
+            self.trace("call.solo_floor", enabled=True)
         self.trace("call.created", profile=profile, engine=self.engine,
                    model=self.leg.model if self.leg else MODEL, rev=ADAPTER_REV, pid=os.getpid(),
                    host_delegation=self.protocol.host_delegation, lanes=bool(self.relay),
