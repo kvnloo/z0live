@@ -501,7 +501,7 @@ class Replay:
                     state = json.loads(json.dumps(row["conductor"]).replace("{call}", live.lane_cards.call_key(call.id)))
                     self.conductor.write_text(json.dumps(state))
                 self.after(row)
-            await self.advance(self.rows[-1]["t"] + 900, chat)
+            await self.advance((self.rows[-1]["t"] if self.rows else 0.0) + 900, chat)  # a session that said nothing has no rows
             self.counts = dict(call.counts)
             self.ledger_items = live.request_ledger.items(call.ledger_call)  # the temp ledger goes with the run
             call.closed = True
