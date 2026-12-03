@@ -2,7 +2,9 @@
 # Deploy a commit to the voice adapter without dropping open calls.
 # Usage: deploy/macos/release.sh [commit]   (default: HEAD of this checkout)
 # Builds a read-only archive + venv in ~/.local/share/z0live/releases/<sha> (no Git worktree), runs the latency gate
-# against the live release, then hands it to the release's own rolling-restart.sh. Release only when voice is idle.
+# against the live release, then hands it to the release's own rolling-restart.sh. Safe during a call: an open call
+# stays on its old slot until it ends, and its tier lanes switch to this release at their next request
+# (`lanes.release_changed` in that call's trace).
 #
 # Latency gate (voice-adapter/latency_gate.py, the same gate as CI): call start, lane answers, and adapter
 # turn-to-audio are benched against the live release on
