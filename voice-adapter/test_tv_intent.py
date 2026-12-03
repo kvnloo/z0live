@@ -82,6 +82,24 @@ class Talk(unittest.TestCase):
                 self.assertIsNone(act(text))
                 self.assertIsNone(act(text, partial=True))
 
+    def test_a_verb_inside_someone_elses_clause_is_not_a_command(self):
+        # live call 2026-11-30 21:04 (trace 0988afa8, t=2849.9): this pressed view:home mid-sentence
+        kevin = ("we can have a seamless transition. Uh, cause right now this call is running through the Hermes "
+                 "Gateway through the Android app, right? So when I go home")
+        for text in (kevin, kevin + ", it should just switch", "when I go to page two it should load",
+                     "if you switch to the stats page you'll see it", "after I open the factory",
+                     "I think we should go home", "they take me home"):
+            with self.subTest(text=text):
+                self.assertIsNone(act(text))
+                self.assertIsNone(act(text, partial=True))
+
+    def test_asking_for_a_command_still_opens_it(self):
+        self.assertEqual(act("let's go to page two"), "view:ephemeral")
+        self.assertEqual(act("I want you to go to page two"), "view:ephemeral")
+        self.assertEqual(act("go ahead and go home", partial=True), "view:home")
+        self.assertEqual(act("would you open the factory"), "view:factory")
+        self.assertEqual(act("right? So go home", partial=True), "view:home")
+
     def test_a_command_opening_its_clause_needs_no_verb(self):
         self.assertEqual(act("page two"), "view:ephemeral")
         self.assertEqual(act("um, page two", partial=True), "view:ephemeral")

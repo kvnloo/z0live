@@ -12,10 +12,13 @@ Pure functions plus small read-only readers; the Call (mobile_live.py) owns deli
 """
 from __future__ import annotations
 
+import errno
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import time
 from pathlib import Path
@@ -25,12 +28,18 @@ HOME = Path.home()
 POLL_SECONDS = float(os.environ.get("Z0LIVE_ENV_POLL", "10"))
 CLOCK_REFRESH = float(os.environ.get("Z0LIVE_ENV_CLOCK_REFRESH", "600"))  # a clock-only refresh at most this often
 TV_URL = os.environ.get("Z0LIVE_TV_URL", "http://127.0.0.1:8793")
+TV_PORT = 8002
+TV_APP_FRESH_S = float(os.environ.get("Z0LIVE_TV_APP_FRESH_S", "45"))
+TV_GUIDANCE = ("Never say the TV is off, unreachable, or not responding based on the environment note alone. "
+               "Ask a lane to check the TV if asked about power or reachability. If only the app is out of the "
+               "foreground, say the TV app isn't on screen. A TV network probe does not identify the active input.")
 
-ENGINE_LABEL = {"gpt-live": "GPT-Live (OpenAI, ChatGPT subscription voice)", "grok": "Grok Voice (xAI)"}
+ENGINE_LABEL = {"gpt-live": "GPT-Live (OpenAI, ChatGPT subscription voice)", "grok": "Grok Voice (xAI)",
+                "local": "the local voice engine (smart-turn, Liquid ASR/TTS and Gemma on this host)"}
 HEADER = ("Live environment (read from live sources; 'unknown' means no source answered, so say you don't know "
           "rather than guess). It replaces any earlier environment note. Use it to answer questions about what this "
           "call runs on, which voice or model you are, when the call started, the time, the TV, lanes, guests and "
-          "whether work is running. Background, not a request: never read it aloud unprompted.")
+          "whether work is running. Background, not a request: never read it aloud unprompted. " + TV_GUIDANCE)
 
 
 def _hermes_home(profile: str = "", home: Path | None = None) -> Path:
@@ -167,7 +176,7 @@ def disk_free(path: Path | None = None) -> dict | None:
 
 
 def tv_now(timeout: float = 0.8) -> dict | None:
-    """The TV server's /api/now: the page it shows and its call record. None when the TV server doesn't answer."""
+    """The TV server's /api/now: the page assigned to the app, not proof that it's on screen."""
     import urllib.request
     try:
         with urllib.request.urlopen(TV_URL + "/api/now", timeout=timeout) as r:
@@ -178,6 +187,38 @@ def tv_now(timeout: float = 0.8) -> dict | None:
         return None
     show = data.get("show") if isinstance(data.get("show"), dict) else {}
     return {"page": show.get("view") or None, "title": data.get("title") or None}
+
+
+def tv_network() -> dict:
+    """Check TCP on the configured Samsung IP without sending commands or reading PowerState."""
+    try:
+        ip = str(ipaddress.ip_address(os.environ.get("Z0LIVE_TV_IP", "")))
+    except ValueError:
+        return {}
+    # Refused means the TV answered. Only a timeout says nothing answered. Other errors (EHOSTUNREACH also comes from
+    # macOS Local Network privacy denying this process) leave reachability unknown, with the error named.
+    error = None
+    try:
+        with socket.create_connection((ip, TV_PORT), timeout=0.8):
+            reachable = True
+    except ConnectionRefusedError:
+        reachable = True
+    except TimeoutError:
+        reachable = False
+    except OSError as exc:
+        reachable, error = None, errno.errorcode.get(exc.errno or 0, type(exc).__name__)
+    return {"reachable": reachable, "checked_at": time.time(), "error": error}
+
+
+def tv_heartbeat_at(state: dict | None, observed_at: float) -> float | None:
+    age = (state or {}).get("app_age_s")
+    if isinstance(age, (int, float)) and not isinstance(age, bool) and 0 <= age < observed_at:
+        return observed_at - age
+    return None
+
+
+def tv_foreground(heartbeat_at: float | None, now: float) -> bool | None:
+    return None if heartbeat_at is None else now - heartbeat_at <= TV_APP_FRESH_S
 
 
 CLIENT_WORDS = (("phone", re.compile(r"\b(android|iphone|ipad|ios|mobile)\b", re.I)),
@@ -225,10 +266,10 @@ def _v(value) -> str:
 def stable(facts: dict) -> str:
     """The facts whose change is worth telling the voice now. Left out, because they drift with every poll and a
     clock refresh (or the next real change) carries them: the clock, free disk, board counts, the number of conductor
-    lanes running and the TV's reason text. The dispatch pause itself is in."""
+    lanes running and the times of TV observations. The dispatch pause itself is in."""
     keep = {k: v for k, v in facts.items() if k not in ("now", "disk", "board")}
     if isinstance(keep.get("tv"), dict):
-        keep["tv"] = {k: v for k, v in keep["tv"].items() if k != "why"}
+        keep["tv"] = {k: v for k, v in keep["tv"].items() if k not in ("checked_at", "heartbeat_at")}
     if isinstance(keep.get("lanes"), dict):
         keep["lanes"] = {k: v for k, v in keep["lanes"].items() if k != "running"}
     return json.dumps(keep, sort_keys=True, default=str)
@@ -275,15 +316,23 @@ def render(facts: dict, now: float | None = None) -> str:
     lines.append(f"- Local time when this note was written: {_date(now) if now else UNKNOWN}.")
 
     tv = facts.get("tv") or {}
-    present = {True: "on (its app's heartbeat is fresh)", False: "away or off"}.get(tv.get("present"),
-                                                                                   "on/off unknown")
-    why = f" ({tv['why']})" if tv.get("why") else ""
-    lines.append(f"- TV (z0 lanes app): {present}{why}; page showing: {_v(tv.get('page'))}.")
+    network = {True: "reachable", False: "unreachable", None: UNKNOWN}[tv.get("reachable")]
+    checked_at = tv.get("checked_at")
+    error = f" failed: {tv['error']}" if tv.get("error") else ""
+    probe = f"TCP :{TV_PORT}{error}, {_minutes(now - checked_at)} ago" if now and checked_at else "no probe result"
+    lines.append(f"- TV network: {network} ({probe}).")
+    foreground = {True: "in foreground", False: "not in foreground", None: UNKNOWN}[tv.get("foreground")]
+    heartbeat_at = tv.get("heartbeat_at")
+    heartbeat = f"{_minutes(now - heartbeat_at)} ago" if now and heartbeat_at else UNKNOWN
+    page = f"; app page: {_v(tv.get('page'))}" if tv.get("foreground") is True else ""
+    lines.append(f"- z0 app: {foreground} (heartbeat {heartbeat}){page}.")
 
     lanes = facts.get("lanes") or {}
-    lane_line = f"- Lanes attached: {_v(lanes.get('layout'))}"
+    if lanes.get("answers") is not None:
+        lines.append(f"- Answer lanes attached: {lanes['answers']} (racing on every ask sent to Hermes for an answer).")
+    lane_line = f"- Lane layout: {_v(lanes.get('layout'))}"
     if lanes.get("running") is not None:
-        lane_line += f" TV conductor lanes running now: {lanes['running']}"
+        lines.append(f"- Background TV agent jobs running: {lanes['running']}.")
     if lanes.get("call_workers") is not None:
         lane_line += f" Workers running on this call: {lanes['call_workers']}"
     lane_line += f"; conductor mode {lanes['mode']}." if lanes.get("mode") else "."

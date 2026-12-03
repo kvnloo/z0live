@@ -53,6 +53,12 @@ FINAL = '"Agent Final Message":'
 # or follows a greeting, then a mark or a question word. Kept apart from guest_floor.Addressing on purpose.
 TEK = re.compile(r"(?:^|(?:hey|hi|ok|okay)[\s,]+)\W*(?:tek|tech|teck|tec|teknium)\b(?:'s)?(?=\s*[,.!?:—]|\s+(?:what|why|how|can))",
                  re.I)
+# Requests the adapter deliberately sends no final of their own for: the same words already went out for another request
+# (repeat), the lane already said them (covered), the request was a fragment of a longer one or the same as one running
+# (fragment, joined), or it rides another request's chat turn (folded). Their words reach the caller by that other
+# answer, which `lost` judges: they are not "held".
+ANSWERED_ELSEWHERE = ("delegation.repeat", "delegation.covered", "delegation.fragment", "delegation.joined",
+                      "delegation.folded")
 QUEUED = re.compile(r"queued as number \d+")  # the adapter's queued notice (mobile_live.QUEUED)
 _did = contextvars.ContextVar("replay_did", default=None)
 
@@ -86,7 +92,9 @@ def fixture(trace: Path) -> list[dict]:
         elif ev == "delegation.start":
             started[r["did"]] = r["t"]
         elif ev in ("delegation.done", "delegation.failed") and r.get("did") in started:
-            began = max(started[r["did"]], free_at)
+            # Answers that all landed within half a second (one chat turn answering the requests folded into it) each began
+            # at their own request: only an answer that came after the previous one waited behind it.
+            began = max(started[r["did"]], free_at) if free_at < r["t"] - 0.5 else started[r["did"]]
             free_at = r["t"]
             out.append({"t": r["t"], "cost": "hermes", "did": r["did"], "work": round(r["t"] - began, 3),
                         "answer": r.get("answer") or ""})
@@ -157,7 +165,7 @@ class FakeChat:
                     did = next((d for d, text in reversed(self.replay.requests) if text in params["text"]), None)
                     self.replay.submitted.append((self.replay.now, did, params["text"]))
                     self.replay.topic_submits.append((did, sid))
-                    work, answer = self.replay.hermes.get(did, (5.0, f"answer for {did}"))
+                    work, answer = self.replay.outcome(did)
                     turns = self.topic_turns[sid]
                     began = turns[-1][0] if turns else self.replay.now
                     turns.append([began + work, answer, began])
@@ -173,7 +181,7 @@ class FakeChat:
                     did = next((d for d, text in reversed(self.replay.requests) if text == params["text"]), None)
                     self.replay.submitted.append((self.replay.now, did, params["text"]))
                     self.replay.chat_submits.append(did)
-                    work, answer = self.replay.hermes.get(did, (5.0, f"answer for {did}"))
+                    work, answer = self.replay.outcome(did)
                     if self.replay.fold_submits or self.replay.now < self.replay.chat_busy_until:
                         status = "steered"  # joined a turn begun since
                     elif self.turn is None:
@@ -188,11 +196,14 @@ class FakeChat:
                     # A fresh side agent beside the chat's turn: {task_id} at once, then background.complete
                     # {task_id, text} on the chat's sockets once its own work is done (methods_prompt.py).
                     did = next((d for d, text in reversed(self.replay.requests) if text in params["text"]), None)
-                    self.replay.submitted.append((self.replay.now, did, params["text"]))
+                    # The agent starts when the adapter asked for it. This frame crossed a real socket: the feeder may
+                    # have moved the clock to the next row meanwhile (the answer then landed 0.1 s late on some runs).
+                    at = self.replay.asked_at.get(did, self.replay.now)
+                    self.replay.submitted.append((at, did, params["text"]))
                     self.replay.backgrounded.append(did)
-                    work, answer = self.replay.hermes.get(did, (5.0, f"answer for {did}"))
+                    work, answer = self.replay.outcome(did)
                     task_id = f"bg_{len(self.replay.backgrounded)}"
-                    self.side.append((self.replay.now + work, task_id, answer))
+                    self.side.append((at + work, task_id, answer))
                     await ws.send_json({"id": rid, "result": {"task_id": task_id}})
         finally:
             self.sockets.discard(ws)
@@ -260,6 +271,8 @@ class Replay:
                                                            "text": f"This call has {people} people at the desk."}]}]
         self.history = history  # the chat the call opened from, as the phone sends it (Call.start)
         self.now = 0.0
+        self.answered_elsewhere: dict[str, tuple[str, float]] = {}  # did -> (the adapter's reason it sent no answer of its own, when)
+        self.invented: set[str] = set()  # requests the recording has no Hermes outcome for (outcome())
         self.hermes = {r["did"]: (r["work"], r["answer"]) for r in self.rows if r.get("cost") == "hermes"}
         self.guest_answers = [(r["work"], r["answer"]) for r in self.rows if r.get("cost") == "guest"]  # in order
         self.loud = False  # the phone's output is loud (the recorded audio.on/off spans)
@@ -297,6 +310,17 @@ class Replay:
         self.fold_submits = any(r.get("chat_fold_submits") for r in self.rows)
         self.guest_asked: list[tuple[float, str]] = []  # (t, request) the guest voice's own Hermes received
         self.answering: set[str] = set()  # background task ids whose answer was sent and has not reached the adapter
+        self.asked_at: dict[str, float] = {}  # did -> replay time the adapter asked for its background agent
+
+    def outcome(self, did):
+        """(work seconds, answer) Hermes gave this request in the recording. A request the call recorded no outcome for
+        (still running when the call ended, or hung) gets a stand-in answer so the adapter has something to deliver, and is
+        noted in `invented`: the recorded voice never said that answer, so the report does not judge it (lost, held,
+        duplicate finals, finals into a reply)."""
+        if did in self.hermes:
+            return self.hermes[did]
+        self.invented.add(did)
+        return 5.0, f"answer for {did}"
 
     def later(self, seconds, value):
         future = asyncio.get_running_loop().create_future()
@@ -353,7 +377,13 @@ class Replay:
 
     async def run(self):
         import chat_continuity
+        import mobile_live
         asked = chat_continuity.ask_background
+        background = mobile_live.Call.ask_background
+
+        async def call_ask_background(call, did, request, sid):
+            self.asked_at[did] = self.now  # before any real-socket hop (FakeChat's prompt.background reads it)
+            return await background(call, did, request, sid)
 
         async def ask_background(http, token, profile, sid, request, on_receipt=None):
             """chat_continuity.ask_background, telling the fake chat when its answer has reached the adapter."""
@@ -369,7 +399,8 @@ class Replay:
                 self.answering.difference_update(task)
 
         with patch.object(asyncio, "to_thread", inline), \
-                patch.object(chat_continuity, "ask_background", ask_background):
+                patch.object(chat_continuity, "ask_background", ask_background), \
+                patch.object(mobile_live.Call, "ask_background", call_ask_background):
             return await self.replay()
 
     async def replay(self):
@@ -423,6 +454,8 @@ class Replay:
                 replay.floor.append((replay.now, ev, data))
             if ev.startswith("lanes.card"):
                 replay.cards.append((replay.now, ev, data))
+            if ev in ANSWERED_ELSEWHERE and data.get("did"):
+                replay.answered_elsewhere.setdefault(data["did"], (ev, replay.now))
             return trace(tr, ev, **data)
 
         class Clock:  # mobile_live's view of time is the recorded clock; the asyncio loop keeps real time
@@ -490,7 +523,7 @@ class Replay:
                     state = json.loads(json.dumps(row["conductor"]).replace("{call}", live.lane_cards.call_key(call.id)))
                     self.conductor.write_text(json.dumps(state))
                 self.after(row)
-            await self.advance(self.rows[-1]["t"] + 900, chat)
+            await self.advance((self.rows[-1]["t"] if self.rows else 0.0) + 900, chat)  # a session that said nothing has no rows
             self.counts = dict(call.counts)
             self.ledger_items = live.request_ledger.items(call.ledger_call)  # the temp ledger goes with the run
             call.closed = True
@@ -528,6 +561,8 @@ def report(replay: Replay) -> dict:
     import mobile_live
     status = getattr(mobile_live, "status_line", lambda text: False)
     finals, receipts, own, queued, answers = {}, {}, {}, {}, {}
+    standin: dict = {}  # did -> when its stand-in answer was sent
+    resent = [(t, data.get("of")) for t, ev, data in replay.floor if ev == "floor.answer_resent" and data.get("speaker") == "primary"]
     for t, e in replay.sent:
         text = "".join(c.get("text", "") for c in e.get("content", []))
         did = e.get("delegation_item_id")
@@ -539,10 +574,15 @@ def report(replay: Replay) -> dict:
         if text.startswith(FINAL) and QUEUED.search(text):
             queued.setdefault(did, t)  # a queued notice says the work has not started; it is not an answer
             continue
+        if text.startswith(FINAL) and did in replay.invented and text[len(FINAL):].strip().startswith("answer for "):
+            standin.setdefault(did, t)  # the stand-in answer for a request the recording has no outcome for: reaches the voice, not judged
+            continue
         if text.startswith(FINAL) and did in replay.started:
             own.setdefault(did, t)
             answers.setdefault(did, " ".join(text[len(FINAL):].split()))
         if text.startswith(FINAL):
+            if any(abs(t - at) < 1e-6 for at, of in resent if of == did):
+                continue  # the floor handed the same answer again on purpose: the voice stayed quiet without saying it
             finals.setdefault(" ".join(text[len(FINAL):].split())[:80], []).append((t, e.get("delegation_item_id")))
     duplicates = {k: len(v) for k, v in finals.items() if len(v) > 1}
     mid_reply = [t for v in finals.values() for t, _ in v if any(a < t < b for a, b in replies)]
@@ -552,7 +592,7 @@ def report(replay: Replay) -> dict:
             per_did[did] = per_did.get(did, 0) + 1
     # Unanswered: no final reached the voice after the request started (a request folded into a running turn is
     # answered by that turn's one final).
-    sends = sorted(t for v in finals.values() for t, _ in v)
+    sends = sorted([t for v in finals.values() for t, _ in v] + list(standin.values()))
     unanswered = [did for did, began in replay.started.items() if not any(t >= began for t in sends)]
     # Request -> first final the voice got after it (a lane answer or Hermes), in seconds.
     answer_s = sorted(round(min(t for t in sends if t >= began) - began, 3)
@@ -605,7 +645,7 @@ def report(replay: Replay) -> dict:
     # A run the adapter started on its own (people on the call) has no delegation of the provider's: its start.
     promised = [{"did": did, "said": "".join(x for _, x in heard_)[:160]} for did, began in replay.started.items()
                 for at, heard_, line, unmuted_at in said
-                if created.get(did, began) - 1.5 <= at < own.get(did, float("inf"))
+                if created.get(did, began) - 1.5 <= at < {**{d: at_ for d, (_, at_) in replay.answered_elsewhere.items()}, **standin, **own}.get(did, float("inf"))
                 and promises(heard_, line, unmuted_at, began)]
     # Unasked: the caller named Tek (as the transcriber hears it: "Hey, Tech, ...", takes 9 and 14) and Tek's own
     # Hermes was not asked between the turn's first words and 15 s after it closed.
@@ -625,7 +665,8 @@ def report(replay: Replay) -> dict:
             "sessions": {"background": len(replay.backgrounded), "chat_turns": len(replay.chat_submits),
                          "group_chats": len({sid for _, sid in replay.topic_submits}),
                          "group_turns": len(replay.topic_submits)},
-            "held": [did for did in replay.started if did not in own],
+            "held": [did for did in replay.started if did not in own and did not in replay.invented
+                     and did not in replay.answered_elsewhere],
             "receipt_s": {did: round(t - replay.started[did], 3) for did, t in receipts.items() if did in replay.started},
             "queued_s": {did: round(t - replay.started[did], 3) for did, t in queued.items() if did in replay.started},
             "answers": answers,  # did -> the first answer the voice got for it (its own words, not a status line)
@@ -737,6 +778,10 @@ def said_once(replay: Replay) -> tuple[list[dict], list[dict]]:
                 did = last[0]
             if text.startswith(FINAL) or last is None or last != (did, t):
                 body = text[len(FINAL):] if text.startswith(FINAL) else text
+                if body.strip().startswith("answer for ") and did in replay.invented:
+                    continue  # the replay's stand-in for an outcome the recording lacks: the recorded voice never said it
+                if body.strip() in (mobile_live.ACTION_ACK, mobile_live.DEVICE_ACK):
+                    continue  # a hand-off ack, as in report(): said by a voice the recording predates, not an answer owed
                 late = any(opened < t < done for opened, done in replies)
                 body = body.strip().removeprefix(SAY_EXACTLY).removeprefix(RESUME_PREFIX)
                 handings.setdefault(did, []).append((t, body, late))

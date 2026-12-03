@@ -25,90 +25,13 @@ import dessa_replay as dr
 import dessa_timing as dt
 from dessa_score import score_d
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from local_cascade import DEFER, LIQUID, RUNNER, SYSTEM, audio_message, deltas, message, server  # noqa: E402,F401
+
 HERE = Path(__file__).resolve().parent
 HOME = Path.home()
 MODELS = HOME / '.local/share/z0live/models'
-LIQUID = 'LFM2.5-Audio-1.5B-Q4_0.gguf'
-RUNNER = 'llama-liquid-audio-macos-arm64'
 RATE, PLAY_RATE, FRAME = 16000, 48000, 320
-SYSTEM = ('You are on a voice call. Respond naturally in one short, complete spoken sentence. '
-          'Answer general knowledge and reasoning questions directly. Use supplied context for personal facts. '
-          'For unavailable personal or live information, or requests to take an external action, '
-          'say only SKIP. You have no tools.')
-DEFER = "I can't check that from here."
-
-
-def message(role, content):
-    return {'role': role, 'content': content}
-
-
-@asynccontextmanager
-async def server(binary, args, log, ready):
-    binary = binary.expanduser().resolve(strict=True)
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        port = sock.getsockname()[1]
-    url = f'http://127.0.0.1:{port}'
-    env = {k: v for k, v in os.environ.items() if not k.startswith(('LLAMA_', 'GGML_'))}
-    with log.open('wb') as stream:
-        proc = await asyncio.create_subprocess_exec(
-            binary, '--host', '127.0.0.1', '--port', str(port), '--offline', *args,
-            stdout=stream, stderr=stream, cwd=binary.parent, env=env)
-    try:
-        deadline = time.monotonic() + 90
-        with log.open('rb') as reader:
-            while proc.returncode is None and time.monotonic() < deadline:
-                if any(ready.format(url=url).encode() in line for line in reader):
-                    break
-                await asyncio.sleep(0.1)
-            else:
-                raise RuntimeError(f'Model server did not start; see {log}')
-        yield url
-    finally:
-        if proc.returncode is None:
-            with suppress(ProcessLookupError):
-                proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), 5)
-            except TimeoutError:
-                with suppress(ProcessLookupError):
-                    proc.kill()
-                await proc.wait()
-
-
-async def deltas(http, url, messages, **options):
-    async with http.post(url + '/v1/chat/completions', allow_redirects=False,
-                         json=dict(messages=messages, stream=True, **options)) as response:
-        if response.status != 200 or response.content_type != 'text/event-stream':
-            raise RuntimeError(f'Unexpected model HTTP response: {response.status}')
-        stop = False
-        async for line in response.content:
-            if not line.startswith(b'data:'):
-                continue
-            data = line[5:].strip()
-            if data == b'[DONE]':
-                if stop:
-                    return
-                break
-            event = json.loads(data)
-            if 'error' in event:
-                raise RuntimeError('Model reported a stream error')
-            choice = event['choices'][0]
-            if choice['finish_reason'] is not None:
-                if choice['finish_reason'] != 'stop':
-                    raise RuntimeError(f'Incomplete generation: {choice["finish_reason"]}')
-                stop = True
-            yield choice['delta']
-        raise RuntimeError('Model stream did not finish with stop and [DONE]')
-
-
-def audio_message(pcm):
-    buf = io.BytesIO()
-    with wave.open(buf, 'wb') as w:
-        w.setparams((1, 2, RATE, 0, 'NONE', 'not compressed'))
-        w.writeframes(pcm.astype('<i2', copy=False).tobytes())
-    return [{'type': 'input_audio', 'input_audio': {
-        'format': 'wav', 'data': base64.b64encode(buf.getvalue()).decode()}}]
 
 
 def play_pcm(pcm):

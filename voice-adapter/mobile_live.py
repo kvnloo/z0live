@@ -43,10 +43,12 @@ LOG = logging.getLogger("hermes.mobile.subscription_voice")
 import call_recall  # noqa: E402 - sibling module (the records' cited block for a spoken request)
 import chat_continuity  # noqa: E402 - sibling module (voice turns land in the owner's open chat)
 import delegation_auth
+import running_host  # noqa: E402 - sibling module (host-path asks go to the profile's running Hermes host)
 import chat_notes  # noqa: E402 - sibling module (the bound chat is told when a call starts and ends)
 import call_brief  # noqa: E402 - sibling module (context packet in the session instructions)
 import turn_preflight  # noqa: E402
 import grok_leg  # noqa: E402 - sibling module (Grok Voice as the voice model)
+import local_leg  # noqa: E402 - sibling module (the opt-in local voice engine)
 import tiers  # noqa: E402 - sibling module (fast/medium/slow model lanes)
 from lane_release import LaneRelease, LaneReleases  # noqa: E402
 from voice_slots import Slots  # noqa: E402
@@ -76,6 +78,7 @@ TIERS_ON = os.environ.get("Z0LIVE_TIERS", "off") == "on"
 import needs_voice  # noqa: E402 - sibling module (blockers spoken when the TV is away)
 import finding_voice  # noqa: E402 - narrates and highlights the current TV finding
 import handoff  # noqa: E402 - sibling module (call continues on z0live when the owner leaves the screen)
+import mobile_handoff  # noqa: E402
 import owner as owner_identity  # noqa: E402 - sibling module (who the prompts name: Z0LIVE_OWNER_NAME, default "the owner")
 import passthru  # noqa: E402 - sibling module (z0 joins the owner's other video call)
 import turn_slots  # noqa: E402 - sibling module (a call's bounded line of Hermes runs)
@@ -354,7 +357,7 @@ STATUS = re.compile(r"Still working on that in Hermes|Still on that in Hermes, \
                     r"|Still on \d+ requests in Hermes, the oldest \d+ seconds so far|No answer on that after \d+ seconds"
                     r"|I still have no proof that one started")
 ACTION_WORDS = re.compile(r"\b(start|kick\s*(?:it\s*)?off|run|set\s*up|approve|reject|eject|install|fix|deploy|launch|"
-                          r"restart|begin|build|schedule|spin\s*up|encrypt)\b", re.I)
+                          r"restart|begin|build|schedule|spin\s*up|encrypt|ask\s+(?:him|her|them))\b", re.I)
 QUESTION_LEAD = re.compile(r"^\W*(?:(?:and|so|okay|ok|well|hey|um|uh)\W+)*(what|why|how|when|where|who|which|is|are|was|were|"
                            r"did|does|do|has|have|had|will|would|should|tell|show|list|explain|describe|give|read|look|check|find|"
                            r"summari[sz]e|report)\b", re.I)
@@ -451,7 +454,7 @@ CALL_CONTEXT = ("This request comes from a live voice call; answer in a few shor
                 "(a kanban card, a session, a job), report its status and latest receipts instead of starting it again.")
 # Hermes runs one call may have going at once on the host path (no linked chat). Past it a request waits for a free
 # run, and the voice says it is queued instead of claiming a hand-off that has not happened.
-HOST_MAX = 3
+HOST_MAX = call_limits.host_max(os.environ)  # 3 (Z0LIVE_HOST_MAX, clamped to 1..12)
 VOICE_APPROVALS = voice_approvals.enabled()
 # The line past HOST_MAX (or past the chat turn plus SIDE_MAX): at most QUEUE_MAX requests wait, first in, first
 # out. Past that a request is refused out loud at once and never runs, so nothing waits without the caller knowing.
@@ -487,7 +490,7 @@ if covered is None:  # a pure text check the tier lanes need even with the core 
 
 # The voice model is lane 0 of the z0live lanes config (z0live.lanes.v1 lanes.voice.actor), hot-reloaded per
 # call, so `z0live engine grok` (or a config edit) before a call picks the engine. HERMES_VOICE_ENGINE overrides.
-ENGINES = {"voice_plan": "gpt-live", "grok_voice": "grok", "on_device": "chained"}
+ENGINES = {"voice_plan": "gpt-live", "grok_voice": "grok", "on_device": "local"}
 
 
 def configured_engine() -> str | None:
@@ -508,6 +511,17 @@ def voice_engine() -> str:
     return configured_engine() or "gpt-live"  # no readable setting: the subscription voice
 
 
+def admitted_engine(wanted: str) -> tuple[str, dict | None]:
+    """(engine this call runs, admission record or None). The local engine runs only when the host can carry it
+    (local_leg.admit); otherwise, and for any engine name not built, the call runs GPT-Live from its start."""
+    if wanted == "local":
+        ok, reason, facts = local_leg.admit()
+        return ("local" if ok else "gpt-live"), {"wanted": wanted, "admitted": ok, "reason": reason, **facts}
+    if wanted not in ("gpt-live", "grok"):
+        return "gpt-live", {"wanted": wanted, "admitted": False, "reason": "not_built"}
+    return wanted, None
+
+
 def profile_name(raw) -> str:
     """Only accept an existing profile name (never a path or flag)."""
     name = str(raw or "").strip()
@@ -526,6 +540,11 @@ VOICE_LOCKS = defaultdict(threading.Lock)
 
 
 def _hermes_once(request: str, profile: str, resume: str, own_lane: bool = False):
+    # The profile's already-running Hermes host first (warm, with tools); a fresh process only when it has none or
+    # it fails (running_host.py, t_9bc7048d).
+    warm = running_host.ask(request, profile, resume, DELEGATION_TIMEOUT_SECONDS)
+    if warm is not None:
+        return warm
     args = SCOPE + [HERMES_BIN] + (["-p", profile] if profile else []) + [
         # Explicit --source: a source inherited from a parent Hermes (HERMES_SESSION_SOURCE=kanban)
         # makes the run fail before any model call ("couldn't start the model connection: invalid_params").
@@ -1874,16 +1893,26 @@ def install_downlink_opus_mono() -> bool:
     return opus_mono.install()
 
 
+@dataclass
+class TierSpeech:
+    text: str
+    sent_at: float
+    heard: bool = False
+    corrected: bool = False
+
+
 class Call:
-    def __init__(self, manager, profile: str = ""):
+    def __init__(self, manager, profile: str = "", *, handoff_identity=None):
         self.manager = manager
         self.profile = profile
-        self.engine = voice_engine()
+        self.engine, admission = admitted_engine(voice_engine())
         self.multi = (multi_caller.Room(self)
                       if multi_caller.enabled() and profile == "guest" and self.engine == "gpt-live" else None)
         self.id = "hermes-subscription-" + uuid.uuid4().hex
         self.trace = Trace(self.id, _call_trace_dir())
         self.mobile = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        self.handoff = (mobile_handoff.Handoff(self, handoff_identity)
+                        if handoff_identity and self.engine == "gpt-live" and not self.multi else None)
         self.uplink_jitter = []
         self.subscription = self.new_subscription(active=True)
         self.primary_audio: Speaker | None = None
@@ -1920,6 +1949,7 @@ class Call:
         self.relay = LaneRelay.from_env() if (LaneRelay and HOST_DELEGATION and not self.multi) else None
         self.lane_said = {}  # delegation id -> (lane answer, entry id)
         self.spoken_for: dict = {}  # delegation id -> every line handed to a voice for it (lane cards never repeat)
+        self.tier_speech: dict[str, TierSpeech] = {}
         self.ask_dids: dict[str, str] = {}  # conductor ask text (lane_cards.request_key) -> delegation id
         self.item_of: dict[str, str] = {}  # delegation id -> request ledger item id
         self.earlier_cards: list[tuple[str, dict]] = []
@@ -1961,12 +1991,15 @@ class Call:
         self.env_key = ""
         self.env_sent_at = float("-inf")
         self.env_dirty = asyncio.Event()
-        self.tv_state: dict | None = None  # the TV server's /api/needs `tv` verdict (needs_voice), None = not read yet
+        self.tv_heartbeat_at: float | None = None
 
-        if self.engine not in ("gpt-live", "grok"):  # on_device (STT -> model -> TTS) is not built yet
-            self.trace("engine.unavailable", wanted=self.engine, using="gpt-live")
-            self.engine = "gpt-live"
-        self.leg = grok_leg.GrokLeg(self, PERSONA) if self.engine == "grok" else None
+        if admission:
+            self.trace("engine.admission", **admission)
+            if not admission["admitted"]:
+                self.trace("engine.unavailable", wanted=admission["wanted"], using=self.engine,
+                           reason=admission["reason"])
+        self.leg = (grok_leg.GrokLeg(self, PERSONA) if self.engine == "grok"
+                    else local_leg.LocalLeg(self, PERSONA) if self.engine == "local" else None)
         self.passthru = passthru.Passthru(self) if not self.multi and passthru.enabled() else None
         self.guest_config = guest_voice.configured() if self.engine == "gpt-live" and not self.multi else None
         self.guest = None
@@ -1980,7 +2013,7 @@ class Call:
             self.protocol.own = lambda said: self.guest.own_words("primary", said)
             self.guest.protocol.own = lambda said: self.guest.own_words("guest", said)
         self.trace("call.created", profile=profile, engine=self.engine,
-                   model=grok_leg.URL.rsplit("=", 1)[-1] if self.leg else MODEL, rev=ADAPTER_REV, pid=os.getpid(),
+                   model=self.leg.model if self.leg else MODEL, rev=ADAPTER_REV, pid=os.getpid(),
                    host_delegation=self.protocol.host_delegation, lanes=bool(self.relay),
                    guest=self.guest_config.engine if self.guest_config else "")
 
@@ -1988,6 +2021,9 @@ class Call:
         def mobile_track(track):
             if track.kind != "audio":
                 return
+            if self.handoff:
+                self.handoff.uplink.attach(track)
+                track = self.handoff.uplink
             mic = AudioBridge(self.multi.mixed(track) if self.multi else track, self, "input")
             if self.leg:
                 self.leg.attach(mic)
@@ -2005,15 +2041,20 @@ class Call:
                 self.flush(channel, self.to_mobile)
             @channel.on("message")
             def received(raw):
-                self.message(raw, False)
+                if self.mobile is initial_peer and not (self.handoff and self.handoff.expiry):
+                    self.message(raw, False)
             if channel.readyState == "open":
                 opened()
 
-        @self.mobile.on("connectionstatechange")
+        initial_peer = self.mobile
+
+        @initial_peer.on("connectionstatechange")
         async def changed():
-            self.trace("peer.state", peer="mobile", state=self.mobile.connectionState)
-            if self.mobile.connectionState in ("failed", "closed"):
-                self.spawn(self.close("transport_closed"))
+            if self.closed or self.mobile is not initial_peer:
+                return
+            self.trace("peer.state", peer="mobile", state=initial_peer.connectionState)
+            if initial_peer.connectionState in ("failed", "closed"):
+                self.phone_departed("transport_closed")
 
         @self.mobile.on("iceconnectionstatechange")
         async def ice_changed():
@@ -2057,6 +2098,8 @@ class Call:
         if isinstance(self.guest, guest_voice.GuestVoice):
             source = guest_voice.FloorSwitch(source, self.guest)
         output = AudioBridge(source, self, "output")
+        if self.handoff:
+            output = self.handoff.downlink(output)
         self.mobile.addTrack(self.multi.fan_out(output) if self.multi else output)
 
     def spawn(self, coro):
@@ -2086,6 +2129,8 @@ class Call:
                 self.leg.outbound(event, turn_id)
                 return
         channel = self.provider_dc if to_provider else self.mobile_dc
+        if not to_provider and channel is None and self.handoff and self.handoff.expiry:
+            return  # Never replay old client events on the replacement peer.
         pending = self.to_provider if to_provider else self.to_mobile
         if channel is not None and channel.readyState == "open" and (not to_provider or self.provider_ready):
             if to_provider:
@@ -2173,6 +2218,9 @@ class Call:
             audible = duplex.observe("primary", event) if duplex else True
             if isinstance(self.guest, guest_voice.GuestVoice) and self.guest.floor():
                 audible = False  # do not put muted primary words into the shared recap
+            if audible and kind == "turn.done" and (event.get("turn") or {}).get("role") == "assistant":
+                said = event["turn"].get("transcript") or self.protocol.turn_text["assistant"]
+                self.note_tier_speech(said)
             translated = self.protocol.from_provider(event, assistant_audible=audible)
         else:
             translated = self.protocol.from_mobile(event)
@@ -2247,7 +2295,10 @@ class Call:
                                          or duplex.ledger.entries):
             duplex.flush_answers()
         if kind in ("session.close", "session.closed"):
-            self.spawn(self.close("client_closed" if not from_provider else "provider_closed"))
+            if from_provider:
+                self.spawn(self.close("provider_closed"))
+            else:
+                self.phone_departed("client_closed")
 
     async def start(self, sdp, history):
         if self.multi:
@@ -2285,13 +2336,13 @@ class Call:
                     self.trace("uplink.prefetch", prefetch=prefetch, receivers=changed)
             if install_downlink_opus_mono():
                 self.trace("downlink.opus_mono", installed=True)
-            if self.leg:  # Grok Voice: a WebSocket, no provider peer; its speech is our own track
+            if self.leg:  # Grok Voice or the local engine: a WebSocket, no provider peer; its speech is our own track
                 if not any(t.kind == "audio" for t in self.mobile.getTransceivers()):
                     raise ValueError("An audio track is required")
-                self.trace("signaling.request", engine="grok")
+                self.trace("signaling.request", engine=self.engine)
                 self.leg.persona = self.voice_persona()  # start() sends it as the session's instructions
                 await self.leg.start()
-                self.trace("signaling.answer", status="grok")
+                self.trace("signaling.answer", status=self.engine)
                 self.mobile.addTrack(AudioBridge(self.leg.output, self, "output"))  # same level/frame trace
             else:
                 if not any(t.kind == "audio" for t in self.provider.getTransceivers()):
@@ -2341,6 +2392,8 @@ class Call:
             if not self.multi:
                 self.spawn(self.note_chat_start())  # off the setup path: the bound chat learns the call is live
                 live_picture()  # warm the cache so the first question already sees the TV and the lanes
+            if self.handoff:
+                self.handoff.negotiated = True
             LOG.info("subscription voice negotiated id=%s", self.id)
             return {"ok": True, "session": {"id": self.id},
                     "transport": {"type": "webrtc", "sdp": self.mobile.localDescription.sdp},
@@ -2468,7 +2521,7 @@ class Call:
     def voice_facts(self) -> tuple[str, str | None, str | None]:
         """(engine, model, voice) of the leg this call actually runs, never the engine setting."""
         if self.leg:
-            return "grok", self.leg.model, self.leg.voice
+            return self.engine, self.leg.model, self.leg.voice
         return "gpt-live", MODEL, GPT_VOICE
 
     def guest_facts(self) -> list[str]:
@@ -2502,12 +2555,15 @@ class Call:
             mode = json.loads(tiers.CONDUCTOR_STATE.read_text()).get("mode") or None
         except (OSError, ValueError, AttributeError):
             mode = None
-        return {"layout": text, "running": lane_layout.running(), "mode": mode,
-                "call_workers": len(getattr(self, "workers_running", ()))}
+        return {"layout": text, "answers": self.answer_lane_count(), "running": lane_layout.running(), "mode": mode,
+                 "call_workers": len(getattr(self, "workers_running", ()))}
+
+    @staticmethod
+    def answer_lane_count():
+        return sum(map(len, tiers.for_request(tiers.load()).values())) if TIERS_ON else 0
 
     def environment_facts(self, tv: bool = True) -> dict:
-        """Every environment fact read now from its owner (files, read-only sqlite and, with tv, one loopback read of
-        the TV server): run it in a thread. A source that does not answer leaves its fact None (unknown)."""
+        """Read live facts off the event loop. Skip TV I/O during call setup and use prior observations, if any."""
         engine, model, voice = self.voice_facts()
         root = Path(__file__).resolve().parents[1]
         chat_model = None
@@ -2515,10 +2571,10 @@ class Call:
             chat_model = {"model": used, "source": "session"}
         elif (cfg := live_env.profile_model(self.profile)):
             chat_model = {**cfg, "source": "config"}
-        state = self.tv_state
-        screen = live_env.tv_now(0.8) if tv else None
-        if not tv and self.env_facts:  # the setup read skips the TV: keep the page an earlier read found
-            screen = {"page": (self.env_facts.get("tv") or {}).get("page")}
+        tv_facts = ({**live_env.tv_network(), "page": (live_env.tv_now() or {}).get("page")} if tv
+                    else dict((self.env_facts or {}).get("tv") or {}))
+        now, heartbeat_at = time.time(), self.tv_heartbeat_at
+        tv_facts.update(heartbeat_at=heartbeat_at, foreground=live_env.tv_foreground(heartbeat_at, now))
         return {
             # A release directory is named for its commit; a dev checkout's name is not one (unknown, not a guess).
             "release": RELEASE if re.fullmatch(r"[0-9a-f]{7,40}", RELEASE) else None, "rev": ADAPTER_REV,
@@ -2526,10 +2582,8 @@ class Call:
             "plugin_enabled": live_env.plugin_enabled(self.profile), "profile": self.profile or "default",
             "client": self.client, "engine": engine, "model": model, "voice": voice,
             "next_engine": configured_engine(), "chat_model": chat_model, "chat": self.chat or None,
-            "started": self.started_wall, "now": time.time(),
-            "tv": {"present": state.get("present") if isinstance(state, dict) else None,
-                   "why": state.get("why") if isinstance(state, dict) else None,
-                   "page": (screen or {}).get("page")},
+            "started": self.started_wall, "now": now,
+            "tv": tv_facts,
             "lanes": self.lane_facts(), "guests": self.guest_facts(),
             "dispatch": live_env.dispatch_state(self.profile),
             "board": live_env.board_counts(live_status.kanban_db()), "disk": live_env.disk_free(),
@@ -2759,9 +2813,9 @@ class Call:
             if action and TIERS_ON and not self.multi and not self.leg and not self.approvals:
                 self.spawn(self.call_workers(did, request))
             self.watch_lane_cards(did, request)
-            if TIERS_ON:
+            if TIERS_ON and not action and not self.approvals:
                 self.spawn(self.tier_lanes(did, request))
-            else:
+            elif not TIERS_ON:
                 lanes = asyncio.ensure_future(self.fable_lanes(did, time.time(), request))
                 self.spawn(self.run_fable_lanes(did, request))
                 self.spawn(self.ttft_lane(did, request))
@@ -2801,9 +2855,14 @@ class Call:
             self.trace("delegation.done", did=did, s=round(time.monotonic() - began, 3), answer=answer[:4000],
                        closed=self.closed)
             answer = await self.ledger_answer(did, answer)
-            answer = self.finish_finding(did, answer)
+            if fast := self.tier_speech.get(did):
+                answer = await self.finish_tier_answer(did, fast, answer)
+                self.tier_speech.pop(did, None)
+            else:
+                answer = self.finish_finding(did, answer)
             if not answer:
                 self.counts["host_delegation_covered"] += 1  # the lane already said it
+                self.trace("delegation.covered", did=did)
                 return
         except turn_slots.QueueFull as full:  # refused at once: it never started, so nothing "may still be running"
             self.counts["delegations_refused"] += 1
@@ -2831,12 +2890,23 @@ class Call:
             self.counts["host_delegation_repeat"] += 1
             self.trace("delegation.repeat", did=did)
             return
+        if not answer.startswith(("I couldn't finish", "I can't take")):
+            # Hermes's same words with a caveat the ledger added for this request only (call 2026-11-20-114700: "I
+            # haven't confirmed it started."): say what is new, not the answer again.
+            before = max((k for k in spoken if len(k) > 40 and key.startswith(k + " ")), key=len, default=None)
+            if before:
+                self.counts["host_delegation_repeat"] += 1
+                self.trace("delegation.repeat", did=did, caveat_only=True)
+                spoken.add(key)
+                self.speak_for(did, " ".join(answer.split()[len(before.split()):]))
+                return
         spoken.add(key)
         self.speak_for(did, answer)
 
     async def offer_finding(self, did, text, *, action):
         """Only a grounded agent's explicitly marked finding can go out before its final. Action proofs wait."""
-        if action or did in self.findings or self.closed or self.latest_did != did or self.floor_busy():
+        if (action or did in self.findings or did in self.tier_speech
+                or self.closed or self.latest_did != did or self.floor_busy()):
             return
         match = re.match(r"^\s*FINDING:\s+([^\n]{8,260}?[.!?])(?=\s)", text, re.I)
         if not match:
@@ -2844,7 +2914,8 @@ class Call:
         sentence = match[1]
         if await self.gate_claims(did, sentence, "background_partial") != sentence:
             return
-        if self.closed or self.latest_did != did or self.floor_busy() or did in self.findings:
+        if (self.closed or self.latest_did != did or self.floor_busy() or did in self.findings
+                or did in self.tier_speech):
             return
         self.findings[did] = sentence
         self.trace("delegation.finding", did=did, text=sentence)
@@ -2916,13 +2987,18 @@ class Call:
         if not item:
             return answer
         text, proofs = split_proof(answer)
-        for kind, ref, detail in proofs:
-            ok = await asyncio.to_thread(proof_exists, kind, ref, self.profile)
-            if not ok:
-                self.counts["ledger_proof_rejected"] += 1
-                self.trace("ledger.proof_rejected", did=did, item=item, kind=kind)
-                continue
-            self.ledger_do(request_ledger.receipt, item, "background", kind, ref, detail)
+        # Check at most three proofs at once per answer; commit receipts in source order.
+        for start in range(0, len(proofs), 3):
+            batch = proofs[start:start + 3]
+            verified = await asyncio.gather(*(
+                asyncio.to_thread(proof_exists, kind, ref, self.profile) for kind, ref, _ in batch
+            ))
+            for (kind, ref, detail), ok in zip(batch, verified):
+                if not ok:
+                    self.counts["ledger_proof_rejected"] += 1
+                    self.trace("ledger.proof_rejected", did=did, item=item, kind=kind)
+                    continue
+                self.ledger_do(request_ledger.receipt, item, "background", kind, ref, detail)
         it = self.ledger_item(did)
         if not it:
             return text or answer
@@ -3277,6 +3353,7 @@ class Call:
             snap = await self.status_read(topics, request)
             if "lanes" in topics:
                 snap["call_workers"] = len(getattr(self, "workers_running", ()))
+                snap["answer_lanes"] = self.answer_lane_count()
             text = live_status.render(snap)
         except Exception as exc:  # noqa: BLE001 - a broken reader is said, never guessed over
             snap, text = None, f"I couldn't read the live records just now ({type(exc).__name__}), so I can't say."
@@ -3432,7 +3509,7 @@ class Call:
         await asyncio.gather(*(work((did, i), binding) for i, binding in enumerate(bindings[:6])))
 
     async def tier_lanes(self, did, request):
-        """Tier races are trace-only: an unchecked count or diagnosis must never reach the speaker."""
+        """Offer fast speech once, then have the existing slower lanes check its central fact."""
         began = time.monotonic()
         releases = getattr(self.manager, "lane_releases", None)
         chosen = await releases.active() if releases else LaneRelease(RELEASE, tiers)
@@ -3443,6 +3520,7 @@ class Call:
             self.trace("lanes.release_changed", did=did, previous_sha=previous, release_sha=chosen.sha)
         mode = lanes.conductor_mode()
         cfg = lanes.for_request(lanes.load(), mode)
+
         if mode != "normal":
             self.trace("lanes.mode", did=did, mode=mode, fast=[b["model"] for b in cfg.get("fast", [])])
 
@@ -3450,21 +3528,89 @@ class Call:
         context = lanes.snapshot(self.context_text, list(self.protocol.exchanges), live=live,
                                   ledger=self.ledger_brief(did, 2500, proof_rule=False))
 
+        def current():
+            return (not self.closed and getattr(self, "latest_did", did) == did
+                    and did not in self.__dict__.get("hermes_done", ()))
 
-        async def one(name):
-            # The fast lane answers in about a second and never waits; the medium and slow lanes get the block.
-            found = "" if name == "fast" else await self.recall_text(did, request, call_recall.LANE_WAIT)
-            return name, await lanes.race(self.manager.http, name, cfg[name],
-                                         context + (f"\n\n{found}" if found else ""), request)
-
-        for job in asyncio.as_completed([one(name) for name in lanes.DEADLINE if cfg.get(name)]):
-            name, (text, model, first_s, errors) = await job
+        async def one(name, extra=""):
+            text, model, first_s, errors = await lanes.race(self.manager.http, name, cfg[name], context + extra, request)
             self.trace("lanes.tier", did=did, tier=name, model=model, first_s=first_s, text=text[:500], errors=errors,
                        release_sha=chosen.sha, s=round(time.monotonic() - began, 3))
-            quiet = (self.closed or getattr(self, "latest_did", did) != did
-                     or did in self.__dict__.get("hermes_done", set()))
-            if text and not quiet:
-                self.trace("lanes.tier_claim_held", did=did, tier=name)
+            return name, text
+
+        slow = [name for name in lanes.DEADLINE if name != "fast" and cfg.get(name)]
+        if slow:
+            self.recall_start(did, request)
+        _, text = await one("fast") if cfg.get("fast") else ("fast", "")
+        fast = None
+        if text and current():
+            if (live_status.topics(request) or self.claims_work(text) or tiers.HANDOFF.search(text)
+                    or await self.gate_claims(did, text, "tier_fast") != text):
+                self.trace("lanes.tier_claim_held", did=did, tier="fast")
+            elif current() and not self.__dict__.get("spoken_for", {}).get(did):
+                fast = TierSpeech(speech_scrub.scrub_speech(text), time.monotonic())
+                self.tier_speech[did] = fast
+                self.speak_for(did, text, lane=True)
+                self.trace("lanes.spoken", did=did, tier="fast", first=True, text=text)
+
+        if not slow or not current():
+            return
+        found = await self.recall_text(did, request, call_recall.LANE_WAIT)
+        if not current():
+            return
+        extra = (f"\n\n{found}" if found else "") + (tiers.REVIEW + json.dumps(fast.text) if fast else "")
+        jobs = [asyncio.create_task(one(name, extra)) for name in slow]
+        try:
+            for job in asyncio.as_completed(jobs):
+                name, text = await job
+                if not fast:
+                    continue
+                line = tiers.correction(fast.text, text)
+                if (line and current() and not fast.corrected and not self.claims_work(line)
+                        and not tiers.HANDOFF.search(line)
+                        and await self.gate_claims(did, line, "tier_correction") == line
+                        and await self.tier_heard(did, fast) and current() and not fast.corrected):
+                    fast.corrected = True
+                    self.speak_for(did, line, lane=True)
+                    self.trace("lanes.spoken", did=did, tier=name, correction=True, text=line)
+        finally:
+            for job in jobs:
+                job.cancel()
+
+    def note_tier_speech(self, said):
+        did = getattr(self, "latest_did", None)
+        fast = self.tier_speech.get(did) if did else None
+        if (fast and not fast.heard and isinstance(said, str)
+                and self.input_loud_at <= fast.sent_at <= self.output_loud_at
+                and tiers.words(fast.text) == tiers.words(said)):
+            fast.heard = True
+            self.trace("lanes.heard", did=did, tier="fast", text=said)
+
+    async def tier_heard(self, did, fast):
+        until = time.monotonic() + 3
+        while not self.closed and self.latest_did == did and self.input_loud_at <= fast.sent_at:
+            if fast.heard and not self.floor_busy():
+                return True
+            if time.monotonic() >= until:
+                break
+            await asyncio.sleep(0.05)
+        return False
+
+    async def finish_tier_answer(self, did, fast, answer):
+        if self.closed or self.latest_did != did:
+            return ""
+        text = re.sub(r"^\s*FINDING:\s*", "", answer, flags=re.I).strip()
+        if fast.corrected:
+            return ""
+        if not await self.tier_heard(did, fast):
+            # If the fast line wasn't actually read, Hermes is the ordinary fallback, not a correction.
+            if not self.closed and self.latest_did == did and not fast.heard:
+                return tiers.CORRECTION.sub("", text)
+            return ""
+        line = tiers.correction(fast.text, text, hermes=True)
+        if line:
+            self.trace("delegation.correction", did=did, source="hermes_after_tier", text=line)
+        return line
 
     def watch_lane_cards(self, did, request):
         """The TV conductor runs lanes for this request (it reads our delegation.start): watch for their cards."""
@@ -3478,13 +3624,12 @@ class Call:
         return self.speak_requested or not self.tv_present
 
     def observe_tv_presence(self, tv):
-        # serve.py owns the heartbeat freshness threshold (and checks power and manual away).
         self.tv_present = isinstance(tv, dict) and tv.get("present") is True
-        before = self.__dict__.get("tv_state")
-        self.tv_state = tv if isinstance(tv, dict) else None  # None: the TV server didn't answer (unknown)
-        seen = lambda s: s.get("present") if isinstance(s, dict) else None  # noqa: E731
-        if seen(before) != seen(self.tv_state):
-            Call.env_changed(self)  # TV on/off is an environment change: tell the voice now, not at the next poll
+        now = time.time()
+        self.tv_heartbeat_at = live_env.tv_heartbeat_at(tv if isinstance(tv, dict) else None, now)
+        observed = ((self.__dict__.get("env_facts") or {}).get("tv") or {}).get("foreground")
+        if live_env.tv_foreground(self.tv_heartbeat_at, now) != observed:
+            Call.env_changed(self)
 
     def route_readback(self, did, text):
         if lane_cards.away_requested(text):
@@ -4078,9 +4223,13 @@ class Call:
                     + f"\n\nRequest: {request}")
 
         action = request_kind(request) == "action"
-        stream_rule = ("For the voice call, do not announce that you are checking. Only after checking the evidence, "
-                       "start the final answer with FINDING: followed by one complete verified sentence, then a space. "
-                       "If you revise an earlier spoken fact, start with correction: and state the verified fact once. "
+        # The first verified fact goes out mid-turn (offer_finding), not after the last of ~5 model steps (11-30 calls:
+        # 5.8 s a step, first useful word p50 50 s).
+        stream_rule = ("For the voice call, do not announce that you are checking. The moment one tool result proves a "
+                       "fact that answers the request, write that fact as text before your next tool call: FINDING: "
+                       "followed by one complete verified sentence, then a space. Write nothing before it. Keep "
+                       "checking only if the answer needs more. Start your final answer with that same FINDING "
+                       "sentence; if it turned out wrong, start with correction: and state the verified fact once. "
                        "Do not stack apologies.\n\n")
         partial = ""
 
@@ -4442,7 +4591,7 @@ class Call:
 
     async def maybe_handoff(self, reason):
         """The owner left the call screen: hand the conversation to z0live on the phone (opt-out: HERMES_VOICE_HANDOFF=off)."""
-        if getattr(self, "multi", None):
+        if getattr(self, "multi", None) or (getattr(self, "handoff", None) and self.handoff.resumed):
             return
         how = handoff.mode()
         if how == "off" or reason not in handoff.PHONE_CLOSES or not self.protocol.exchanges:
@@ -4463,6 +4612,10 @@ class Call:
         except Exception as exc:  # noqa: BLE001 - a failed switch must never break the close
             LOG.warning("handoff failed: %s", type(exc).__name__)
 
+    def phone_departed(self, reason):
+        if not self.handoff or not self.handoff.hold(reason):
+            self.spawn(self.close(reason))
+
     async def close(self, reason):
         if self.closed:
             return
@@ -4481,7 +4634,8 @@ class Call:
             self.trace("uplink.jitter_summary", counts=dict(jb.counts))
         await asyncio.gather(self.mobile.close(), self.subscription.close(), *([self.leg.close()] if self.leg else []),
                              *(voice.close() for voice in {self.guest, self.duplex} if voice),
-                             *([self.multi.close()] if self.multi else []), return_exceptions=True)
+                             *([self.multi.close()] if self.multi else []),
+                             *([self.handoff.close()] if self.handoff else []), return_exceptions=True)
         if self.relay:
             await self.relay.close()
             self.counts.update({"relay_" + k: v for k, v in self.relay.counts.items()})
@@ -4591,6 +4745,8 @@ async def status(request):
 
 
 async def session(request):
+    if request.query.get("handoff") == "1":  # on this path so the running dashboard proxy routes it to the slot
+        return await phone_handoff(request)
     await authenticate(request)
     manager = request.app["manager"]
     if manager.draining:
@@ -4604,8 +4760,11 @@ async def session(request):
             raise ValueError("A valid SDP offer is required")
     except (ValueError, AttributeError):
         raise web.HTTPBadRequest(text="A valid SDP offer is required") from None
-    call = Call(manager, profile_name(request.headers.get("X-Hermes-Profile") or request.query.get("profile")))
+    principal = handoff_principal(request)
+    call = Call(manager, principal[0], handoff_identity=principal) if principal else Call(manager, handoff_profile(request))
     call.client = live_env.client_surface(request.headers, data)  # phone/desktop only from what the client sent
+    if call.handoff:
+        call.trace("handoff.armed")  # the phone's tailnet identity arrived; no login or address is traced
     auth = request.headers.get("Authorization", "")
     if not call.multi:
         call.token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
@@ -4621,6 +4780,52 @@ async def session(request):
     except (ValueError, RuntimeError, TimeoutError) as exc:
         await call.close("setup_failed")
         return web.json_response({"detail": str(exc)[:300]}, status=503)
+
+
+def handoff_profile(request):
+    return profile_name(request.headers.get("X-Hermes-Profile") or request.query.get("profile"))
+
+
+def handoff_principal(request):
+    """The tailnet user and phone that opened the call. tailscale serve sets both headers for a tailnet client,
+    so the companion on the same phone needs no copy of the Hermes login. Off unless the profile opts in."""
+    profile = handoff_profile(request)
+    if not profile or os.environ.get("Z0LIVE_ANDROID_HANDOFF_PROFILE") != profile:
+        return None
+    login = request.headers.get("Tailscale-User-Login", "").strip()
+    node = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    return (profile, login, node) if login and node.startswith("100.") else None
+
+
+async def phone_handoff(request):
+    principal = handoff_principal(request)
+    if not principal:
+        raise web.HTTPNotFound()
+    calls = request.app["manager"].calls
+    if request.method == "GET":
+        left = request.query.get("left") == "1"
+        eligible = [c for c in calls.values()
+                    if c.handoff and c.handoff.identity == principal and c.handoff.available(left)]
+        if len(eligible) != 1:
+            raise web.HTTPNotFound()
+        return web.json_response({"session": {"id": eligible[0].id}}, headers={"Cache-Control": "no-store"})
+    try:
+        data = await request.json()
+        call_id, sdp, left = data.get("id"), data.get("sdp"), data.get("left") is True
+        if not isinstance(call_id, str) or not isinstance(sdp, str) or not sdp.startswith("v=0") or len(sdp) > 131072:
+            raise ValueError
+    except (AttributeError, ValueError):
+        raise web.HTTPBadRequest(text="A call ID and audio SDP offer are required") from None
+    call = calls.get(call_id)
+    if not call or not call.handoff or call.handoff.identity != principal:
+        raise web.HTTPNotFound()
+    try:
+        async with asyncio.timeout(8):
+            answer = await call.handoff.offer(sdp, left)
+    except (RuntimeError, ValueError, TimeoutError):
+        raise web.HTTPConflict(text="Call cannot be reattached") from None
+    return web.json_response({"session": {"id": call.id}, "transport": {"type": "webrtc", "sdp": answer}},
+                             headers={"Cache-Control": "no-store"})
 
 
 async def diagnostics(request):
@@ -4677,6 +4882,7 @@ def make_app(lane_slots=None):
     app.router.add_get("/api/audio/voice-live/status", status)
     app.router.add_post("/api/audio/voice-live/session", session)
     app.router.add_get("/api/audio/voice-live/diagnostics", diagnostics)
+    app.router.add_get("/api/audio/voice-live/session", phone_handoff, allow_head=False)
     multi_caller.routes(app, authenticate)  # 404 unless Z0LIVE_MULTI_CALLER=on
     return app
 
