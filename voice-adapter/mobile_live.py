@@ -2860,6 +2860,7 @@ class Call:
                 answer = self.finish_finding(did, answer)
             if not answer:
                 self.counts["host_delegation_covered"] += 1  # the lane already said it
+                self.trace("delegation.covered", did=did)
                 return
         except turn_slots.QueueFull as full:  # refused at once: it never started, so nothing "may still be running"
             self.counts["delegations_refused"] += 1
