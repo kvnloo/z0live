@@ -234,7 +234,7 @@
   {
    "baseline": {
     "delegations": 12,
-    "duplicate_finals": 1,
+    "duplicate_finals": 0,
     "finals_mid_reply": 4,
     "fragments": 0,
     "held": 0,
@@ -826,7 +826,7 @@
     "finals_mid_reply": 17,
     "fragments": 0,
     "held": 0,
-    "lost": 7,
+    "lost": 6,
     "max_finals_per_delegation": 2,
     "own_answer_max_s": 30.108,
     "own_answer_median_s": 2.537,
@@ -844,10 +844,10 @@
    "baseline": {
     "delegations": 27,
     "duplicate_finals": 0,
-    "finals_mid_reply": 9,
+    "finals_mid_reply": 10,
     "fragments": 0,
     "held": 0,
-    "lost": 6,
+    "lost": 7,
     "max_finals_per_delegation": 2,
     "own_answer_max_s": 134.244,
     "own_answer_median_s": 18.457,

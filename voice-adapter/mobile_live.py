@@ -2888,6 +2888,16 @@ class Call:
             self.counts["host_delegation_repeat"] += 1
             self.trace("delegation.repeat", did=did)
             return
+        if not answer.startswith(("I couldn't finish", "I can't take")):
+            # Hermes's same words with a caveat the ledger added for this request only (call 2026-11-20-114700: "I
+            # haven't confirmed it started."): say what is new, not the answer again.
+            before = max((k for k in spoken if len(k) > 40 and key.startswith(k + " ")), key=len, default=None)
+            if before:
+                self.counts["host_delegation_repeat"] += 1
+                self.trace("delegation.repeat", did=did, caveat_only=True)
+                spoken.add(key)
+                self.speak_for(did, " ".join(answer.split()[len(before.split()):]))
+                return
         spoken.add(key)
         self.speak_for(did, answer)
 
