@@ -44,8 +44,8 @@ BACK = re.compile(rf"{_LEAD}(?:go\s+)?back{_TAIL}", re.I)
 HOME = re.compile(r"\b(?:go|take\s+me|head)\s+home\b", re.I)  # "home page", "open home": view names below
 LOOKS = re.compile(r"\bthe\s+(?:one|page|tab|screen|view)\s+(?:that\s+(?:looks\s+like|has|says|shows)|with|showing)"
                    r"\s+(?P<what>.+?)\s*[.!?]*\s*$", re.I)
-OPENS = re.compile(r"(?:^|[,.!?]|\b(?:um|uh|and|so|ok(?:ay)?|now|then|just|please|can\s+you|could\s+you))\s*$",
-                   re.I)
+OPENS = re.compile(r"(?:^|[,.!?]|\b(?:um|uh|and|so|ok(?:ay)?|now|then|just|please|can\s+you|could\s+you|would\s+you"
+                   r"|will\s+you|let[’']?s|go\s+ahead\s+and|want\s+you\s+to))\s*$", re.I)
 STOP = frozenset("a an the all of with that this those these some any lot lots and or on in to is are it its one "
                  "like looks look says say has have shows show me my".split())
 
@@ -65,19 +65,13 @@ def _ends(text: str, end: int) -> bool:
     return re.match(_TAIL, text[end:], re.I) is not None
 
 
-def _last(pattern: re.Pattern, text: str):
-    hit = None
-    for hit in pattern.finditer(text):
-        pass
-    return hit
-
-
 def _command(pattern: re.Pattern, text: str):
-    """The last match that is a command: it has its verb ("go to page two"), or it opens its own clause ("um, page
-    two"). "I was reading page two" is talk about a page, not a press."""
+    """The last match that is a command: it opens its own clause ("go to page two", "um, page two", "can you go
+    home"). "I was reading page two" and "so when I go home, it should..." are talk, not a press: a verb alone is not
+    enough (live call 0988afa8 pressed view:home mid-sentence)."""
     hit = None
     for m in pattern.finditer(text):
-        if m.group("verb") or OPENS.search(text[:m.start()]):
+        if OPENS.search(text[:m.start()]):
             hit = m
     return hit
 
@@ -115,7 +109,7 @@ def _named(text: str, screen: Screen, partial: bool):
     if partial:
         return None  # "show me the research" may go on: "... on mutation testing"
     bare = re.compile(rf"{_VERB}\s+(?:the\s+)?(?P<v>{names})(?={_TAIL})", re.I)  # "reopen the factory" too
-    return _last(bare, text)
+    return _command(bare, text)
 
 
 def decide(text: str, screen: Screen, *, partial: bool = False) -> Intent | None:
@@ -134,7 +128,7 @@ def decide(text: str, screen: Screen, *, partial: bool = False) -> Intent | None
     named = _named(text, screen, partial)
     if named:
         candidates.append((named.end(), _go(named.group("v").lower(), text, named.end())))
-    home = _last(HOME, text)
+    home = _command(HOME, text)
     if home and "home" in screen.catalog:
         candidates.append((home.end(), _go("home", text, home.end())))
     if not partial:

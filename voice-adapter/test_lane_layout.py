@@ -203,8 +203,8 @@ class StoreTests(Tmp):
         L.CONDUCTOR_STATE.write_text(json.dumps({"asks": [{"lanes": [{"state": "running"}, {"state": "done"}]}]}))
         out = L.act("list")
         self.assertFalse(out["saved"])
-        self.assertIn("Answer lanes on the call: 6", out["say"])
-        self.assertIn("Worker lanes: 17", out["say"])
+        self.assertIn("Answer lanes attached: 6", out["say"])
+        self.assertIn("TV worker slots configured: 17", out["say"])
         self.assertIn("1 workers running now", out["say"])
 
     def test_run_refuses_out_loud(self):
@@ -315,7 +315,7 @@ class VoiceCommandTests(Tmp, unittest.IsolatedAsyncioTestCase):
         with patch.object(live, "run_hermes", side_effect=AssertionError("Hermes must not run")):
             await self.call.host_delegate("d1", "how many lanes are attached right now")
         self.assertFalse(self.path.exists())
-        self.assertIn("Answer lanes on the call: 6", self.spoken())
+        self.assertIn("Answer lanes attached: 6", self.spoken())
 
     async def test_broker_board_receipt_is_ignored_while_tiers_run(self):
         class Relay:
@@ -386,7 +386,7 @@ class PluginToolTests(Tmp):
 
     def test_words_work_too(self):
         self.assertEqual(self.call(request="add 2 sol lanes")["layout"]["research"]["sol"], 7)
-        self.assertIn("Answer lanes on the call", self.call()["say"])
+        self.assertIn("Answer lanes attached:", self.call()["say"])
 
     def test_errors_list_valid_models(self):
         out = self.call(action="add", model="gemini", count=1)

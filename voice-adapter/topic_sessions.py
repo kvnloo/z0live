@@ -39,7 +39,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import dashboard_socket
+import delegation_auth
 
 ENABLED = os.environ.get("Z0LIVE_TOPIC_SESSIONS", "1") != "0"
 STICKY_SECONDS = float(os.environ.get("Z0LIVE_TOPIC_STICKY_SECONDS", "300"))
@@ -233,7 +233,8 @@ class Refused(RuntimeError):
     """An explicit JSON-RPC refusal, distinct from losing the socket after sending a request."""
 
 
-async def ask_topic(http, ws_url: str, token: str, profile: str, group: Group, compose, known: str = "",
+async def ask_topic(http, ws_url: str, token: str | delegation_auth.CallTickets, profile: str, group: Group,
+                    compose, known: str = "",
                     on_submit=None, on_delta=None) -> tuple[str, str, bool]:
     """Submit one request as a turn of the group's chat; (final text, stored session id, created).
 
@@ -245,7 +246,7 @@ async def ask_topic(http, ws_url: str, token: str, profile: str, group: Group, c
     ids = itertools.count(1)
     scope = {"profile": profile} if profile else {}
     try:
-        ws = await dashboard_socket.connect(http, ws_url, token, profile)
+        ws = await delegation_auth.connect(http, ws_url, token, profile)
     except Exception as exc:  # noqa: BLE001 - nothing was submitted
         raise NotStarted(f"dashboard socket: {type(exc).__name__}: {exc}"[:300]) from exc
 

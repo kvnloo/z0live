@@ -6,7 +6,7 @@ No z0live release may make a hill-climbed latency slower without a stated reason
 | Where | What it compares | On a regression |
 |---|---|---|
 | CI job `latency-gate` (every PR/push) | PR head vs its base, stub provider + stub login | job fails |
-| `deploy/macos/release.sh` | candidate vs the **live** release (`voice-slots/release-<active>`), stub login **and** the real Hermes login helper with the slot's own login env | refuses to roll; `rolling_restart.py roll` also refuses any release without passing receipts (`releases/<sha>/.latency-gate-{stub,real}.json`) measured against the current live release |
+| `deploy/macos/release.sh` | candidate vs the **live** release (`voice-slots/release-<active>`), stub login **and** the real Hermes login helper with the slot's own login env | refuses to roll; `rolling_restart.py roll` also refuses any release without passing receipts (`~/.local/share/z0live/latency/receipts/<sha>/.latency-gate-{stub,real}.json`) measured against the current live release |
 | after the roll (`latency_gate.py watch`, started by release.sh, one-shot, exits at its verdict or after 72 h) | the first real tek call on the new release vs the previous release's recent real calls | rolls back to the previous release (still pinned on the spare slot, so it is a start + route flip + drain) |
 
 Override: a line `latency-regression-ok: <reason>` in a commit message in base..candidate or in the PR body.

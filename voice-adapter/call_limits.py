@@ -9,6 +9,8 @@ from __future__ import annotations
 
 SIDE_MAX_DEFAULT = 12
 QUEUE_MAX_DEFAULT = 8
+HOST_MAX_DEFAULT = 3
+HOST_MAX_LIMITS = (1, 12)
 
 
 def _env_int(env, name: str, default: int) -> int:
@@ -27,6 +29,17 @@ def side_max(env) -> int:
 def queue_max(env) -> int:
     """Requests that may wait for a free run; past that one is refused out loud (Z0LIVE_QUEUE_MAX)."""
     return _env_int(env, "Z0LIVE_QUEUE_MAX", QUEUE_MAX_DEFAULT)
+
+
+def host_max(env) -> int:
+    """Hermes runs one call may have going at once on the host path (Z0LIVE_HOST_MAX): an integer clamped to 1..12;
+    unset or not an integer means the default 3."""
+    try:
+        value = int(str(env.get("Z0LIVE_HOST_MAX", HOST_MAX_DEFAULT)).strip())
+    except ValueError:
+        return HOST_MAX_DEFAULT
+    low, high = HOST_MAX_LIMITS
+    return min(high, max(low, value))
 
 
 def handoffs(waiting, requests: dict) -> list[tuple[str, str]]:

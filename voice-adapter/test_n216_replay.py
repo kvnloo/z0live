@@ -174,7 +174,7 @@ class Replay(unittest.IsolatedAsyncioTestCase):
         _, status = await self.run_path("T", 412, AT_412, "Zero lanes are running.",
                                         "how many lanes are running right now?")
         self.assertIn("As of 23:49:19:", status)
-        self.assertIn("2 TV lanes running (2 gpt-6.2-sol)", status)
+        self.assertIn("Background TV agent jobs running: 2 (2 gpt-6.2-sol)", status)
         self.assertIn("3 kanban cards running.", status)  # the ids stay in the records, not in the voice's words
         self.assertNotIn("t_9a54606c", status)
         _, status = await self.run_path("T", 23, AT_412, "x running.", "are the hill climbs still running?")
@@ -202,7 +202,8 @@ class Replay(unittest.IsolatedAsyncioTestCase):
                 if self.spoken(sent):
                     break
             answer = self.spoken(sent)
-            self.assertIn("As of 23:49:19: 2 TV lanes running (2 gpt-6.2-sol).", answer)
+            self.assertIn("As of 23:49:19: Answer lanes attached:", answer)
+            self.assertIn("Background TV agent jobs running: 2 (2 gpt-6.2-sol).", answer)
             with mock.patch.object(live, "run_hermes", side_effect=AssertionError("answered already")):
                 await call.host_delegate("d1", "How many lanes are running right now?")  # a late delegation: once
             self.assertEqual(self.spoken(sent).count("As of"), 1)
@@ -210,7 +211,7 @@ class Replay(unittest.IsolatedAsyncioTestCase):
             voice = {"type": "turn.done", "turn": {"id": "a1", "role": "assistant", "start_ms": 2000, "end_ms": 5000,
                                                    "transcript": " Three lanes are active right now."}}
             call.message(json.dumps(voice), True)
-            self.assertIn("correction: As of 23:49:19: 2 TV lanes running", self.spoken(sent))
+            self.assertIn("correction: As of 23:49:19: Answer lanes attached:", self.spoken(sent))
         finally:
             await call.close("test")
 

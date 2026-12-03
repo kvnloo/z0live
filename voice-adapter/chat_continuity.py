@@ -16,8 +16,7 @@ import time
 from pathlib import Path
 
 import owner
-
-import dashboard_socket
+import delegation_auth
 
 WS = "ws://127.0.0.1:9119/api/ws"
 
@@ -273,10 +272,10 @@ class ChatBusy(RuntimeError):
 JOINED = frozenset({"steered", "redirected"})  # prompt.submit receipts for a prompt folded into the running turn
 
 
-async def _socket(http, token: str, profile: str, sid: str):
+async def _socket(http, token: str | delegation_auth.CallTickets, profile: str, sid: str):
     """An /api/ws socket resumed onto the chat: (ws, rpc, live sid, scope)."""
     ids = itertools.count(1)
-    ws = await dashboard_socket.connect(http, WS, token, profile)
+    ws = await delegation_auth.connect(http, WS, token, profile)
 
     async def rpc(method, p):
         rid = next(ids)
@@ -299,7 +298,8 @@ async def _socket(http, token: str, profile: str, sid: str):
     return ws, rpc, live, scope
 
 
-async def ask_background(http, token: str, profile: str, sid: str, request: str, on_receipt=None) -> str:
+async def ask_background(http, token: str | delegation_auth.CallTickets, profile: str, sid: str, request: str,
+                         on_receipt=None) -> str:
     """Run one voice request as a Hermes background agent beside the chat's running turn (the dashboard's
     prompt.background, the app's /background): the RPC returns a task id at once, and the answer arrives as
     background.complete {task_id, text} on the chat's sockets. Same profile, tools and approval rules as a chat
@@ -332,13 +332,14 @@ async def ask_background(http, token: str, profile: str, sid: str, request: str,
         await ws.close()
 
 
-async def ask_chat(http, token: str, profile: str, sid: str, request: str, timeout: float,
+async def ask_chat(http, token: str | delegation_auth.CallTickets, profile: str, sid: str, request: str, timeout: float,
                    only_if_idle: bool = False) -> str | None:
     """Submit one voice request into the chat and return the final text of the turn it started, or None when the
     chat was busy and the request joined the running turn: that turn's one final answers both, and it already
     belongs to the request that started it. A queued request waits for its own turn, after the running one."""
     ids = itertools.count(1)
-    async with await dashboard_socket.connect(http, WS, token, profile) as ws:
+    ws = await delegation_auth.connect(http, WS, token, profile)
+    try:
         async def rpc(method, p):
             rid = next(ids)
             await ws.send_str(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": p}))
@@ -374,3 +375,5 @@ async def ask_chat(http, token: str, profile: str, sid: str, request: str, timeo
                     raise RuntimeError("the chat turn ended without an answer")
                 return text.strip()
         raise RuntimeError("chat socket closed before the turn finished")
+    finally:
+        await ws.close()

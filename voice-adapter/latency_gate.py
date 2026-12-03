@@ -531,14 +531,14 @@ def compare_main(a) -> int:
 RECEIPTS = ("stub", "real")
 
 
-def receipt_path(release: Path, login: str) -> Path:
-    return release / f".latency-gate-{login}.json"
+def receipt_path(receipts_root: Path, release: Path, login: str) -> Path:
+    return receipts_root / release.name / f".latency-gate-{login}.json"
 
 
-def check_receipts(release: Path, live_release: Path | None, logins=RECEIPTS) -> str | None:
+def check_receipts(release: Path, live_release: Path | None, *, receipts_root: Path) -> str | None:
     """None when `release` passed the gate against the live release for every login mode; else why not."""
-    for login in logins:
-        path = receipt_path(release, login)
+    for login in RECEIPTS:
+        path = receipt_path(receipts_root, release, login)
         try:
             r = json.loads(path.read_text())
         except (OSError, ValueError):

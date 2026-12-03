@@ -6,8 +6,8 @@
      "voice": {"fast": {"terra": 2}, "medium": {"sonnet": 1, "sol": 1}, "slow": {"opus": 1, "sol": 1}},
      "research": {"haiku": 3, "sonnet": 2, "sol": 10, "opus": 2, "sr": 0, "fable": 0}}
 
-"voice" (answer) lanes race on every spoken request (tiers.load renders them as {tier: [binding, ...]}). "research" counts are
-the conductor's worker pool for the one-shot TV lanes; a bare "add 3 sol lanes" changes those. No file means no change: tiers.load falls back to tiers.json
+"voice" (answer) lanes race on every spoken request (tiers.load renders them as {tier: [binding, ...]}). "research" counts
+feed the TV worker pool and the call's advisory workers. A bare "add 3 sol lanes" changes those. With no saved file, tiers.load falls back to tiers.json
 and the conductor to its own pool, so the first write seeds from what runs now.
 
 Codex families (sol, astra, terra, luna) always run the newest listed version (latest_codex). Writes are validated
@@ -234,6 +234,14 @@ def tiers(layout: dict) -> dict:
             for tier, models in layout["voice"].items() if models}
 
 
+def call_workers(layout: dict) -> list[dict]:
+    """Fan out private call requests only to Claude worker bindings."""
+    workers = [(binding, count) for name, count in layout["research"].items()
+               if (binding := MODELS[name]["binding"]) and binding["provider"] == CLAUDE]
+    return [binding for i in range(max((n for _, n in workers), default=0))
+            for binding, count in workers if i < count]
+
+
 @contextlib.contextmanager
 def _locked(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -424,7 +432,8 @@ def describe(layout: dict) -> str:
                       if layout["voice"].get(tier))
     total = sum(sum(m.values()) for m in layout["voice"].values())
     workers = sum(layout["research"].values())
-    return f"Answer lanes on the call: {total} ({voice}). Worker lanes: {workers} ({_count_words(layout['research'])})."
+    return (f"Answer lanes attached: {total} (racing on every ask sent to Hermes for an answer). "
+            f"Answer roster: {voice}. TV worker slots configured: {workers} ({_count_words(layout['research'])}).")
 
 
 WORDS = ("no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",

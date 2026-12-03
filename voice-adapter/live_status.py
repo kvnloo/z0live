@@ -355,20 +355,19 @@ def render(snap: dict) -> str:
     parts = [f"As of {_clock(snap['read_at'])}:"]
     cards = snap.get("cards")
     if "lanes" in want:
-        if "voice_lanes" in snap:
-            voice = snap["voice_lanes"]
-            mix = ", ".join(f"{n} {model}" for model, n in voice.items())
-            parts.append(f"{_plural(sum(voice.values()), 'voice lane')} attached for answer races"
-                         + (f" ({mix})." if mix else "."))
+        if "answer_lanes" in snap:
+            parts.append(f"Answer lanes attached: {snap['answer_lanes']} (racing on every ask sent to Hermes for an answer).")
         if "lanes" in snap:
             lanes = snap["lanes"]
             by = {}
             for ln in lanes:
                 by[ln.get("model") or "?"] = by.get(ln.get("model") or "?", 0) + 1
-            parts.append(f"{_plural(len(lanes), 'TV lane')} running"
+            parts.append(f"Background TV agent jobs running: {len(lanes)}"
                          + (" (" + ", ".join(f"{n} {m}" for m, n in by.items()) + ")." if by else "."))
         else:
             parts.append("I couldn't read the TV lanes just now.")
+        if "call_workers" in snap:
+            parts.append(f"{_plural(snap['call_workers'], 'worker')} running on this call.")
     if want & {"lanes", "cards", "blockers"} and cards is None:
         parts.append("I couldn't read the kanban board just now.")
     if cards is not None:

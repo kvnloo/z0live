@@ -1,9 +1,8 @@
 """Fast, medium and slow model lanes for one delegated request (the simplest working version, 11-19).
 
 Context: every lane gets the same snapshot, the chat brief plus the call's recent turns plus the request. Lanes
-keep no state of their own, so none can drift from the call. Within a tier the models race; the first real
-answer (not SKIP) wins. Speaking is decided in mobile_live.Call.tier_lanes: the first answer from any tier is
-the one lane answer spoken per request; Hermes's answer follows only if it adds to it.
+keep no state of their own, so none can drift from the call. The first usable fast answer wins. Slower tiers
+review it and return only a correction. The adapter decides what actually gets spoken.
 
 Models go through lane_server.py (plain model calls). A {"provider": "local", "model": "gemma4-e4b"}
 binding uses its loopback endpoint (Z0LIVE_LOCAL_BASE_URL). See docs/examples/tiers-gemma.json for an
@@ -13,13 +12,19 @@ import asyncio
 import json
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from aiohttp import ClientTimeout
 
-import brief_compress
-import owner
-import lane_layout
+if __package__:
+    from . import brief_compress, lane_layout, owner
+else:
+    import brief_compress
+    import lane_layout
+    import owner
+
+LIVE_LANE_ABI = 1
 
 CLAUDE = "claude-subscription-directsdk-experimental"
 CODEX = "openai-codex"
@@ -32,30 +37,96 @@ TIERS = {
     "slow": [{"provider": CLAUDE, "model": "claude-opus-5-5"}, {"provider": CODEX, "model": "gpt-6.2-sol"}],
 }
 DEADLINE = {"fast": 4, "medium": 15, "slow": 45}  # seconds; a tier past its deadline is no answer
+
+
+@dataclass(frozen=True)
+class Role:
+    name: str
+    brief: str
+    needed: re.Pattern | None  # the asks this role serves; None marks the critic, which joins every split ask
+
+
+# One role per lane, so lanes cover different facets of an ask instead of racing one prompt. Order is priority
+# when a tier has fewer lanes than the ask has facets.
 ROLES = (
-    "read the current scene, mode or screen",
-    "diagnose game inputs using sensor readouts without inferring a cause",
-    "read card and lane status",
-    "recall the owner's earlier decisions without treating them as current state",
-    "check for contradictions, missing evidence and useful caveats",
-    "answer the remaining general question",
+    Role("live-state reader", "read the current game scene, mode, sensors, screen or TV from the live observations",
+         re.compile(r"\b(?:screen|TV|dashboard|game|scene|camera|view|mode|tracking|immersive|"
+                    r"full.?screen|app|phone|display)\b", re.I)),
+    Role("diagnoser", "explain why something is failing from the readouts; name what is unknown instead of guessing a cause",
+         re.compile(r"\b(?:why|not working|isn'?t|doesn'?t|don'?t|can'?t|won'?t|broken|stuck|stall\w*|slow|laggy|"
+                    r"lag|bottleneck|wrong|fail\w*|error|mapping|following)\b", re.I)),
+    Role("cards/lanes checker", "read card, lane, worker, approval and work status; never invent an ETA",
+         re.compile(r"\b(?:cards?|lanes?|tasks?|work|ETA|running|status|progress|approv\w*|merge\w*|PRs?|bots?|"
+                    r"workers?|agents?|research|harness|concurrency|t_[0-9a-f]{8})\b", re.I)),
+    Role("history recall", "recall the owner's earlier asks and decisions from the recent turns; they are not current state",
+         re.compile(r"\b(?:earlier|before|previous\w*|remember|last time|you said|I said|asked|history|again|"
+                    r"still|keep|you were|what do they|cut you off)\b", re.I)),
+    Role("critic", "assume the obvious answer may be wrong; keep only what the evidence supports and prefer a deferral "
+         "over a guess", None),
 )
+FACETS, CRITIC = ROLES[:-1], ROLES[-1]
+
+
+def roles_for(request: str) -> list:
+    """The roles an ask needs: one per facet it touches, plus the critic. Empty for a general ask."""
+    roles = [r for r in FACETS if r.needed.search(request or "")]
+    return roles + [CRITIC] if roles else []
+
+
+def plan(request: str, bindings: list) -> list:
+    """Size the lanes to the ask: [(binding, role)], one lane per role from roles_for, up to the tier's own lanes.
+    A general ask keeps every lane racing the plain prompt (role None), because a general answer is fastest as a
+    race. Router lanes are third-party: they never get a role and always stay."""
+    routers = [b for b in bindings if is_router(b)]
+    own = [b for b in bindings if not is_router(b)]
+    roles = roles_for(request)
+    lanes = list(zip(own, roles)) if roles else [(b, None) for b in own]
+    return lanes + [(b, None) for b in routers]
+
+
 FILE = Path(os.environ.get("Z0LIVE_TIERS_FILE", str(Path.home() / ".config/z0live/tiers.json")))
 URL = os.environ.get("Z0LIVE_LANE_URL", "http://127.0.0.1:8646/v1/ask")
 # SKIP anywhere is a skip: "I can't send that right now. SKIP" was spoken whole (slm-v1, 11-19).
 SKIP = re.compile(r"(\bSKIP\b|^\W*(model guard|the hook flagged))")
+MAX_SPOKEN = 220
+CORRECTION = re.compile(r"^(?:(?:sorry|my mistake)[.!,:]?\s+)*correction\s*[:.,]\s*", re.I)
+REVIEW = ('\n\nThe fast lane proposed the answer quoted below. If its central fact is wrong and you can '
+          'give the correct fact, reply CORRECTION: followed by one short sentence. If it agrees, only adds detail, '
+          'or you cannot verify a contradiction, reply exactly SKIP.\nFast answer: ')
+HANDOFF = re.compile(r"\b(?:you(?:'ll| will)? (?:need|have) to|(?:I|we|Hermes) (?:can['’]t|cannot|don['’]t have access)"
+                     r"[^.!?]*(?:screen|TV|phone|apps?|device)|(?:use|grab) (?:your|the) remote)\b", re.I)
+
+
+def words(text):
+    return re.findall(r"\w+", text.casefold())
+
+
+def correction(prior, text, *, hermes=False):
+    marked = CORRECTION.match(text)
+    if marked:
+        text = text[marked.end():].strip()
+    elif not hermes:
+        return ""
+    else:
+        shape = lambda s: re.sub(r"(?<!\w)\d+(?:\.\d+)?", "NUMBER", s).strip(" .!?").casefold()
+        if shape(prior) != shape(text):
+            return ""
+    line = "Correction: " + text
+    return line if text and words(prior) != words(text) and len(line) <= MAX_SPOKEN else ""
 # v2 (11-19): v1 said "any lookup you cannot do from the text below" and Gemma 4 E4B / Qwen3.5-9B / LFM3 then
 # skipped general knowledge ("What's the capital of Canada?" -> SKIP) while Haiku did not.
 SYSTEM = owner.fill("You are the {tier} lane on the owner's live voice call; what you write may be spoken aloud. Answer in one or "
           "two short spoken sentences, most important fact first. Answer general knowledge, math and reasoning "
-          "yourself. For the owner's own plans and facts use only the conversation and context below. Reply with exactly "
-          "SKIP and nothing else when the request needs his phone, screen, apps, files, messages, email or any "
-          "action; needs live data such as weather, news or the state of his builds, devices, installs, IP addresses, "
+          "yourself. For the owner's own plans and facts use only the conversation and context below. If the request "
+          "asks for an action, reply exactly SKIP; Hermes handles actions. Never say you or Hermes can't see or "
+          "control his screen, TV, phone or apps, and never tell him to do the step himself. If you lack evidence, "
+          "reply exactly SKIP. You have no tools; never claim or imply "
+          "anyone started, completed or verified the action. Reply exactly SKIP when a question needs unavailable "
+          "live data such as weather, news or the state of his builds, devices, installs, IP addresses, "
           "services or settings (the context below is history and can be hours old, so never state those from it); "
           "or asks a personal fact that "
-          "is not in the context. Never say you can't do something; reply SKIP instead (his Hermes chat, which has "
-          "the tools, is already on it). Never invent numbers or claim something worked. Exception: when the context "
-          "below includes 'Live lanes' or what his TV shows, that IS live data: answer questions about running lanes, "
+          "is not in the context. Never invent numbers or claim something worked. Exception: when the context "
+          "below includes 'Live TV agent jobs' or what his TV shows, that IS live data: answer questions about background jobs, "
           "lane results and the TV screen from it, naming how old a result is.")
 
 
@@ -124,7 +195,7 @@ def voice_inventory_text(cfg):
     counts = inventory(cfg)
     mix = ", ".join(f"{n} {model}" for model, n in counts.items())
     return (f"{sum(counts.values())} voice answer lanes attached" + (f": {mix}." if mix else ".")
-            + " Voice lanes race on requests; TV conductor jobs are counted separately.")
+            + " Voice lanes race on requests; background TV agent jobs are counted separately.")
 
 
 def live_facts(now: float | None = None, path: Path | None = None) -> str:
@@ -143,14 +214,14 @@ def live_facts(now: float | None = None, path: Path | None = None) -> str:
         by_model[ln.get("model") or "?"] = by_model.get(ln.get("model") or "?", 0) + 1
     done = sorted((ln for _, ln in lanes if ln.get("state") == "done" and (ln.get("card") or {}).get("summary")),
                   key=lambda ln: ln.get("t1") or 0, reverse=True)[:6]
-    out = [f"TV conductor jobs running now (not voice lanes): {len(running)}" + (" (" + ", ".join(f"{n} {m}" for m, n in by_model.items()) + ")"
+    out = [f"Background TV agent jobs running: {len(running)}" + (" (" + ", ".join(f"{n} {m}" for m, n in by_model.items()) + ")"
                                                    if by_model else "")]
     for ln in running[:6]:
         out.append(f"- running: {ln.get('title', '')} ({ln.get('model', '')}, {int(now - (ln.get('t0') or now))} s)")
     for ln in done:
         c = ln["card"]
         out.append(f"- finished {int((now - (ln.get('t1') or now)) / 60)} min ago, {ln.get('title', '')}: {c['summary']}")
-    return "Live lanes (from the TV conductor):\n" + "\n".join(out)
+    return "Live TV agent jobs:\n" + "\n".join(out)
 
 
 BRIEF_BUDGET = 2810  # C56-live-compress: halves cold lane first answer vs the 6000-char brief (bench, PR #154)
@@ -201,27 +272,29 @@ async def ask(http, binding, system, user, timeout):
 
 async def race(http, tier, bindings, context, request, *, choices=None):
     """First real answer in a tier: (text, model, first_s, errors). Empty text when none came in time."""
-    system = SYSTEM.format(tier=tier) + ("\n\n" + context if context else "")
+    head = SYSTEM.format(tier=tier)
     if choices:
-        system = ("You are a read-only voice lane. Return exactly one key from the options below, or SKIP. "
-                   "Prefer a directly relevant sourced answer to a handoff, but never answer a change request "
-                   "as if a change happened. Select a handoff only when it addresses the actual request. "
-                   "Resolve short follow-ups from the recent turns; past claims are not proof of current state. "
-                   "Do not select a game observation for "
-                   "a Mac desktop screenshot, change, ETA, or diagnosis it cannot establish.\n" +
-                   "\n".join(f"{key}: {reply.text}" for key, reply in choices.items()) + "\n\n" + context)
-    # A router lane goes to third-party free hosts: it gets the request only, never the chat brief, TV or call.
-    bare = SYSTEM.format(tier=tier)
-    jobs, copies = {}, {}
-    for binding in bindings:
-        model = binding["model"]
-        index = copies.get(model, 0)
-        copies[model] = index + 1
-        router = is_router(binding)
-        prompt = bare if router else system
-        if not router and sum(b["model"] == model for b in bindings) > 1:
-            prompt = f"Your assignment: {ROLES[index % len(ROLES)]}.\n" + prompt
-        jobs[asyncio.create_task(ask(http, binding, prompt, request, DEADLINE[tier]))] = (model, index, router)
+        head = ("You are a read-only voice lane. Return exactly one key from the options below, or SKIP. "
+                "Prefer a directly relevant sourced answer to a handoff, but never answer a change request "
+                "as if a change happened. Select a handoff only when it addresses the actual request. "
+                "Resolve short follow-ups from the recent turns; past claims are not proof of current state. "
+                "Do not select a game observation for "
+                "a Mac desktop screenshot, change, ETA, or diagnosis it cannot establish.\n" +
+                "\n".join(f"{key}: {reply.text}" for key, reply in choices.items()))
+    jobs, seen = {}, {}
+    for binding, role in plan(request, bindings):
+        model, router = binding["model"], is_router(binding)
+        if router:
+            # A router lane goes to third-party free hosts: it gets the request only, never the brief, TV or call.
+            prompt = SYSTEM.format(tier=tier)
+        else:
+            prompt = head + (f"\nYour lane's role: {role.name}. {role.brief}. If your role has nothing to add, "
+                             "reply SKIP." if role else "") + ("\n\n" + context if context else "")
+        label = f"{model} ({role.name})" if role else model
+        seen[label] = seen.get(label, 0) + 1
+        label += f"#{seen[label]}" if seen[label] > 1 else ""
+        jobs[asyncio.create_task(ask(http, binding, prompt, request, DEADLINE[tier]))] = (model, label, router)
+
     errors, pending = {}, set(jobs)
     try:
         while pending:
@@ -229,20 +302,20 @@ async def race(http, tier, bindings, context, request, *, choices=None):
             if not done:
                 break
             for job in done:
+                model, label, router = jobs[job]
                 try:
                     out = job.result()
                 except Exception as exc:  # noqa: BLE001
-                    model, index, _ = jobs[job]
-                    errors[model if not index else f"{model}#{index + 1}"] = str(exc)[:160]
+                    errors[label] = str(exc)[:160]
                     continue
-                model, index, router = jobs[job]
                 text = out["text"]
-                if text and not SKIP.search(text):
+                if (text and len(text) <= MAX_SPOKEN
+                        and not SKIP.search(text) and not HANDOFF.search(text)):
                     if choices and (router or text.strip().lower() not in choices):
-                        errors[model if not index else f"{model}#{index + 1}"] = "not a reply key"
+                        errors[label] = "not a reply key"
                         continue
-                    return out["text"], jobs[job][0], out["first_s"], errors
-                errors[model if not index else f"{model}#{index + 1}"] = "SKIP" if out["text"] else "empty"
+                    return text, model, out["first_s"], errors
+                errors[label] = "SKIP" if text else "empty"
     finally:
         for job in pending:
             job.cancel()
