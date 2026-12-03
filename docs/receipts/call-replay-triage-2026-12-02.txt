@@ -1,0 +1,67 @@
+call-replay triage 2026-12-02 (card t_ea8fb640), PR #262 head 2b18a8f -> fix branches fix/call-replay-harness, fix/same-answer-different-caveat
+Run: Studio, cd voice-adapter && python -m unittest test_call_regressions -> Ran 66 tests, OK (at 564d9f7). Baseline = worst of 3 replays.
+
+TOTALS per failure kind (count, calls affected): BEFORE (main) -> AFTER (fix head)
+  lost: 169 in 38 calls -> 134 in 34 calls
+  promised: 35 in 14 calls -> 31 in 14 calls
+  duplicate_finals: 15 in 8 calls -> 0 in 0 calls
+  finals_mid_reply: 227 in 34 calls -> 220 in 30 calls
+  held: 37 in 8 calls -> 0 in 0 calls
+  unanswered: 0 in 0 calls -> 0 in 0 calls
+
+ROOT CAUSES
+1 harness: request with no recorded Hermes outcome got an invented 'answer for <id>' the recorded voice never said (lost/held/dup/mid-reply). Fixed in replay.py (Replay.outcome/invented). 25 calls had them.
+2 harness: hand-off ack ("Got it. I'll let you know...") judged as an owed answer; real traces never sent it (new code). 23 lost entries. Fixed.
+3 harness: floor.answer_resent counted as duplicate_finals (deliberate resend of an unspoken answer). 6 of 8 duplicate calls. Fixed.
+4 harness: answers that landed in one chat turn got work=0 in the fixture cutter, so replay answered 4 folded requests at their own ask time (094332: duplicate finals at 381s vs 513s real). 11 fixtures re-cut from the trace store (read only).
+5 harness: held = requests the adapter deliberately answers through another (delegation.repeat/covered/fragment/joined/folded); promise window for them stayed open to call end. held 37 -> 0; added trace delegation.covered. 
+6 REAL, fixed: 114700 two requests got the same Hermes answer; a ledger caveat made the say-once key differ, so the 1867-word answer was read twice. Now the second says only its caveat. duplicate_finals 0 everywhere.
+7 REAL, OPEN (issue A): 53 of 61 calls are solo (one person, no guest): they have no floor/ledger (mobile_live.py ~2445 builds it only for people>1 or a guest). Those calls hold 129 of 134 lost, 211 of 219 finals_mid_reply, 30 of 31 promised. Experiment: floor everywhere halves lost but adds repeats/duplicates: needs Kevin's call.
+8 Residual in floor calls: lost 5, finals_mid_reply 8, promised 1, unasked 1 (113507): issue B.
+Owner reactions in real traces (user.reaction): 47 corrections, 44 frustration, 2 repeat in 791 turns; calls with lost>0 show 76/700 turns flagged vs 17/91 in lost=0 calls: no usable correlation, so they do not confirm or clear root cause 7. voice-traces/2026-11-20/113507-*:275 is audio/context noise, not a correction.
+Experiment (not merged): floor on for every call -> lost 133->65, but repeats 0->13 (5 calls), duplicate_finals 0->4, unanswered 0->1; promised 31 and finals_mid_reply 219->217 unchanged.
+
+PER CALL (before->after, cause)
+2026-11-19-210508-82b13b63: lost 2->3 finals_mid_reply 4->7 held 4->0 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: solo call has no delivery floor (issue A)
+2026-11-19-211722-9f473bee: lost 2->1 finals_mid_reply 1->0 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: solo call has no delivery floor (issue A)
+2026-11-20-092450-81fd04be: lost 1->0 finals_mid_reply 1->0 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere)
+2026-11-20-092624-82b58cf5: lost 4->3 promised 2->2 finals_mid_reply 3->4 held 1->0 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: solo call has no delivery floor (issue A)
+2026-11-20-094332-51853de6: lost 8->8 promised 9->4 duplicate_finals 1->0 finals_mid_reply 15->21 held 13->0 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: solo call has no delivery floor (issue A)
+2026-11-20-101356-cf6bd55c: lost 3->1 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: solo call has no delivery floor (issue A)
+2026-11-20-102752-3ea643ba: lost 13->12 finals_mid_reply 8->5 held 7->0 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: solo call has no delivery floor (issue A)
+2026-11-20-105830-c921ea1b: lost 10->11 promised 2->3 finals_mid_reply 6->7 held 7->0 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: solo call has no delivery floor (issue A)
+2026-11-20-112841-06d1df80: lost 2->2 finals_mid_reply 1->1 held 2->0 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: solo call has no delivery floor (issue A)
+2026-11-20-113507-f8191117: duplicate_finals 3->0 held 1->0 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere)
+2026-11-20-114700-8f8e2b63: lost 2->2 promised 1->1 duplicate_finals 2->0 finals_mid_reply 4->4 held 2->0 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); FIXED in PR same-answer: caveat made the say-once guard miss; REAL, open: floor call residual (issue B)
+2026-11-20-121033-0868d10c: lost 1->1 duplicate_finals 1->0 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: floor call residual (issue B)
+2026-11-20-151704-257f7823: finals_mid_reply 3->3 | REAL, open: floor call residual (issue B)
+2026-11-20-173026-0503763b: duplicate_finals 2->0 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere)
+2026-11-20-181920-cb065237: lost 1->1 duplicate_finals 2->0 finals_mid_reply 1->1 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: floor call residual (issue B)
+2026-11-20-192702-c28e78ae: duplicate_finals 1->0 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere)
+2026-11-20-205504-d0b350f8: lost 1->1 duplicate_finals 3->0 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: floor call residual (issue B)
+2026-11-22-023222-bea70c9c: lost 1->1 | REAL, open: solo call has no delivery floor (issue A)
+2026-11-25-102901-d91a2cda: lost 3->2 finals_mid_reply 5->5 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: solo call has no delivery floor (issue A)
+2026-11-25-104225-4a577744: finals_mid_reply 1->1 | REAL, open: solo call has no delivery floor (issue A)
+2026-11-27-112025-db5e7d6d: lost 3->0 finals_mid_reply 1->0 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere)
+2026-11-27-120608-b791819d: lost 2->2 promised 2->2 finals_mid_reply 8->8 | REAL, open: solo call has no delivery floor (issue A)
+2026-11-27-121336-088b5544: lost 8->6 promised 1->1 finals_mid_reply 17->17 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: solo call has no delivery floor (issue A)
+2026-11-27-125307-d9012d4c: lost 1->1 finals_mid_reply 8->8 | REAL, open: solo call has no delivery floor (issue A)
+2026-11-27-151433-a0b47480: lost 19->18 promised 6->6 finals_mid_reply 26->25 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: solo call has no delivery floor (issue A)
+2026-11-27-234227-dd80ddd5: lost 2->2 finals_mid_reply 8->8 | REAL, open: solo call has no delivery floor (issue A)
+2026-11-28-101517-4ca98e1b: lost 3->0 finals_mid_reply 1->0 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere)
+2026-11-28-121809-80c4b5fc: lost 9->6 finals_mid_reply 19->17 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: solo call has no delivery floor (issue A)
+2026-11-28-123135-634c2061: lost 9->7 promised 2->2 finals_mid_reply 11->10 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: solo call has no delivery floor (issue A)
+2026-11-28-130447-33c6b455: lost 2->1 finals_mid_reply 5->4 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: solo call has no delivery floor (issue A)
+2026-11-28-130941-da8ec4ef: lost 5->5 promised 1->1 finals_mid_reply 12->12 | REAL, open: solo call has no delivery floor (issue A)
+2026-11-28-132510-38c13b7f: lost 1->1 finals_mid_reply 2->2 | REAL, open: solo call has no delivery floor (issue A)
+2026-11-28-133944-24221901: lost 3->3 promised 1->1 finals_mid_reply 12->12 | REAL, open: solo call has no delivery floor (issue A)
+2026-11-28-150415-12c0460a: lost 2->2 finals_mid_reply 2->2 | REAL, open: solo call has no delivery floor (issue A)
+2026-11-28-161658-928a6c28: lost 4->2 finals_mid_reply 2->1 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: solo call has no delivery floor (issue A)
+2026-11-29-095958-bdf9e2a1: lost 2->2 finals_mid_reply 3->3 | REAL, open: solo call has no delivery floor (issue A)
+2026-11-29-100802-9d4c28b5: lost 5->4 finals_mid_reply 8->8 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: solo call has no delivery floor (issue A)
+2026-11-29-104430-ae4a038e: lost 3->3 promised 1->1 finals_mid_reply 4->4 | REAL, open: solo call has no delivery floor (issue A)
+2026-11-29-120012-38e0af8d: lost 1->0 finals_mid_reply 2->2 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: solo call has no delivery floor (issue A)
+2026-11-30-123234-27d76a8a: lost 13->7 promised 4->4 finals_mid_reply 14->11 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: solo call has no delivery floor (issue A)
+2026-11-30-210456-0988afa8: lost 13->9 promised 1->1 finals_mid_reply 9->7 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: solo call has no delivery floor (issue A)
+2026-11-30-223859-edb0a56f: lost 3->2 promised 2->2 | harness artifact removed (stand-in answers/acks/resends/answered-elsewhere); REAL, open: solo call has no delivery floor (issue A)
+2026-12-02-150627-87af8cf9: lost 2->2 | REAL, open: solo call has no delivery floor (issue A)
