@@ -54,6 +54,8 @@ from lane_release import LaneRelease, LaneReleases  # noqa: E402
 from voice_slots import Slots  # noqa: E402
 import lane_cards  # noqa: E402 - sibling module (the TV conductor's lane cards, spoken on their call)
 import lane_layout  # noqa: E402 - sibling module (the lanes attached to the conversation)
+import game_facts  # noqa: E402
+import lane_replies  # noqa: E402
 import ledger as request_ledger  # noqa: E402 - sibling module (the request ledger: asks, promises, proof, results)
 import quiet_mode  # noqa: E402
 import speech_scrub  # noqa: E402 - sibling module (words for a voice carry no internal id)
@@ -3007,7 +3009,7 @@ class Call:
             # cites an id read now (or a PROOF that checked out) and that record agrees.
             text = await self.gate_claims(did, text, "background", extra_ids=[r for _, r, _ in proofs])
             self.ledger_do(request_ledger.result, item, "background", text)
-            return text
+            return text or ("" if did in self.findings else live_status.UNVERIFIED_ANSWER)
         if not it["proven"] and self.claims_work(text):
             self.ledger_do(request_ledger.claim, item, "background", text[:500])
             self.counts["unproven_claims"] += 1
@@ -3321,7 +3323,8 @@ class Call:
         return self.status_sources
 
     async def status_read(self, topics, request=""):
-        return await asyncio.to_thread(live_status.read, topics, self.status_reader(), self.status_clock(), request)
+        snap = await asyncio.to_thread(live_status.read, topics, self.status_reader(), self.status_clock(), request)
+        return snap
 
     async def status_answer(self, did, request, *, turn=None) -> bool:
         """N216: a status question (lanes running, hill climbs, blockers, a card or job, latency) is answered from the
@@ -3433,7 +3436,7 @@ class Call:
                 self.trace("lanes.card_unverified", lanes=[ln.get("id") for ln in held])
             lanes = [ln for ln in lanes if self.card_verified(ln)]
         text = await self.gate_claims(None, lane_cards.line(lanes), "card")
-        return "" if text.strip() in ("", live_status.CANT_CONFIRM) else text
+        return text.strip()
 
     def recall_start(self, did, request):
         """One records lookup per request (call_recall), started when its lanes start; None when recall is off."""
@@ -3508,6 +3511,63 @@ class Call:
 
         await asyncio.gather(*(work((did, i), binding) for i, binding in enumerate(bindings[:6])))
 
+    async def read_lanes(self, did, request, lanes, cfg, context, release_sha, began):
+        """A private ask about live state: each lane selects one key, a sourced reading or a bounded deferral, and the
+        adapter supplies the words. Unverified model prose never reaches speech on this path. True once one is said."""
+        async def game():
+            return await game_facts.read(self.manager.http) if game_facts.GAME.search(request) else ({}, None)
+
+        async def screen():
+            return await asyncio.to_thread(live_env.tv_now) if re.search(r"\b(?:TV|screen|dashboard)\b", request, re.I) else None
+
+        async def task_status():
+            ids = set(lane_replies.CARD_ID.findall(request))
+            if len(ids) == 1:
+                try:
+                    return await asyncio.wait_for(asyncio.to_thread(lane_replies.read_card, ids.pop()), 0.6)
+                except TimeoutError:
+                    return None
+            return None
+
+        (facts, source), tv, card = await asyncio.gather(game(), screen(), task_status())
+        self.trace("lanes.live_read", did=did, source=source, keys=sorted(facts), s=round(time.monotonic() - began, 3))
+        choices = lane_replies.choices(cfg, facts, source, tv, card)
+
+        def offer(key, lane):
+            if (key not in choices or self.closed or getattr(self, "latest_did", did) != did
+                    or did in self.__dict__.get("hermes_done", ()) or did in self.findings
+                    or self.__dict__.get("spoken_for", {}).get(did)):
+                return False
+            reply = choices[key]
+            self.findings[did] = reply.text
+            self.trace("lanes.spoken", did=did, tier=lane, source=reply.source, key=key, kind=reply.kind,
+                       release_sha=release_sha, s=round(time.monotonic() - began, 3), text=reply.text)
+            self.speak_for(did, reply.text, lane=True)
+            return True
+
+        if offer(game_facts.direct_key(request), "records"):
+            return True
+
+        async def one(name):
+            # The fast lane answers in about a second and never waits; the medium and slow lanes get the block.
+            found = "" if name == "fast" else await self.recall_text(did, request, call_recall.LANE_WAIT)
+            return name, await lanes.race(self.manager.http, name, cfg[name],
+                                          context + (f"\n\n{found}" if found else ""), request, choices=choices)
+
+        jobs = [asyncio.create_task(one(name)) for name in lanes.DEADLINE if cfg.get(name)]
+        try:
+            for job in asyncio.as_completed(jobs):
+                name, (key, model, first_s, errors) = await job
+                self.trace("lanes.tier", did=did, tier=name, model=model, first_s=first_s, text=key, errors=errors,
+                           roles=[role.name for _, role in lanes.plan(request, cfg[name]) if role],
+                           release_sha=release_sha, s=round(time.monotonic() - began, 3))
+                if key and offer(key.strip().lower(), name):
+                    return True
+        finally:
+            for job in jobs:
+                job.cancel()
+        return False
+
     async def tier_lanes(self, did, request):
         """Offer fast speech once, then have the existing slower lanes check its central fact."""
         began = time.monotonic()
@@ -3527,6 +3587,13 @@ class Call:
         live = "\n\n".join(x for x in (Call.environment_text(self), live_picture()) if x)  # in the user turn: SYSTEM stays
         context = lanes.snapshot(self.context_text, list(self.protocol.exchanges), live=live,
                                   ledger=self.ledger_brief(did, 2500, proof_rule=False))
+
+        # An owner ask with a live-state, diagnosis, card or history facet is answered by key from role lanes; when no
+        # key fits, the fast answer race below still runs.
+        if (cfg and getattr(self, "profile", "guest") != "guest" and hasattr(lanes, "roles_for")
+                and lanes.roles_for(request)
+                and await self.read_lanes(did, request, lanes, cfg, context, chosen.sha, began)):
+            return
 
         def current():
             return (not self.closed and getattr(self, "latest_did", did) == did
@@ -4009,6 +4076,7 @@ class Call:
         return text or answers[0][1][:280]
 
     async def ask_hermes(self, did, request):
+        began = time.monotonic()
         if self.chat_lookup and not self.chat:
             try:
                 self.chat = await asyncio.wait_for(asyncio.shield(self.chat_lookup), 5)
@@ -4016,6 +4084,7 @@ class Call:
                 self.chat = ""
             self.trace("chat.resolved", chat=self.chat)
         anchor = self.chat or await self.anchor_chat()
+        self.trace("delegation.stage", did=did, stage="chat_lookup", s=round(time.monotonic() - began, 3))
         if anchor:
             if self.__dict__.get("call_note_chat") != anchor:
                 self.call_note = call_brief.written(anchor)
@@ -4024,6 +4093,7 @@ class Call:
             async with self.chat_slots.slot(did, self.queued_notice(did)):
                 self.waiting_requests.pop(did, None)
                 self.dequeued(did)
+                self.trace("delegation.stage", did=did, stage="dashboard_admitted", s=round(time.monotonic() - began, 3))
                 try:
                     return await self.ask_chat_slot(did, request, anchor)
                 except (OSError, aiohttp.ClientError, chat_continuity.NotStarted) as exc:
@@ -4037,6 +4107,7 @@ class Call:
         async with self.host_slots.slot(did, self.queued_notice(did)):
             self.waiting_requests.pop(did, None)
             self.dequeued(did)
+            self.trace("delegation.stage", did=did, stage="host_admitted", s=round(time.monotonic() - began, 3))
             context = self.host_context(did)
             preflight = await turn_preflight.read(request, self.profile)
             if preflight:

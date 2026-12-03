@@ -199,7 +199,7 @@ class GateTests(Fixture):
         for claim in ("Zero lanes are running.", "Every lane has finished.", "Nobody picked up the PC handoff.",
                       "Both hill climbs were stopped by the symlink.", "Five lanes are still running."):
             out, dropped = ls.gate(claim, self.snap())
-            self.assertEqual(out, ls.CANT_CONFIRM, claim)
+            self.assertEqual(out, "", claim)
             self.assertEqual(len(dropped), 1, claim)
 
     def test_a_cited_id_whose_record_disagrees_is_corrected_from_the_record(self):
@@ -215,7 +215,7 @@ class GateTests(Fixture):
 
     def test_an_id_not_read_this_turn_does_not_count(self):
         out, _ = ls.gate("t_12345678 is running.", self.snap())
-        self.assertEqual(out, ls.CANT_CONFIRM)
+        self.assertEqual(out, "")
         out, _ = ls.gate("t_12345678 is running.", self.snap(), extra_ids={"t_12345678"})
         self.assertEqual(out, "t_12345678 is running.")
 

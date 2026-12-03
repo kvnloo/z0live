@@ -412,7 +412,9 @@ class Replay:
         url = await chat.start()
         replay = self
 
-        async def race(http, name, bindings, context, request):
+        async def race(http, name, bindings, context, request, *, choices=None):
+            if choices:  # a recorded lane answer is prose, never a reply key
+                return "", None, None, {}
             did = _did.get()
             s, text = replay.lanes.get(did, {}).get(name, (None, ""))
             if s is None:

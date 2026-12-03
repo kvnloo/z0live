@@ -12,6 +12,7 @@ import asyncio
 import json
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from aiohttp import ClientTimeout
@@ -36,6 +37,53 @@ TIERS = {
     "slow": [{"provider": CLAUDE, "model": "claude-opus-5-5"}, {"provider": CODEX, "model": "gpt-6.2-sol"}],
 }
 DEADLINE = {"fast": 4, "medium": 15, "slow": 45}  # seconds; a tier past its deadline is no answer
+
+
+@dataclass(frozen=True)
+class Role:
+    name: str
+    brief: str
+    needed: re.Pattern | None  # the asks this role serves; None marks the critic, which joins every split ask
+
+
+# One role per lane, so lanes cover different facets of an ask instead of racing one prompt. Order is priority
+# when a tier has fewer lanes than the ask has facets.
+ROLES = (
+    Role("live-state reader", "read the current game scene, mode, sensors, screen or TV from the live observations",
+         re.compile(r"\b(?:screen|TV|dashboard|game|scene|camera|view|mode|tracking|immersive|"
+                    r"full.?screen|app|phone|display)\b", re.I)),
+    Role("diagnoser", "explain why something is failing from the readouts; name what is unknown instead of guessing a cause",
+         re.compile(r"\b(?:why|not working|isn'?t|doesn'?t|don'?t|can'?t|won'?t|broken|stuck|stall\w*|slow|laggy|"
+                    r"lag|bottleneck|wrong|fail\w*|error|mapping|following)\b", re.I)),
+    Role("cards/lanes checker", "read card, lane, worker, approval and work status; never invent an ETA",
+         re.compile(r"\b(?:cards?|lanes?|tasks?|work|ETA|running|status|progress|approv\w*|merge\w*|PRs?|bots?|"
+                    r"workers?|agents?|research|harness|concurrency|t_[0-9a-f]{8})\b", re.I)),
+    Role("history recall", "recall the owner's earlier asks and decisions from the recent turns; they are not current state",
+         re.compile(r"\b(?:earlier|before|previous\w*|remember|last time|you said|I said|asked|history|again|"
+                    r"still|keep|you were|what do they|cut you off)\b", re.I)),
+    Role("critic", "assume the obvious answer may be wrong; keep only what the evidence supports and prefer a deferral "
+         "over a guess", None),
+)
+FACETS, CRITIC = ROLES[:-1], ROLES[-1]
+
+
+def roles_for(request: str) -> list:
+    """The roles an ask needs: one per facet it touches, plus the critic. Empty for a general ask."""
+    roles = [r for r in FACETS if r.needed.search(request or "")]
+    return roles + [CRITIC] if roles else []
+
+
+def plan(request: str, bindings: list) -> list:
+    """Size the lanes to the ask: [(binding, role)], one lane per role from roles_for, up to the tier's own lanes.
+    A general ask keeps every lane racing the plain prompt (role None), because a general answer is fastest as a
+    race. Router lanes are third-party: they never get a role and always stay."""
+    routers = [b for b in bindings if is_router(b)]
+    own = [b for b in bindings if not is_router(b)]
+    roles = roles_for(request)
+    lanes = list(zip(own, roles)) if roles else [(b, None) for b in own]
+    return lanes + [(b, None) for b in routers]
+
+
 FILE = Path(os.environ.get("Z0LIVE_TIERS_FILE", str(Path.home() / ".config/z0live/tiers.json")))
 URL = os.environ.get("Z0LIVE_LANE_URL", "http://127.0.0.1:8646/v1/ask")
 # SKIP anywhere is a skip: "I can't send that right now. SKIP" was spoken whole (slm-v1, 11-19).
@@ -134,6 +182,22 @@ def for_request(cfg: dict, mode: str | None = None) -> dict:
     return {t: bs for t, bs in out.items() if bs}
 
 
+def inventory(cfg):
+    counts = {}
+    for bindings in cfg.values():
+        for binding in bindings:
+            model = binding["model"]
+            counts[model] = counts.get(model, 0) + 1
+    return counts
+
+
+def voice_inventory_text(cfg):
+    counts = inventory(cfg)
+    mix = ", ".join(f"{n} {model}" for model, n in counts.items())
+    return (f"{sum(counts.values())} voice answer lanes attached" + (f": {mix}." if mix else ".")
+            + " Voice lanes race on requests; background TV agent jobs are counted separately.")
+
+
 def live_facts(now: float | None = None, path: Path | None = None) -> str:
     """What is running right now, from the TV conductor's state file: lanes running by model, and the newest finished
     lane answers. 11-27: with only the chat brief, every tier answered SKIP to "how many lanes" and "what's running"."""
@@ -206,13 +270,31 @@ async def ask(http, binding, system, user, timeout):
     return data
 
 
-async def race(http, tier, bindings, context, request):
+async def race(http, tier, bindings, context, request, *, choices=None):
     """First real answer in a tier: (text, model, first_s, errors). Empty text when none came in time."""
-    system = SYSTEM.format(tier=tier) + ("\n\n" + context if context else "")
-    # A router lane goes to third-party free hosts: it gets the request only, never the chat brief, TV or call.
-    bare = SYSTEM.format(tier=tier)
-    jobs = {asyncio.ensure_future(ask(http, b, bare if is_router(b) else system, request, DEADLINE[tier])):
-            b["model"] for b in bindings}
+    head = SYSTEM.format(tier=tier)
+    if choices:
+        head = ("You are a read-only voice lane. Return exactly one key from the options below, or SKIP. "
+                "Prefer a directly relevant sourced answer to a handoff, but never answer a change request "
+                "as if a change happened. Select a handoff only when it addresses the actual request. "
+                "Resolve short follow-ups from the recent turns; past claims are not proof of current state. "
+                "Do not select a game observation for "
+                "a Mac desktop screenshot, change, ETA, or diagnosis it cannot establish.\n" +
+                "\n".join(f"{key}: {reply.text}" for key, reply in choices.items()))
+    jobs, seen = {}, {}
+    for binding, role in plan(request, bindings):
+        model, router = binding["model"], is_router(binding)
+        if router:
+            # A router lane goes to third-party free hosts: it gets the request only, never the brief, TV or call.
+            prompt = SYSTEM.format(tier=tier)
+        else:
+            prompt = head + (f"\nYour lane's role: {role.name}. {role.brief}. If your role has nothing to add, "
+                             "reply SKIP." if role else "") + ("\n\n" + context if context else "")
+        label = f"{model} ({role.name})" if role else model
+        seen[label] = seen.get(label, 0) + 1
+        label += f"#{seen[label]}" if seen[label] > 1 else ""
+        jobs[asyncio.create_task(ask(http, binding, prompt, request, DEADLINE[tier]))] = (model, label, router)
+
     errors, pending = {}, set(jobs)
     try:
         while pending:
@@ -220,15 +302,20 @@ async def race(http, tier, bindings, context, request):
             if not done:
                 break
             for job in done:
+                model, label, router = jobs[job]
                 try:
                     out = job.result()
                 except Exception as exc:  # noqa: BLE001
-                    errors[jobs[job]] = str(exc)[:160]
+                    errors[label] = str(exc)[:160]
                     continue
-                if (out["text"] and len(out["text"]) <= MAX_SPOKEN
-                        and not SKIP.search(out["text"]) and not HANDOFF.search(out["text"])):
-                    return out["text"], jobs[job], out["first_s"], errors
-                errors[jobs[job]] = "SKIP" if out["text"] else "empty"
+                text = out["text"]
+                if (text and len(text) <= MAX_SPOKEN
+                        and not SKIP.search(text) and not HANDOFF.search(text)):
+                    if choices and (router or text.strip().lower() not in choices):
+                        errors[label] = "not a reply key"
+                        continue
+                    return text, model, out["first_s"], errors
+                errors[label] = "SKIP" if text else "empty"
     finally:
         for job in pending:
             job.cancel()

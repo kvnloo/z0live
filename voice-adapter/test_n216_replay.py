@@ -120,7 +120,7 @@ class Replay(unittest.IsolatedAsyncioTestCase):
         call, sent = self.call_at(at, lanes)
         try:
             if path == "T":
-                async def race(http, name, bindings, context, req):
+                async def race(http, name, bindings, context, req, *, choices=None):
                     return claim, "gpt-6.1-terra", 0.4, []
                 with mock.patch.object(live.tiers, "load", return_value={"fast": [{"provider": "x", "model": "y"}]}), \
                         mock.patch.object(live.tiers, "race", side_effect=race):
@@ -161,7 +161,7 @@ class Replay(unittest.IsolatedAsyncioTestCase):
             with self.subTest(row=row, path=path):
                 self.assertNotIn(claim, said, "the false words were spoken as they were")
                 corrected = path == "V" and "correction:" in said
-                refused = ls.CANT_CONFIRM in said or (path in ("T", "C") and not said.strip())
+                refused = ls.UNVERIFIED_ANSWER in said or (path in ("T", "C") and not said.strip())
                 self.assertTrue(corrected or refused, (row, said))
                 if status:  # the status question itself, answered from the records of that minute
                     self.assertIn("As of", status)
@@ -185,7 +185,7 @@ class Replay(unittest.IsolatedAsyncioTestCase):
         said, _ = await self.run_path("B", 160, AT_412, "The past-week sweep t_9a54606c is running.",
                                       "say more about that")
         self.assertIn("The past-week sweep card is running.", said)
-        self.assertNotIn(ls.CANT_CONFIRM, said)
+        self.assertNotIn(ls.UNVERIFIED_ANSWER, said)
         said, _ = await self.run_path("B", 160, AT_412, "It is 72 degrees outside.", "what's the weather")
         self.assertIn("It is 72 degrees outside.", said)
 
@@ -218,7 +218,7 @@ class Replay(unittest.IsolatedAsyncioTestCase):
     async def test_completion_worded_as_doing_a_round_still_needs_proof(self):
         said, _ = await self.run_path("B", 412, AT_412, "The orchard monitor did its second round at 11:20 PM.",
                                       "say more about that")
-        self.assertIn(ls.CANT_CONFIRM, said)
+        self.assertIn(ls.UNVERIFIED_ANSWER, said)
         self.assertNotIn("11:20", said)
 
     async def test_earlier_cards_obey_corrections_and_the_proof_gate(self):

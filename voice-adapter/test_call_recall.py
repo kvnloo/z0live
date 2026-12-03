@@ -79,7 +79,7 @@ class CallPathTests(unittest.IsolatedAsyncioTestCase):
     async def lanes(self, call, lookup):
         seen = {}
 
-        async def race(http, tier, bindings, context, request):
+        async def race(http, tier, bindings, context, request, *, choices=None):
             seen[tier] = context
             return "", None, None, {}
         cfg = {"fast": [{"model": "f"}], "medium": [{"model": "m"}], "slow": [{"model": "s"}]}
