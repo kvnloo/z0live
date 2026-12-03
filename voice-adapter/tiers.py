@@ -16,9 +16,14 @@ from pathlib import Path
 
 from aiohttp import ClientTimeout
 
-import brief_compress
-import owner
-import lane_layout
+if __package__:
+    from . import brief_compress, lane_layout, owner
+else:
+    import brief_compress
+    import lane_layout
+    import owner
+
+LIVE_LANE_ABI = 1
 
 CLAUDE = "claude-subscription-directsdk-experimental"
 CODEX = "openai-codex"

@@ -50,6 +50,8 @@ import turn_preflight  # noqa: E402
 import grok_leg  # noqa: E402 - sibling module (Grok Voice as the voice model)
 import local_leg  # noqa: E402 - sibling module (the opt-in local voice engine)
 import tiers  # noqa: E402 - sibling module (fast/medium/slow model lanes)
+from lane_release import LaneRelease, LaneReleases  # noqa: E402
+from voice_slots import Slots  # noqa: E402
 import lane_cards  # noqa: E402 - sibling module (the TV conductor's lane cards, spoken on their call)
 import lane_layout  # noqa: E402 - sibling module (the lanes attached to the conversation)
 import ledger as request_ledger  # noqa: E402 - sibling module (the request ledger: asks, promises, proof, results)
@@ -3508,26 +3510,35 @@ class Call:
 
     async def tier_lanes(self, did, request):
         """Offer fast speech once, then have the existing slower lanes check its central fact."""
-        began, mode = time.monotonic(), tiers.conductor_mode()
-        cfg = tiers.for_request(tiers.load(), mode)  # turbo adds the semantic-router fast lane; normal drops it
+        began = time.monotonic()
+        releases = getattr(self.manager, "lane_releases", None)
+        chosen = await releases.active() if releases else LaneRelease(RELEASE, tiers)
+        lanes = chosen.tiers
+        previous = self.__dict__.get("lane_release_sha", RELEASE)
+        if previous != chosen.sha:
+            self.lane_release_sha = chosen.sha
+            self.trace("lanes.release_changed", did=did, previous_sha=previous, release_sha=chosen.sha)
+        mode = lanes.conductor_mode()
+        cfg = lanes.for_request(lanes.load(), mode)
+
         if mode != "normal":
             self.trace("lanes.mode", did=did, mode=mode, fast=[b["model"] for b in cfg.get("fast", [])])
 
         live = "\n\n".join(x for x in (Call.environment_text(self), live_picture()) if x)  # in the user turn: SYSTEM stays
-        context = tiers.snapshot(self.context_text, list(self.protocol.exchanges), live=live,
-                                 ledger=self.ledger_brief(did, 2500, proof_rule=False))
+        context = lanes.snapshot(self.context_text, list(self.protocol.exchanges), live=live,
+                                  ledger=self.ledger_brief(did, 2500, proof_rule=False))
 
         def current():
             return (not self.closed and getattr(self, "latest_did", did) == did
                     and did not in self.__dict__.get("hermes_done", ()))
 
         async def one(name, extra=""):
-            text, model, first_s, errors = await tiers.race(self.manager.http, name, cfg[name], context + extra, request)
+            text, model, first_s, errors = await lanes.race(self.manager.http, name, cfg[name], context + extra, request)
             self.trace("lanes.tier", did=did, tier=name, model=model, first_s=first_s, text=text[:500], errors=errors,
-                       s=round(time.monotonic() - began, 3))
+                       release_sha=chosen.sha, s=round(time.monotonic() - began, 3))
             return name, text
 
-        slow = [name for name in tiers.DEADLINE if name != "fast" and cfg.get(name)]
+        slow = [name for name in lanes.DEADLINE if name != "fast" and cfg.get(name)]
         if slow:
             self.recall_start(did, request)
         _, text = await one("fast") if cfg.get("fast") else ("fast", "")
@@ -4657,8 +4668,9 @@ async def after_call(http, token, profile, sid, text):
 
 
 class Manager:
-    def __init__(self, http):
+    def __init__(self, http, lane_slots=None):
         self.http = http
+        self.lane_releases = LaneReleases(LaneRelease(RELEASE, tiers), lane_slots) if lane_slots else None
         self.calls = {}
         self.recent = deque(maxlen=10)
         self.draining = False
@@ -4827,7 +4839,7 @@ async def diagnostics(request):
 async def resources(app):
     async with ClientSession() as http:
         app["http"] = http
-        app["manager"] = Manager(http)
+        app["manager"] = Manager(http, app.get(LANE_SLOTS))
         yield
         await app["manager"].close()
 
@@ -4849,10 +4861,18 @@ async def version(request):
     return web.json_response({"release": RELEASE, "rev": ADAPTER_REV, "pid": os.getpid()})
 
 
-def make_app():
+LANE_SLOTS = web.AppKey("lane_slots", Slots)
+
+
+def make_app(lane_slots=None):
     from live_progress import PATH, progress
 
     app = web.Application(client_max_size=512 * 1024)
+    root = Path(__file__).resolve().parents[1]
+    if lane_slots is None and root.parent.name == "releases":
+        lane_slots = Slots(root.parent.parent / "voice-slots")
+    if lane_slots is not None:
+        app[LANE_SLOTS] = lane_slots
     app.cleanup_ctx.append(resources)
     app.router.add_post(PATH, progress)
     app.router.add_post(passthru.PATH, passthru.control)

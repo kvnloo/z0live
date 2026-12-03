@@ -134,11 +134,19 @@ From `voice-adapter/` in a prepared checkout, run:
 Z0LIVE_DESKTOP=$PWD/../desktop env -u PYTHONPATH .venv/bin/python -m unittest -v test_openai_login test_rolling_restart
 ```
 
-The tests run the deployer, proxy, and both adapters on temporary loopback ports. They verify that a missing login keeps the old slot active, and that a successful cutover keeps the first synthetic WebRTC call connected while sending new calls to the new slot. They do not exercise launchd, real credentials, or hosted model readiness.
+The tests run the deployer, proxy, and both adapters on temporary loopback ports. They check that a missing login keeps the old slot active. A successful cutover sends new calls to the new slot and updates the lane prompt in the first call. The first call's ledger and recent turns remain available, and gaps between received audio frames stay under 300 ms. These tests do not exercise launchd, real credentials, or hosted model readiness.
 
-### Level 2 design: keep media stable and reload the brain
+### Adopt model lane changes in an open call
 
-Level 1 keeps the old release running for existing calls. Level 2 would let an open call adopt new conversation logic without renegotiating WebRTC.
+On the next tier-lane request, a call on an older slot loads the compatible `tiers.py` from the active read-only release. The lane layout, prompt, brief formatting, and model race use the selected release for that whole request. In-flight requests keep their original lane code. WebRTC, the ledger, the call history, and Hermes delegation stay in the original adapter process. Incompatible or unavailable releases leave the existing lanes in place.
+
+Both releases must support `LIVE_LANE_ABI = 1`. A call opened before handoff support shipped cannot adopt this first release. Releases that change the adapter itself, the separate lane server, or the legacy instant/Fable/relay lanes still require their normal rollout. Use relative imports for new release-local dependencies in `tiers.py`, with a top-level import for standalone use.
+
+Studio promotion waits until calls are idle. A real mid-call test needs a rollout path approved for that test. Open a call on a handoff-capable release and make one request that reaches the tiers. After the compatible release takes over, make another tier-lane request on the same call. Check that the trace contains `lanes.release_changed` with the expected `previous_sha` and `release_sha`, followed by `lanes.tier` for the same request ID and new release. The media adapter stays on its original release.
+
+### Future design: replace the full conversation worker
+
+The lane handoff does not replace conversation policy or delegation. A full worker swap would let an open call adopt those changes without renegotiating WebRTC.
 
 - A long-lived media holder owns the phone and provider transports, data channels, audio routing, and call lifecycle. It keeps a bounded local event buffer and remains responsible for mute and hangup while a worker changes. Restarting this holder still ends its calls.
 - A reloadable brain worker owns conversation policy, lane dispatch, and delegation. The holder and worker exchange versioned messages over a private Unix socket. Tag messages with call and turn IDs, sequence numbers, and a worker generation. Keep private chat and Telegram data local, and replay only the state the new worker needs.
