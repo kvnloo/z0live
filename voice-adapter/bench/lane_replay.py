@@ -80,7 +80,7 @@ def live_at(events, wall):
     by_model = collections.Counter(s.get("model") or "?" for s in running)
     done = sorted((k for k in end if k in start and end[k].get("ev") == "lane.done" and lane_summary(k)),
                   key=lambda k: end[k]["t"], reverse=True)[:6]
-    out = [f"Lanes running now: {len(running)}" + (" (" + ", ".join(f"{n} {m}" for m, n in by_model.items()) + ")"
+    out = [f"TV conductor jobs running now (not voice lanes): {len(running)}" + (" (" + ", ".join(f"{n} {m}" for m, n in by_model.items()) + ")"
                                                    if by_model else "")]
     for s in running[:6]:
         out.append(f"- running: {s.get('title', '')} ({s.get('model', '')}, {int(wall - s['t'])} s)")
@@ -232,8 +232,12 @@ async def run_arm(http, mod, cfg, case):
             "t": out[spoken]["s"] if spoken else None}
 
 
+def load_cases(path=HERE / "lane-replay-synthetic.json"):
+    return json.loads(Path(path).read_text())
+
+
 async def run(args):
-    cases = json.loads(Path(args.cases).read_text())
+    cases = load_cases(args.cases)
     if args.ids:
         keep = set(args.ids.split(","))
         cases = [c for c in cases if c["id"] in keep]

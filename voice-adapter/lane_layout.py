@@ -6,8 +6,8 @@
      "voice": {"fast": {"terra": 2}, "medium": {"sonnet": 1, "sol": 1}, "slow": {"opus": 1, "sol": 1}},
      "research": {"haiku": 3, "sonnet": 2, "sol": 10, "opus": 2, "sr": 0, "fable": 0}}
 
-"voice" (answer) lanes race on every spoken request (tiers.load renders them as {tier: [binding, ...]}). "research" counts are
-the conductor's worker pool for the one-shot TV lanes; a bare "add 3 sol lanes" changes those. No file means no change: tiers.load falls back to tiers.json
+"voice" (answer) lanes race on every spoken request (tiers.load renders them as {tier: [binding, ...]}). "research" counts
+feed the TV worker pool and the call's advisory workers. A bare "add 3 sol lanes" changes those. With no saved file, tiers.load falls back to tiers.json
 and the conductor to its own pool, so the first write seeds from what runs now.
 
 Codex families (sol, astra, terra, luna) always run the newest listed version (latest_codex). Writes are validated
@@ -32,7 +32,7 @@ TIERS_FILE = Path(os.environ.get("Z0LIVE_TIERS_FILE", str(Path.home() / ".config
 POOL_FILE = Path.home() / ".config/z0live/lane-pool.json"
 CLAUDE = "claude-subscription-directsdk-experimental"
 CODEX = "openai-codex"
-SR_URL = os.environ.get("Z0LIVE_SR_URL", "http://100.78.215.21:30899/v1")
+SR_URL = os.environ.get("Z0LIVE_SR_URL", "").strip().rstrip("/")
 VOICE_TIERS = ("fast", "medium", "slow")
 CODEX_MODELS = Path(os.environ.get("Z0LIVE_CODEX_MODELS", str(Path.home() / ".codex/models_cache.json")))
 # Newest per family on 11-27 (used when the catalog cannot be read): 6.2 has only sol/astra, terra is newest at 6.1,
@@ -234,6 +234,14 @@ def tiers(layout: dict) -> dict:
             for tier, models in layout["voice"].items() if models}
 
 
+def call_workers(layout: dict) -> list[dict]:
+    """Fan out private call requests only to Claude worker bindings."""
+    workers = [(binding, count) for name, count in layout["research"].items()
+               if (binding := MODELS[name]["binding"]) and binding["provider"] == CLAUDE]
+    return [binding for i in range(max((n for _, n in workers), default=0))
+            for binding, count in workers if i < count]
+
+
 @contextlib.contextmanager
 def _locked(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -424,7 +432,8 @@ def describe(layout: dict) -> str:
                       if layout["voice"].get(tier))
     total = sum(sum(m.values()) for m in layout["voice"].values())
     workers = sum(layout["research"].values())
-    return f"Answer lanes on the call: {total} ({voice}). Worker lanes: {workers} ({_count_words(layout['research'])})."
+    return (f"Answer lanes attached: {total} (racing on every ask sent to Hermes for an answer). "
+            f"Answer roster: {voice}. TV worker slots configured: {workers} ({_count_words(layout['research'])}).")
 
 
 WORDS = ("no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",

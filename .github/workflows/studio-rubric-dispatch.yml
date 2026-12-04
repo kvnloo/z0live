@@ -1,0 +1,34 @@
+name: Studio rubric refresh dispatch
+# Owner rule: the Studio rubric refreshes on every main merge, event-driven, no timer (t_332bf9bc / t_297df9f2).
+# This public repo gets no self-hosted runner. This GitHub-hosted job asks the private kvnloo/home workflow
+# z0live-rubric-refresh.yml to run on the Studio runner. That job runs deploy/macos/release.sh --rubric-only
+# (canonical origin/main, read-only export, no voice slots) and writes a receipt.
+# Secret STUDIO_RUBRIC_DISPATCH: fine-grained token, repository kvnloo/home only, permission Actions: read and write.
+# Push to main only, so pull requests and forks never see the secret. Without the secret, the job warns and exits 0.
+# It also asks home's z0live-voice-promote.yml to promote the same commit: release.sh's latency gate (staging), the
+# rolling slot switch (prod) and its post-roll watcher (rollback), after no call is live (home ADR 4 §2).
+# Undo: delete this file and the secret.
+on:
+  push:
+    branches: [main]
+permissions: {}
+concurrency:
+  group: studio-rubric-dispatch
+  cancel-in-progress: false
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.STUDIO_RUBRIC_DISPATCH }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::STUDIO_RUBRIC_DISPATCH is not set; Studio rubric was not refreshed for $SHA"
+            exit 0
+          fi
+          gh workflow run z0live-rubric-refresh.yml -R kvnloo/home --ref main -f sha="$SHA"
+          echo "dispatched Studio rubric refresh for $SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+          gh workflow run z0live-voice-promote.yml -R kvnloo/home --ref main -f sha="$SHA"
+          echo "dispatched voice promote (staging gate -> prod -> watched rollback) for $SHA" | tee -a "$GITHUB_STEP_SUMMARY"

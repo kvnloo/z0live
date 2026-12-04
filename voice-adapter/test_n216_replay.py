@@ -120,7 +120,7 @@ class Replay(unittest.IsolatedAsyncioTestCase):
         call, sent = self.call_at(at, lanes)
         try:
             if path == "T":
-                async def race(http, name, bindings, context, req):
+                async def race(http, name, bindings, context, req, *, choices=None):
                     return claim, "gpt-6.1-terra", 0.4, []
                 with mock.patch.object(live.tiers, "load", return_value={"fast": [{"provider": "x", "model": "y"}]}), \
                         mock.patch.object(live.tiers, "race", side_effect=race):
@@ -161,7 +161,7 @@ class Replay(unittest.IsolatedAsyncioTestCase):
             with self.subTest(row=row, path=path):
                 self.assertNotIn(claim, said, "the false words were spoken as they were")
                 corrected = path == "V" and "correction:" in said
-                refused = ls.CANT_CONFIRM in said or (path in ("T", "C") and not said.strip())
+                refused = ls.UNVERIFIED_ANSWER in said or (path in ("T", "C") and not said.strip())
                 self.assertTrue(corrected or refused, (row, said))
                 if status:  # the status question itself, answered from the records of that minute
                     self.assertIn("As of", status)
@@ -174,17 +174,18 @@ class Replay(unittest.IsolatedAsyncioTestCase):
         _, status = await self.run_path("T", 412, AT_412, "Zero lanes are running.",
                                         "how many lanes are running right now?")
         self.assertIn("As of 23:49:19:", status)
-        self.assertIn("2 TV lanes running (2 gpt-6.2-sol)", status)
-        self.assertIn("3 kanban cards running (t_9a54606c, t_47402876, t_af0dc821)", status)
+        self.assertIn("Background TV agent jobs running: 2 (2 gpt-6.2-sol)", status)
+        self.assertIn("3 kanban cards running.", status)  # the ids stay in the records, not in the voice's words
+        self.assertNotIn("t_9a54606c", status)
         _, status = await self.run_path("T", 23, AT_412, "x running.", "are the hill climbs still running?")
-        self.assertIn("z0live TV dashboard hill climb (328934019fc6): every 120m, last ran 22:09, ok, next 00:09", status)
-        self.assertIn("z0live-intel-climb (bb9f40de45bc): every 60m, last ran 23:23, ok, next 00:23", status)
+        self.assertIn("z0live TV dashboard hill climb: every 120m, last ran 22:09, ok, next 00:09", status)
+        self.assertIn("z0live-intel-climb: every 60m, last ran 23:23, ok, next 00:23", status)
 
     async def test_true_claims_that_cite_a_record_still_pass(self):
         said, _ = await self.run_path("B", 160, AT_412, "The past-week sweep t_9a54606c is running.",
                                       "say more about that")
-        self.assertIn("The past-week sweep t_9a54606c is running.", said)
-        self.assertNotIn(ls.CANT_CONFIRM, said)
+        self.assertIn("The past-week sweep card is running.", said)
+        self.assertNotIn(ls.UNVERIFIED_ANSWER, said)
         said, _ = await self.run_path("B", 160, AT_412, "It is 72 degrees outside.", "what's the weather")
         self.assertIn("It is 72 degrees outside.", said)
 
@@ -201,7 +202,8 @@ class Replay(unittest.IsolatedAsyncioTestCase):
                 if self.spoken(sent):
                     break
             answer = self.spoken(sent)
-            self.assertIn("As of 23:49:19: 2 TV lanes running (2 gpt-6.2-sol).", answer)
+            self.assertIn("As of 23:49:19: Answer lanes attached:", answer)
+            self.assertIn("Background TV agent jobs running: 2 (2 gpt-6.2-sol).", answer)
             with mock.patch.object(live, "run_hermes", side_effect=AssertionError("answered already")):
                 await call.host_delegate("d1", "How many lanes are running right now?")  # a late delegation: once
             self.assertEqual(self.spoken(sent).count("As of"), 1)
@@ -209,14 +211,14 @@ class Replay(unittest.IsolatedAsyncioTestCase):
             voice = {"type": "turn.done", "turn": {"id": "a1", "role": "assistant", "start_ms": 2000, "end_ms": 5000,
                                                    "transcript": " Three lanes are active right now."}}
             call.message(json.dumps(voice), True)
-            self.assertIn("correction: As of 23:49:19: 2 TV lanes running", self.spoken(sent))
+            self.assertIn("correction: As of 23:49:19: Answer lanes attached:", self.spoken(sent))
         finally:
             await call.close("test")
 
     async def test_completion_worded_as_doing_a_round_still_needs_proof(self):
         said, _ = await self.run_path("B", 412, AT_412, "The orchard monitor did its second round at 11:20 PM.",
                                       "say more about that")
-        self.assertIn(ls.CANT_CONFIRM, said)
+        self.assertIn(ls.UNVERIFIED_ANSWER, said)
         self.assertNotIn("11:20", said)
 
     async def test_earlier_cards_obey_corrections_and_the_proof_gate(self):
@@ -251,7 +253,7 @@ class Replay(unittest.IsolatedAsyncioTestCase):
     async def test_a_named_card_contradicted_by_the_board_is_corrected(self):
         said, _ = await self.run_path("B", 992, AT_412, "t_47402876 hasn't started; no one picked it up.",
                                       "say more about that")
-        self.assertIn("t_47402876 is running as of 23:58:59.", said)
+        self.assertIn("The card is running as of 23:58:59.", said)
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ class LiveAtTests(unittest.TestCase):
               {"t": 500, "ev": "lane.done", "lane": "a-1"}]
         with patch.object(L, "lane_summary", lambda k: "Drive is fine." if k == "a-2" else ""):
             out = L.live_at(ev, 210)
-        self.assertIn("Lanes running now: 1 (1 sol 6.2)", out)
+        self.assertIn("TV conductor jobs running now (not voice lanes): 1 (1 sol 6.2)", out)
         self.assertIn("- running: Scan logs (sol 6.2, 110 s)", out)
         self.assertIn("- finished 1 min ago, Check drive: Drive is fine.", out)
 

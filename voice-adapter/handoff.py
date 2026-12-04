@@ -18,7 +18,7 @@ Z0LIVE_START = ["am", "start", "-a", "z0live.action.START",
                 "-n", "app.zer0.z0live/app.lawnchair.zer0.voice.z0live.Z0LiveCommandActivity"]
 PHONE_CLOSES = ("client_closed", "transport_closed")
 PATH = Path(os.environ.get("Z0LIVE_HANDOFF_FILE",
-                           "/mnt/zer0models/workspace/zer0/data/z0live/handoff.json"))
+                           str(Path.home() / ".local/share/z0live/handoff.json")))
 
 
 def mode() -> str:

@@ -28,6 +28,7 @@ import av
 from aiortc import MediaStreamTrack
 from call_trace import context_sent
 import owner
+from speech_scrub import scrub_speech
 
 LOG = logging.getLogger("hermes.mobile.grok")
 URL = os.environ.get("GROK_VOICE_URL", "wss://api.x.ai/v1/realtime?model=grok-voice-latest")
@@ -39,8 +40,20 @@ TOOL = {"type": "function", "name": "ask_hermes",
         "description": owner.fill("Hand real work to Hermes, the owner's agent: anything about his data, files, sessions, phone "
                        "or screen, or anything you can't answer from the conversation. Say a few words first."),
         "parameters": {"type": "object", "properties": {"request": {"type": "string"}}, "required": ["request"]}}
+# Uplink appends: one input_audio_buffer.append per received phone packet (20 ms) instead of a 100 ms batch,
+# which added 40 ms mean / 80 ms worst dwell before Grok heard the audio (transport_bench F1/F4b). While the
+# websocket's transport still holds unsent bytes, frames coalesce up to BATCH_BYTES so a slow link sends fewer,
+# larger appends. GROK_APPEND_PER_PACKET=0 restores fixed 100 ms batching.
+APPEND_PER_PACKET = os.environ.get("GROK_APPEND_PER_PACKET", "1") != "0"
+BATCH_BYTES = RATE_IN // 10 * 2  # 100 ms of 24 kHz PCM16
 TIMED = {"input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped", "input_audio_buffer.committed",
          "response.created", "response.done"}
+
+
+def model_id(url: str | None = None) -> str | None:
+    """The model id a Grok socket connects with (the `model` query of its realtime URL), None when it names none."""
+    from urllib.parse import parse_qs, urlparse
+    return (parse_qs(urlparse(url or URL).query).get("model") or [None])[0]
 
 
 def mint_secret() -> str:
@@ -109,15 +122,42 @@ class GrokLeg:
         """Hand a subscription-dialect event to the Call as if the provider sent it."""
         self.call.message(json.dumps(event), True)
 
+    url = URL
+
+    async def headers(self) -> dict:
+        return {"Authorization": f"Bearer {await asyncio.to_thread(mint_secret)}"}
+
+    def session(self) -> dict:
+        return {"voice": VOICE, "instructions": self.persona, "turn_detection": {"type": "server_vad"},
+                "tools": [TOOL], "audio": {"input": {"format": {"type": "audio/pcm", "rate": RATE_IN}},
+                                           "output": {"format": {"type": "audio/pcm", "rate": RATE_IN}}}}
+
     async def start(self):
-        secret = await asyncio.to_thread(mint_secret)
-        self.ws = await self.call.manager.http.ws_connect(URL, headers={"Authorization": f"Bearer {secret}"},
+        self.ws = await self.call.manager.http.ws_connect(self.url, headers=await self.headers(),
                                                           max_msg_size=4 * 1024 * 1024, heartbeat=20)
-        await self.raw({"type": "session.update", "session": {
-            "voice": VOICE, "instructions": self.persona, "turn_detection": {"type": "server_vad"}, "tools": [TOOL],
-            "audio": {"input": {"format": {"type": "audio/pcm", "rate": RATE_IN}},
-                      "output": {"format": {"type": "audio/pcm", "rate": RATE_IN}}}}})
+        await self.raw({"type": "session.update", "session": self.session()})
         self.tasks.append(asyncio.create_task(self.reader()))
+
+    @property
+    def model(self) -> str | None:
+        return model_id()
+
+    @property
+    def voice(self) -> str:
+        return VOICE
+
+    def refresh(self, persona: str) -> bool:
+        """New instructions for the live session (the call's environment changed): one session.update carrying only
+        `instructions`, so the voice, VAD, tool and audio settings from start() stay as they are. False when the
+        socket is not up yet (start() then sends the new persona) or nothing changed."""
+        if persona == self.persona:
+            return False
+        self.persona = persona
+        if self.ws is None or self.ws.closed:
+            return False
+        self.tasks.append(asyncio.create_task(self.raw({"type": "session.update",
+                                                        "session": {"instructions": persona}})))
+        return True
 
     def attach(self, track):
         """The phone's microphone track: resample and stream to Grok."""
@@ -139,11 +179,18 @@ class GrokLeg:
                     continue
                 for out in resampler.resample(frame):
                     buf += bytes(out.planes[0])[: out.samples * 2]
-                if len(buf) >= RATE_IN // 10 * 2 and self.ready:  # ~100 ms per append
+                if self.ready and buf and (len(buf) >= BATCH_BYTES or APPEND_PER_PACKET and not self.send_backlog()):
                     await self.raw({"type": "input_audio_buffer.append", "audio": base64.b64encode(bytes(buf)).decode()})
                     buf.clear()
         except Exception as exc:  # noqa: BLE001 - track ended or socket closed; the call closes separately
             LOG.info("grok input ended: %s", type(exc).__name__)
+
+    def send_backlog(self) -> int:
+        """Bytes written to the provider socket but not yet sent by the kernel (0 when unknown)."""
+        try:
+            return self.ws._writer.transport.get_write_buffer_size()
+        except Exception:  # noqa: BLE001 - no socket yet, closed, or another aiohttp layout
+            return 0
 
     async def reader(self):
         try:
@@ -217,7 +264,8 @@ class GrokLeg:
             turn_id=turn_id, did=did)
 
     async def answer(self, did: str, turn_id=0):
-        text = "".join(self.pending.pop(did, [])).replace('"Agent Final Message":\n\n', "", 1)
+        # What Grok reads out (a tool result, or a "say this aloud" update) carries no internal id; call_id does.
+        text = scrub_speech("".join(self.pending.pop(did, [])).replace('"Agent Final Message":\n\n', "", 1))
         if did and did not in self.answered:
             self.answered.add(did)
             await self.raw({"type": "conversation.item.create", "item": {

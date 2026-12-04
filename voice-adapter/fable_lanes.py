@@ -10,6 +10,7 @@ import argparse, json, os, re, subprocess, sys, threading, time
 from pathlib import Path
 
 import owner
+from claude_env import child_env
 
 # Host-portable roots: this file lives in <z0live>/voice-adapter; the home repo sits beside the other repos.
 Z0LIVE = os.environ.get('Z0LIVE_REPO', str(Path(__file__).resolve().parents[1]))
@@ -20,7 +21,7 @@ ANGLES = {
     'service': 'Service health: `systemctl --user status z0live.service`, ports 8791 (broker) and 8644 (Hermes API) with `ss -ltnp`, recent errors in `journalctl --user -u z0live.service -n 200 --no-pager`.',
     'session': f'The live call: read-only sqlite on the broker db under $Z0LIVE_DATA (see {Z0LIVE}/desktop and `systemctl --user cat z0live.service` for the data dir). Active sessions, last events, wedged/degenerate calls, inbox items stuck.',
     'transport': f'Voice transport and model lanes: {Z0LIVE}/docs (LIVE-BIDI.md, VOICE-TOOLS.md, API.md), service.env bindings (Z0LIVE_DELEGATE_MODEL etc.), bidi vs realtime errors in the journal.',
-    'relay': f'Relay/delegation into Hermes: {Z0LIVE}/docs/RELAY.md, relay.main_session target, ~/.hermes/profiles/clean/logs/errors.log lines for session.resume / gateway_refused / admission_conflict in the last hour.',
+    'relay': f'Relay/delegation into Hermes: {Z0LIVE}/docs/RELAY.md, relay.main_session target, $HERMES_HOME/logs/errors.log lines for session.resume / gateway_refused / admission_conflict in the last hour.',
     'history': f'What changed recently: `git -C {Z0LIVE} log --oneline -15` and current HEAD/branch, plus known open issues `gh issue list -R kvnloo/z0live --limit 15`. Match the symptom to a known bug.',
 }
 Z0LIVE_ANGLES = dict(ANGLES)
@@ -33,13 +34,13 @@ GENERAL = {
                 "where ended_at is null and last_activity_at > strftime('%s','now')-3*3600 "
                 'order by last_activity_at desc limit 15"`; then the latest user message of the top few '
                 '(messages where session_id=ID and role=\'user\' order by timestamp desc limit 1). Report title, age, status.',
-    'github': 'GitHub, as kvnloo: `gh search prs --author kvnloo --sort updated --limit 30` (add --merged/--state), '
+    'github': 'GitHub, as the signed-in gh user: `gh search prs --author @me --sort updated --limit 30` (add --merged/--state), '
               '`gh pr view URL --comments`, `gh api repos/OWNER/REPO/pulls/N/reviews`, `gh api` for who merged/reviewed.',
     'history': 'The owner\'s past agent sessions: read-only `sqlite3 -readonly` on each ~/.hermes/profiles/*/state.db '
                '(messages_fts MATCH keywords; messages has session_id, role, content, timestamp). Newest first. '
                "Add `and coalesce(m.content,'') != ''`: empty-content rows are earlier agents' search calls, not history.",
     'files': f'Local notes and repos: {HOME_REPO}/map/INDEX.md names every repo; Grep/Read the matching ones '
-             'and /mnt/zer0models/workspace/zer0/data/operations for receipts and ledgers.',
+             'and the z0live data dir ($Z0LIVE_DATA) for receipts and ledgers.',
     'answer': 'Answer directly from what you know plus at most one quick read; say what you would need to check.',
     'web': 'Public web: WebSearch/WebFetch for upstream projects, docs or people mentioned.',
 }
@@ -85,12 +86,11 @@ def prompt(q, angle, fable=True):
 
 def run(name, q, out, timeout, done, fable=True):
     t0 = time.time()
-    env = {**os.environ, 'CLAUDE_CONFIG_DIR': os.path.expanduser('~/.claude-sub2'), 'FAST_LANE_CHILD': '1'}
     cmd = ['claude', '-p', '--model', MODEL, *(['--advisor', 'fable'] if fable else []), '--output-format', 'json',
            '--allowedTools', *TOOLS]
     try:
         p = subprocess.run(cmd, input=prompt(q, ANGLES[name], fable), capture_output=True, text=True, timeout=timeout,
-                           env=env, cwd=CWD)
+                           env=child_env(), cwd=CWD)
         d = json.loads(p.stdout or '{}')
         rec = {'lane': name, 'secs': round(time.time() - t0, 1), 'answer': (d.get('result') or p.stderr[-400:]).strip(),
                'advisor': 'claude-fable-5-2' in (d.get('modelUsage') or {}), 'session_id': d.get('session_id')}

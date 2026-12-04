@@ -40,7 +40,7 @@ class Phone(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "handoff.json"
             ex = [("user", f"q{i}") for i in range(12)]
-            handoff.record("chat1", "clean", ex, "call1", path)
+            handoff.record("chat1", "main", ex, "call1", path)
             data = json.loads(path.read_text())
             self.assertEqual(data["chat"], "chat1")
             self.assertEqual(len(data["exchanges"]), 8)

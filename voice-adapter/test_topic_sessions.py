@@ -37,7 +37,7 @@ class ClassifyTests(unittest.TestCase):
             "Optimize voice call setup with advisor lanes": "z0live",
             "the lanes need to start utilizing the semantic router endpoints and evals better": "tokens",
             "Recreate the launch video in fframes": "meetings",
-            "What crashed groot": "groot",
+            "What crashed the GPU workstation": "gpu-workstation",
             "is delegate_task working again": "hermes",
         }
         for text, want in cases.items():
@@ -361,6 +361,30 @@ class CallTopicTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(live.chat_continuity, 'ask_background', background), \
                 patch.object(live.chat_continuity, 'chat_memory', return_value=""):
             self.assertEqual(await call.ask_chat_slot("d1", "grok link", "anchor1"), "background answer")
+
+    async def test_a_finding_written_before_a_tool_call_is_spoken_while_the_turn_still_runs(self):
+        # Real calls 11-30: Opus took 5 steps x 5.8 s and wrote FINDING only in its final answer, so the first
+        # useful word came at delegation.done (p50 50 s). The turn now says its first verified fact as text before
+        # its next tool call; the gateway streams it, then a None delta at the tool boundary.
+        call = await self.call()
+        call.latest_did = "d1"
+        heard_mid_turn, prompts = [], []
+
+        async def ask_topic(http, url, token, profile, group, compose, known="", on_submit=None, on_delta=None):
+            prompts.append(compose(True))
+            await on_delta("FINDING: DroidCam on the S22 has the back camera open at 1280 by 720. ")
+            await on_delta(None)  # tool call: the agent keeps checking
+            heard_mid_turn.extend(call.spoken_for.get("d1", []))
+            return ("FINDING: DroidCam on the S22 has the back camera open at 1280 by 720. The game asks for 640 by "
+                    "480 and scales it.", "stored", True)
+
+        with patch.object(live.topic_sessions, 'ask_topic', ask_topic), \
+                patch.object(live.chat_continuity, 'chat_memory', return_value=""):
+            answer = await call.ask_chat_slot("d1", "what resolution is the S22 camera using", "anchor1")
+        self.assertIn("before your next tool call", prompts[0])
+        self.assertEqual(heard_mid_turn, ["DroidCam on the S22 has the back camera open at 1280 by 720."])
+        self.assertEqual(call.finish_finding("d1", answer), "The game asks for 640 by 480 and scales it.",
+                         "the final answer does not repeat the sentence already spoken")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 # z0live on the Mac Studio
 
-The Studio (`studio`, tailnet `100.100.77.46`) runs the whole voice stack natively under launchd. groot's
-copy keeps working from its own tree; nothing here depends on groot.
+The Studio runs the whole voice stack natively under launchd. The desktop host's
+copy keeps working from its own tree; nothing here depends on the desktop host.
 
 ## What runs
 
@@ -26,17 +26,17 @@ Lane turns go adapter → core `/v1/lanes/turn` with the relay token.
 Wait until no Live Voice call is active. From the deployed checkout of the approved revision, run:
 
 ```sh
-Z0LIVE_PRIMARY_HOST_PROFILE=poteto ./deploy/macos/install.sh
+Z0LIVE_PRIMARY_HOST_PROFILE=<profile> ./deploy/macos/install.sh
 ```
 
 The installer builds `voice-adapter/.venv` from `requirements.lock`, writes the LaunchAgent plists,
 pairs the relay token once, and re-registers the jobs. It sets `HERMES_HOME` for
-`com.zer0.z0live.hermes` to `$HOME/.hermes/profiles/poteto` and sets `Z0LIVE_PRIMARY_HOST_PROFILE`
+`com.zer0.z0live.hermes` to `$HOME/.hermes/profiles/<profile>` and sets `Z0LIVE_PRIMARY_HOST_PROFILE`
 for `com.zer0.z0live.voice` to match. Use the installer rather than `kickstart` alone, which does not
 reload changed plist environment variables. The separate Tek host is not managed by this installer.
 
 After install, check that ports 8644 and 9168 listen on loopback. Send an authenticated request to
-`/p/poteto/v1/models` on port 8644 using the existing core API credential. Expect HTTP 200.
+`/p/<profile>/v1/models` on port 8644 using the existing core API credential. Expect HTTP 200.
 Then run one probe call and check `delegation.chat` and `delegation.done` for the same delegation
 ID. Do not set the probe-only provider cap in launchd.
 
@@ -47,7 +47,13 @@ Run `install.sh` only in an idle maintenance window. It builds `voice-adapter/.v
 - Data: `~/.local/share/z0live/` (`core/` broker DB and `.hermes-api-key`, `voice-traces/`, `call-briefs/`, `handoff.json`). Mode 700.
 - Relay token: `~/.config/z0live/hermes-mobile-relay.token` (0600). The core stores only its SHA-256. Lost: `z0live revoke` the old device, delete the file, rerun install.
 - Optional `~/.config/z0live/voice.env` (0600, bws-synced), read by `run.sh`. `GROQ_API_KEY` there turns on the Groq instant lane; without it the instant lane is warm Haiku.
+  Set `Z0LIVE_TV_IP` to the Samsung TV's LAN IP to enable the adapter's read-only TCP probe on port 8002. Without a configured IP the note reports network status as unknown. The probe does not determine power or active input. The app foreground estimate uses the TV server's heartbeat age independently; if you override `Z0LIVE_TV_APP_FRESH_S`, use the same value for the TV server and the adapter.
+  Set `Z0LIVE_CLAUDE_CONFIG_DIR` there to select another Claude CLI config directory. When unset, Claude CLI uses its normal lookup; the adapter does not forward an inherited `CLAUDE_CONFIG_DIR` or service secrets to its fast-lane Claude children.
 - adb: `~/.local/bin/adb` (Google platform-tools). Phone needs Wireless debugging on.
+
+### Keep delegation working across mobile sign-in refreshes
+
+Compatible Android builds negotiate `z0live_ws_ticket: 1` when opening a call. The app mints a one-use ticket through its existing dashboard login for each new delegation socket. The adapter requests another ticket on an HTTP 403 upgrade refusal before submitting any turn. Older clients keep the bearer they opened the call with. No deployment secret is needed.
 
 ## Change the lanes live
 
@@ -56,12 +62,14 @@ council", "make the large lanes Opus", "switch to preset B". The core parses it 
 it to this call only and the voice confirms in one sentence. Presets live in `desktop/z0live_desktop/lanes.py`;
 the default layout file is `$Z0INT_HOME/config/z0live-lanes.json` (`z0live.lanes.v1`, validated by `lanes_v1.py`).
 
+The research layout also feeds advisory workers on action requests while answer tiers are enabled. The call uses Claude entries for private transcripts and starts at most six advisory jobs at a time. Advisory workers have no tools and do not carry out the requested action. The lane status reports jobs in flight on this call, not the TV pool total.
+
 ## Front door (one app URL, every call traced)
 
-The Hermes app uses `https://studio.taila30dc.ts.net:9119` (tailnet only). Tailscale serve holds the
+The Hermes app uses `https://<your-host>:9119` (tailnet only). Tailscale serve holds the
 certificate and forwards to the z0live proxy on `127.0.0.1:9165`, which sends the voice-live paths to the
 active voice slot (`:9168` or `:9169`). The adapter writes `~/.local/share/z0live/voice-traces/<day>/*.jsonl`. The proxy sends everything else to
-the dashboard on `127.0.0.1:9119`. This is groot's layout (`https://0.taila30dc.ts.net:9119`). The proxy tells
+the dashboard on `127.0.0.1:9119`. The proxy tells
 the dashboard the app is on https (`HERMES_PROXY_FORWARDED_PROTO`), so session cookies are Secure; behind a
 plain-http front door they are never sent back and every ws-ticket fails with `no_cookie`. Without it the app talks to
 the dashboard directly, calls run on stock Hermes voice (no lanes, no brief, no trace), and the only sign of
@@ -74,41 +82,71 @@ gui/$(id -u)/com.kvn.hermes-dashboard`; not during a call), then run `deploy/mac
 listen on 127.0.0.1 only.
 Read a call: `voice-adapter/trace_report.py <trace.jsonl>`.
 
-## Roll out an adapter release without dropping open calls
+## Roll out an adapter release
 
-One command: `deploy/macos/release.sh [commit]` builds `~/.local/share/z0live/releases/<sha>` (detached worktree and
-venv) and runs the rolling restart below. Safe while a call is open. `deploy-when-idle.sh` is only for `--install`.
+For a normal release, run `deploy/macos/release.sh [commit]` only when both `lsof -nP -iTCP:9168 -sTCP:ESTABLISHED`
+and `lsof -nP -iTCP:9169 -sTCP:ESTABLISHED` show no connections and TV `/api/now` explicitly reports `call.live=false`.
+Do not treat an unavailable TV status as idle. `deploy-when-idle.sh` is only for `--install`.
 
-After the idle-window install, prepare each adapter release in its own checkout or extracted directory. Build `voice-adapter/.venv` there with the Studio Python and install that release's `voice-adapter/requirements.lock`. Keep the source and venv unchanged while a slot points to that directory. Use a release that includes managed adapter startup and `/_z0live/ready`.
+The script exports a merged tree with `git archive`, builds its venv at the final path, then removes write permissions
+from the release. The roller reads latency receipts directly from `~/.local/share/z0live/latency/receipts/<sha>`,
+using the release directory's basename. No receipt links are needed in the export. When running from a worktree
+without a venv, set `Z0LIVE_RELEASE_PYTHON` to the Studio's existing adapter interpreter. The script refuses to
+replace a legacy worktree or interrupted build in place.
 
-From the installed control checkout, run:
+For an already prepared release, the underlying roller is:
 
 ```sh
 ./deploy/macos/rolling-restart.sh /absolute/path/to/prepared-release
 ```
 
-The script starts the inactive slot and verifies that its loopback HTTP readiness response comes from the expected LaunchAgent PID. This check does not open a model session. It then updates `~/.local/share/z0live/voice-slots/route.json` atomically. The proxy stays up and sends new session offers to the new slot. Status and diagnostics also follow the active slot, so proxy diagnostics no longer show calls that are draining on the old slot.
+The script checks that the active slot is serving, then starts the inactive slot. Before switching, it verifies the inactive slot's LaunchAgent PID and requires `/_z0live/ready` to confirm that Hermes can resolve the GPT-Live OpenAI login. The check does not open a model session. Only then does the script update `~/.local/share/z0live/voice-slots/route.json` atomically. The proxy stays up and sends new session offers to the new slot. Status and diagnostics also follow the active slot, so proxy diagnostics no longer show calls that are draining on the old slot.
 
 Requests already forwarded to the old slot finish signaling before it receives `SIGTERM`. Open calls stay on their original WebRTC peers. The old adapter exits when those calls end or when `DRAIN_SECONDS` expires. A drain timeout can still end a call. The script never uses `kickstart -k` or sends `SIGKILL`.
 
-- If startup fails, new calls stay on the active slot. Check the candidate's log in `~/Library/Logs/z0live/`. Fix the staged release and rerun with the same directory.
+- If startup fails, new calls stay on the active slot. Check the candidate's log in `~/Library/Logs/z0live/`. Merge a fix and build a new release; do not edit the export.
 - If the script reports that the old slot is still draining, the cutover has already happened. Run `./deploy/macos/rolling-restart.sh` without arguments to finish. A new rollout cannot start until the previous slot exits.
-- To roll back a completed cutover, run another rollout with the previous release directory. Keep both directories until the rollback window ends. Do not edit `route.json` by hand or run `install.sh` while a call is open.
+- Keep the last three successful release dirs, and any extra dirs still pinned by a slot or needed by the rollback watcher. The release script does not delete existing releases. To roll back manually to a previous export, run `release.sh` with its commit so the latency receipts are refreshed against the current live slot. Do not edit `route.json` by hand or run `install.sh` while a call is open.
 - Voice configuration applies to the next call. It does not need a restart.
+
+### Check the GPT-Live login
+
+Mobile GPT-Live uses the selected host Hermes profile's `openai-codex` (ChatGPT subscription) login,
+not the caller's Hermes profile. `Z0LIVE_OPENAI_HERMES_PROFILE` wins if set; otherwise the adapter uses
+`Z0LIVE_PRIMARY_HOST_PROFILE` (`poteto` on Studio). If neither is set, GPT-Live fails rather than choosing
+`default`. The legacy Codex CLI fallback does not satisfy rollout readiness.
+
+On Studio, probe the adapter slot directly, not the dashboard proxy (substitute `9169` for slot B):
+
+```sh
+curl -fsS --max-time 50 http://127.0.0.1:9168/_z0live/ready
+```
+
+Expect HTTP 200 with `ready: true` and the adapter PID. A missing or unusable login returns 503;
+the slot log names the profile or missing setting without exposing credentials. A successful check
+is cached for up to 60 seconds. `/health` checks only whether the adapter is serving, not the login.
 
 ### Isolated verification
 
 From `voice-adapter/` in a prepared checkout, run:
 
 ```sh
-Z0LIVE_DESKTOP=$PWD/../desktop env -u PYTHONPATH .venv/bin/python -m unittest -v test_rolling_restart
+Z0LIVE_DESKTOP=$PWD/../desktop env -u PYTHONPATH .venv/bin/python -m unittest -v test_openai_login test_rolling_restart
 ```
 
-The probe runs the deployer, proxy, and both adapters on temporary loopback ports. Two synthetic WebRTC calls use a local fixture for authentication and provider signaling. It checks that the first call still carries media while draining, the second call goes to the new slot, and the old adapter exits after the first call hangs up. It does not exercise launchd or hosted model readiness.
+The tests run the deployer, proxy, and both adapters on temporary loopback ports. They check that a missing login keeps the old slot active. A successful cutover sends new calls to the new slot and updates the lane prompt in the first call. The first call's ledger and recent turns remain available, and gaps between received audio frames stay under 300 ms. These tests do not exercise launchd, real credentials, or hosted model readiness.
 
-### Level 2 design: keep media stable and reload the brain
+### Adopt model lane changes in an open call
 
-Level 1 keeps the old release running for existing calls. Level 2 would let an open call adopt new conversation logic without renegotiating WebRTC.
+On the next tier-lane request, a call on an older slot loads the compatible `tiers.py` from the active read-only release. The lane layout, prompt, brief formatting, and model race use the selected release for that whole request. In-flight requests keep their original lane code. WebRTC, the ledger, the call history, and Hermes delegation stay in the original adapter process. Incompatible or unavailable releases leave the existing lanes in place.
+
+Both releases must support `LIVE_LANE_ABI = 1`. A call opened before handoff support shipped cannot adopt this first release. Releases that change the adapter itself, the separate lane server, or the legacy instant/Fable/relay lanes still require their normal rollout. Use relative imports for new release-local dependencies in `tiers.py`, with a top-level import for standalone use.
+
+Studio promotion waits until calls are idle. A real mid-call test needs a rollout path approved for that test. Open a call on a handoff-capable release and make one request that reaches the tiers. After the compatible release takes over, make another tier-lane request on the same call. Check that the trace contains `lanes.release_changed` with the expected `previous_sha` and `release_sha`, followed by `lanes.tier` for the same request ID and new release. The media adapter stays on its original release.
+
+### Future design: replace the full conversation worker
+
+The lane handoff does not replace conversation policy or delegation. A full worker swap would let an open call adopt those changes without renegotiating WebRTC.
 
 - A long-lived media holder owns the phone and provider transports, data channels, audio routing, and call lifecycle. It keeps a bounded local event buffer and remains responsible for mute and hangup while a worker changes. Restarting this holder still ends its calls.
 - A reloadable brain worker owns conversation policy, lane dispatch, and delegation. The holder and worker exchange versioned messages over a private Unix socket. Tag messages with call and turn IDs, sequence numbers, and a worker generation. Keep private chat and Telegram data local, and replay only the state the new worker needs.
@@ -152,24 +190,23 @@ already saw it. Keep Telegram, chat history, and owner messages local.
 
 ## Model lanes (fast, medium, slow)
 
-When the voice hands a request to Hermes, three lane tiers start at once beside Hermes's own agent turn:
-fast = Haiku 5.5 + gpt-6-luna, medium = Sonnet 5.5 + gpt-6.1-terra, slow = Opus 5.5 + gpt-6.2-sol
-(`voice-adapter/tiers.py`; the newest of each tier in the Codex catalog for a ChatGPT account).
-Models race within a tier. Every lane gets the same context: the chat brief plus the call's recent turns.
-The first real answer is spoken; a later tier, and Hermes's own answer, speak only if they add something
-(at most three spoken parts per request). Lanes go quiet once a newer request starts or Hermes answers.
-Lanes reply SKIP for phone, screen, file or action requests, which leaves those to Hermes.
+When the voice delegates a question, the fast tier races beside the Hermes turn. The first short, usable fast
+answer goes to the voice. Slower tiers get the same call context plus that answer and return a correction or SKIP.
+The adapter checks the audio timestamp and transcript before sending one correction. It drops stale corrections
+after a newer ask. Hermes is the fallback when no fast answer was heard. Action requests get an acknowledgment;
+Hermes handles the action. Answer-lane counts are separate from running background TV agent jobs.
 
 `lane_server.py` (LaunchAgent `com.zer0.z0live.lanes`, 127.0.0.1:8646) makes plain model calls through the
-poteto profile's logins: the Claude subscription, and a separate Hermes Codex login for GPT
-(`HERMES_HOME=~/.hermes/profiles/poteto hermes auth add openai-codex`). Don't adopt `~/.codex`: GPT-Live uses
+primary profile's logins: the Claude subscription, and a separate Hermes Codex login for GPT
+(`HERMES_HOME=~/.hermes/profiles/<profile> hermes auth add openai-codex`). Don't adopt `~/.codex`: GPT-Live uses
 that token family, and sharing it logs one of them out. Change the models per call without a restart by
 writing `~/.config/z0live/tiers.json` in the shape of `tiers.TIERS`. `Z0LIVE_TIERS=off` in the voice plist
 restores the older instant/Fable/relay lanes.
 
 Check one request end to end (real GPT-Live, synthetic speech, real lanes, Hermes faked after 20 s):
 `PROBE_HERMES_DELAY=20 PROBE_ASK="Can you find out how deep the Mariana Trench is?" Z0LIVE_TIERS=on ... context_probe.py`;
-the receipt's `spoken` lists when each part was said, and the trace has `lanes.tier` / `lanes.spoken` rows.
+the receipt's `spoken` lists when each part was said. The trace has `lanes.tier` for model results,
+`lanes.spoken` for lines sent to the voice, and `lanes.heard` when the fast line was confirmed in audio and transcript.
 
 ### Opt in to the Gemma fast lane
 
@@ -301,9 +338,9 @@ per call. It never falls back to the primary's chat if its host is unavailable. 
 `--port`, match it with `Z0LIVE_GUEST_HOST_PORT` in the voice adapter.
 
 **Adding a guest by voice, for one call** (`voice-adapter/guest_join.py`): with `voices.json` at `{}`, say
-"add Tek to the call" (also "bring PC in" or "get Tek on the call"). Kevin's turn and the voice's delegation of it both
+"add Tek to the call" (also "bring PC in" or "get Tek on the call"). the owner's turn and the voice's delegation of it both
 run the same join, at most once in 20 s. Hermes says only "One sec.", the guest's session starts, and the guest
-answers in its own voice: "Hi Kevin, Tek here." Tek speaks as `ember`, PC as `cove`, and Hermes stays on
+answers in its own voice: "Hi, Tek here." Tek speaks as `ember`, PC as `cove`, and Hermes stays on
 `sol`. "Remove Tek from the call" (or "Tek, you can go") ends the guest. Hermes says "Tek is off the call
 now." and drops anything Tek had not said yet. `voices.json` is never written. A profile can join only when
 it has `guest-hosts/<profile>.key` and a host port: `Z0LIVE_JOIN_HOSTS` (JSON `{name: port}`), else
@@ -348,7 +385,7 @@ per-call API conversation ran hand-offs one at a time with no one to approve too
 
 A background agent is a new `bg_*` session every time: 86 of them on 11-28, most of them cold
 repeats of the same few projects. Now each hand-off is sorted into a project group first (z0live
-calls, Grok and xAI, TV dashboard, Dash and S Pen, Meetings, Phones and cameras, groot, Tokens and
+calls, Grok and xAI, TV dashboard, Dash and S Pen, Meetings, Phones and cameras, GPU workstation, Tokens and
 routing, Hermes, else `general`). It then runs as a turn of that group's chat, titled
 `z0live · <group>`. The chat is found by exact title (`session.list {title}`, which follows a compacted
 chat to its newest part) or created once with the group's repo as its folder. Follow-ups see the
@@ -397,11 +434,33 @@ Grok needs `hermes auth add xai-oauth --type oauth` once. `voice-adapter/xai_sec
 Hermes runtime and hands the adapter a client secret that expires in minutes; the login never leaves Hermes.
 `HERMES_VOICE_ENGINE` in the adapter's environment overrides the config.
 
-## Verify
+### The local engine (opt-in, off by default)
 
 ```sh
-curl -s -o /dev/null -w '%{http_code}\n' http://100.100.77.46:9165/api/status          # 200 (dashboard via proxy)
-curl -s http://100.100.77.46:9165/api/audio/voice-live/status                          # 401 without a Hermes login
+deploy/macos/local-voice.sh on       # start the local voice server, then `z0live engine local`
+deploy/macos/local-voice.sh off      # `z0live engine gpt-live`, then stop the server once no call is open
+deploy/macos/local-voice.sh status
+```
+
+`local` runs the whole voice on the Studio: smart-turn v3.2 endpointing at 200 ms of silence, Liquid
+LFM2.5-Audio ASR and TTS, Gemma 4 E4B for the reply (`voice-adapter/local_voice_server.py`, job
+`com.zer0.z0live.local-voice`, `ws://127.0.0.1:8656`). On 50 replayed turns it answers in about 0.55 s from speech
+end to first audio (GPT-Live: about 1.35 s). Gemma answers small talk and general questions; anything it can't
+answer (reply SKIP) goes to Hermes as an `ask_hermes` request and the answer is read out verbatim.
+
+Each call that asks for it is admitted at call start only when the server is up, 1-min load per CPU is at most
+0.67, macOS memory pressure is normal and at least 256 MB of swap is free (`Z0LIVE_LOCAL_*` env overrides).
+Otherwise that call runs GPT-Live from its first second; the trace says why (`engine.admission`,
+`engine.unavailable`). It never switches engines mid-call. `setup` (run by `on`) builds its own venv from
+`voice-adapter/local_voice.lock` and copies the models to `~/.local/share/z0live/local-voice/`.
+
+## Verify
+
+Run these checks on the Mac where the proxy is bound to loopback.
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9165/api/status          # 200 (dashboard via proxy)
+curl -s http://127.0.0.1:9165/api/audio/voice-live/status                          # 401 without a Hermes login
 cd voice-adapter && PATH=$PWD/.venv/bin:$PATH PROBE_ASK="What's the capital of Australia?" \
   env -u PYTHONPATH .venv/bin/python context_probe.py /dev/stdin <<< '[]'
 ```
@@ -412,7 +471,7 @@ The probe drives the real subscription voice with synthetic speech: `heard` must
 
 ## Known gaps (2026-11-19)
 
-- Engines: GPT-Live and Grok Voice work. `on_device` (STT → Claude → TTS) is validated by the core but not
-  built; a call configured for it runs on GPT-Live. Switching engines mid-call is not built.
+- Engines: GPT-Live, Grok Voice and the opt-in local engine (`on_device`) work. Switching engines mid-call is
+  not built. The local engine has not been qualified on real phone audio, hard reasoning or tool use.
 - The phone app must use `:9165`. Taking over `:9119` means rebinding the dashboard to loopback.
 - The semantic-router lanes (`Z0LIVE_SYSTEM_MODEL_URL`) point at the k3s cluster, which is being moved to a Studio control plane.

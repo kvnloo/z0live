@@ -14,7 +14,8 @@ import tiers  # noqa: E402
 from test_tiers import Call  # noqa: E402
 
 CODEX = {"provider": "openai-codex", "model": "gpt-6-luna"}
-ROUTER = {"provider": "custom", "model": "vllm-sr/turbo", "base_url": tiers.lane_layout.SR_URL}
+TEST_SR_URL = "http://router.example.invalid/v1"
+ROUTER = {"provider": "custom", "model": "vllm-sr/turbo", "base_url": TEST_SR_URL}
 CFG = {"fast": [CODEX], "medium": [{"provider": "p", "model": "sonnet"}]}
 
 
@@ -36,6 +37,7 @@ class ModeTests(unittest.TestCase):
         self.assertEqual(tiers.conductor_mode(self.state("[]")), "normal")
 
 
+@mock.patch.object(tiers.lane_layout, "SR_URL", TEST_SR_URL)
 class ForRequestTests(unittest.TestCase):
     def test_normal_mode_is_unchanged_without_router_lanes(self):
         self.assertEqual(tiers.for_request(CFG, "normal"), CFG)
@@ -59,6 +61,10 @@ class ForRequestTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"Z0LIVE_SR_FAST": "off"}):
             self.assertEqual(tiers.for_request(CFG, "turbo"), CFG)
 
+    def test_unconfigured_router_is_not_raced(self):
+        with mock.patch.object(tiers.lane_layout, "SR_URL", ""):
+            self.assertEqual(tiers.for_request({"fast": [ROUTER, CODEX]}, "turbo"), {"fast": [CODEX]})
+
 
 class RouterSeesOnlyTheRequest(unittest.IsolatedAsyncioTestCase):
     async def test_router_gets_bare_system_and_others_get_context(self):
@@ -78,6 +84,7 @@ class RouterSeesOnlyTheRequest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("PRIVATE", seen["gpt-6-luna"][0])
 
 
+@mock.patch.object(tiers.lane_layout, "SR_URL", TEST_SR_URL)
 class CallPathTests(unittest.IsolatedAsyncioTestCase):
     async def run_call(self, mode):
         call, asked = Call(), []
@@ -91,11 +98,11 @@ class CallPathTests(unittest.IsolatedAsyncioTestCase):
             await call.tier_lanes("d1", "capital of Canada?")
         return call, asked
 
-    async def test_turbo_call_traces_the_router_result_without_giving_it_the_floor(self):
+    async def test_turbo_call_can_speak_the_router_result(self):
         call, asked = await self.run_call("turbo")
         self.assertIn("vllm-sr/turbo", asked)
-        self.assertEqual(call.spoke, [])
-        self.assertIn("lanes.tier_claim_held", call.events)
+        self.assertEqual(call.spoke, ["Ottawa."])
+        self.assertIn("lanes.spoken", call.events)
         self.assertIn("lanes.mode", call.events)
 
     async def test_normal_call_never_asks_the_router(self):

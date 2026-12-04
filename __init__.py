@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent
 TOOLSET = "z0live"
-ENGINES = {"gpt-live": "voice_plan", "grok": "grok_voice"}
+ENGINES = {"gpt-live": "voice_plan", "grok": "grok_voice", "local": "on_device"}
 GUESTS = ("grok", "off")
 TIERS = ("fast", "medium", "slow")
 SUMMARY_EVENTS = ("delegation.start", "lanes.spoken", "delegation.done", "delegation.failed", "engine.unavailable",
@@ -35,6 +35,8 @@ DEFAULTS = {
     "voices_file": "~/.config/z0live/voices.json",
     "traces_dir": "~/.local/share/z0live/voice-traces",
     "lane_url": "http://127.0.0.1:8646",
+    "broker_url": "http://127.0.0.1:8791",
+    "device_token_file": "~/.config/z0live/hermes-mobile-relay.token",
 }
 
 
@@ -308,6 +310,45 @@ def _profile_name() -> str:
     return Path(home).name if "/profiles/" in home else "default"
 
 
+def _active_profile() -> str:
+    """The profile of the turn being built: Hermes' context-local home (one dashboard process serves every
+    profile), else HERMES_HOME."""
+    try:
+        from hermes_constants import get_hermes_home  # Hermes' own; absent when the plugin runs outside Hermes
+        home = Path(get_hermes_home())
+        return home.name if home.parent.name == "profiles" else "default"
+    except Exception:  # noqa: BLE001
+        return _profile_name()
+
+
+def _chat_notes_module(root):
+    """voice-adapter/chat_notes.py loaded by path (stdlib only): the adapter writes the call record, this reads it."""
+    key = "_z0live_plugin_chat_notes"
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, Path(root) / "voice-adapter/chat_notes.py")
+        if spec is None or spec.loader is None:
+            raise ImportError("z0live chat_notes is missing")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
+def make_chat_note_hook(cfg):
+    """pre_llm_call: the chat a voice call is bound to hears, once, that the call started, and once that it ended
+    (with its summary path), as labelled turn context. Any other chat or profile gets nothing; never raises."""
+    def hook(session_id: str = "", parent_session_id: str = "", **_kw: Any):
+        try:
+            notes = _chat_notes_module(_path(cfg("z0live_repo") or ROOT))
+            base = _path(os.environ.get("Z0LIVE_CHAT_NOTES_DIR") or notes.DEFAULT_ROOT)
+            text = notes.take(_active_profile(), str(session_id or ""), str(parent_session_id or ""), base=base)
+        except Exception as exc:  # noqa: BLE001 - a hook never breaks a turn
+            logger.debug("z0live chat note skipped: %s", type(exc).__name__)
+            return None
+        return {"context": text} if text else None
+    return hook
+
+
 def make_ask(cfg):
     def handle(args: Dict[str, Any], **_kw: Any) -> str:
         try:
@@ -328,7 +369,26 @@ def _secret(name):
     """Profile-scoped secret through Hermes (catalog rule 11); a bare os.environ read can see another profile's key."""
     from agent.secret_scope import get_secret
     return get_secret(name)
-PROGRESS_PORT = 9168
+PROGRESS_PORT = 9168  # fallback: the single-adapter layout, or no readable voice route
+VOICE_SLOTS_DIR = os.environ.get("Z0LIVE_VOICE_SLOTS_DIR", "~/.local/share/z0live/voice-slots")
+
+
+def _progress_port() -> int:
+    """The active voice slot's port from route.json (voice_slots.Slots), so progress follows a blue/green swap."""
+    try:
+        module = sys.modules.get("z0live_voice_slots")
+        if module is None:  # registered before exec: voice_slots' dataclass looks itself up in sys.modules
+            spec = importlib.util.spec_from_file_location("z0live_voice_slots", ROOT / "voice-adapter/voice_slots.py")
+            module = importlib.util.module_from_spec(spec)
+            sys.modules["z0live_voice_slots"] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop("z0live_voice_slots", None)
+                raise
+        return module.Slots(_path(VOICE_SLOTS_DIR)).read().active
+    except Exception:  # missing, unreadable or invalid route: the default slot
+        return PROGRESS_PORT
 
 
 def make_say(lines):
@@ -339,7 +399,7 @@ def make_say(lines):
         token = _secret(PROGRESS_TOKEN_ENV)
         if not token or not session_id:
             return json.dumps({"error": "Voice progress is not configured for this Hermes session"})
-        conn = HTTPConnection("127.0.0.1", PROGRESS_PORT, timeout=2)
+        conn = HTTPConnection("127.0.0.1", _progress_port(), timeout=2)
         try:
             conn.request("POST", "/_z0live/progress", json.dumps({"session_id": session_id, "text": text}),
                          {"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
@@ -356,6 +416,51 @@ def make_say(lines):
     return handle
 
 
+GLOBE_TOKEN_ENV = "Z0LIVE_TOKEN"
+
+
+def _globe_token(cfg):
+    """Paired-device token: the profile secret, else the private token file. Never returned to the model."""
+    token = (_secret(GLOBE_TOKEN_ENV) or "").strip()
+    if token:
+        return token
+    try:
+        return _path(cfg("device_token_file")).read_text().strip()
+    except OSError:
+        return ""
+
+
+def make_globe(cfg):
+    def handle(args: Dict[str, Any], **_kw: Any) -> str:
+        try:
+            args = args or {}
+            action, action_args = args.get("action"), args.get("args") or {}
+            if action is not None and (not isinstance(action, str) or not action.strip()):
+                return json.dumps({"ok": False, "error": "action must be a display action name"})
+            if not isinstance(action_args, dict):
+                return json.dumps({"ok": False, "error": "args must be an object"})
+            token = _globe_token(cfg)
+            if not token:
+                return json.dumps({"ok": False, "error": "no z0live device token for this profile"})
+            displays = _desktop_module("displays")
+            return json.dumps(displays.globe(action, action_args, token=token, base=cfg("broker_url")),
+                              ensure_ascii=False)
+        except Exception as exc:  # a tool handler never raises
+            return json.dumps({"ok": False, "error": f"z0live_globe failed: {type(exc).__name__}"})
+    return handle
+
+
+GLOBE_SCHEMA = {
+    "name": "z0live_globe",
+    "description": ("Drive the God's Eye View globe the owner has open on his screen (the same display his z0live "
+                    "voice call controls). Omit action to read the current view and the list of actions; otherwise "
+                    "pass one listed action and its args, e.g. {action:'fly-to', args:{query:'Tokyo'}}. "
+                    "Only an ok result means the globe changed; timeout means unknown."),
+    "parameters": {"type": "object", "additionalProperties": False, "properties": {
+        "action": {"type": "string"}, "args": {"type": "object"}}},
+}
+
+
 STATUS_SCHEMA = {
     "name": "z0live_status",
     "description": ("Show the z0live voice stack on this machine: the voice engine the next call uses, whether a "
@@ -366,7 +471,7 @@ STATUS_SCHEMA = {
 }
 CONFIGURE_SCHEMA = {
     "name": "z0live_configure",
-    "description": ("Change z0live: the voice engine for the next call (gpt-live or grok), the second voice that "
+    "description": ("Change z0live: the voice engine for the next call (gpt-live, grok, or the opt-in local engine), the second voice that "
                     "answers when called by name (grok or off), and/or the adapter's fast/medium/slow model tiers. "
                     "Models within each tier race. Set reset_tiers=true instead of tiers to restore defaults."),
     "parameters": {"type": "object", "additionalProperties": False, "properties": {
@@ -383,14 +488,14 @@ CONFIGURE_SCHEMA = {
 }
 LANES_SCHEMA = {
     "name": "z0live_lanes",
-    "description": ("The model lanes attached to Kevin's conversation, one instant call; the voice call and the TV "
+    "description": ("The model lanes attached to the owner's conversation, one instant call; the voice call and the TV "
                     "conductor both read this layout. action=list shows it. add/remove/set change it: 'add 3 sol "
                     "lanes' -> action=add, model=sol, count=3. Models: haiku, sonnet, opus, sol (GPT 6.2 Sol), sr "
                     "(semantic router, free hosts), fable (worker only). Caps: 6 answer lanes per tier, 18 worker lanes per model, 30 in all; an error lists the valid choices. role: research (default; worker lanes, the "
                     "TV agents that work an ask for minutes), voice (answer lanes that race on every spoken request, "
                     "in the model's home tier: haiku fast, sonnet/sol medium, opus slow), or fast/medium/slow. "
                     "Without a count, remove drops all of that model from that role. Returns the new layout and a "
-                    "one-line 'say' to repeat. Or pass Kevin's words as request. request='board ...' edits the "
+                    "one-line 'say' to repeat. Or pass the owner's words as request. request='board ...' edits the "
                     "desktop broker's helper board instead."),
     "parameters": {"type": "object", "additionalProperties": False, "properties": {
         "action": {"type": "string", "enum": list(LAYOUT_ACTIONS)},
@@ -428,11 +533,11 @@ JOB_SCHEMA = {
 }
 ASK_SCHEMA = {
     "name": "z0live_ask",
-    "description": ("Message another of Kevin's bot profiles and get its answer back, when he says \"ask @pc ...\", "
+    "description": ("Message another of the owner's bot profiles and get its answer back, when he says \"ask @pc ...\", "
                     "\"ask the PC bot to ...\" or \"tell pc to ...\". The other bot runs the request with its own tools in "
                     "its own Hermes host (outside this sandbox) and replies; this returns {ok, answer, say, delivery, item}. "
                     "Only say the other bot answered if ok is true; repeat its answer as `say`. Write the message as a "
-                    "self-contained request in Kevin's words. Never put secrets in the message (it is refused). Waits up to "
+                    "self-contained request in the owner's words. Never put secrets in the message (it is refused). Waits up to "
                     "15 min for the reply."),
     "parameters": {"type": "object", "additionalProperties": False, "required": ["profile", "message"], "properties": {
         "profile": {"type": "string", "description": "the bot profile to ask, e.g. pc (an error lists the ones that can be asked)"},
@@ -478,6 +583,9 @@ def register(ctx) -> None:
                       check_fn=lambda: installed() and _profile_name() != "guest" and not_worker()
                       and (_path(cfg("z0live_repo") or ROOT) / "voice-adapter/ask_bot.py").is_file(),
                       description="Ask another bot profile (ask @pc ...) and bring its answer back", emoji="📨")
+    ctx.register_tool(name="z0live_globe", toolset=TOOLSET, schema=GLOBE_SCHEMA, handler=make_globe(cfg),
+                      check_fn=lambda: installed() and bool(_globe_token(cfg)),
+                      description="Move the owner's God's Eye View globe display", emoji="🌐")
     lines = _read_json(ROOT / "voice-adapter/progress_lines.json") or []
     ctx.register_tool(name="z0live_say", toolset=TOOLSET, handler=make_say(lines),
                       check_fn=lambda: bool(lines and _secret(PROGRESS_TOKEN_ENV)),
@@ -491,3 +599,5 @@ def register(ctx) -> None:
                          description="Show or change the conversation's lanes ('add 2 sol lanes'); 'board ...' for the "
                                      "desktop helper board",
                          args_hint="[add 2 sol lanes | drop the opus lanes | board gimme 2 fast lanes]")
+    if hasattr(ctx, "register_hook"):
+        ctx.register_hook("pre_llm_call", make_chat_note_hook(cfg))

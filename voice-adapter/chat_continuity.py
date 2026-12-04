@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 import owner
+import delegation_auth
 
 WS = "ws://127.0.0.1:9119/api/ws"
 
@@ -226,7 +227,7 @@ def chat_memory(profile: str, sid: str, db_path: Path | None = None, summary_cap
         if not text or (text.startswith("[") and not text.startswith("[OUT-OF-BAND USER MESSAGE")):
             continue
         # Each turn carries its clock time, so a reader can tell a 3-hour-old setup note from now (11-28 13:55: the
-        # call repeated a morning note that groot did the TV installs after the TV had been moved to the Studio).
+        # call repeated a morning note that a different host did the TV installs after the TV had been moved to the Studio).
         at = _clock(stamp[0]) if stamp else ""
         line = f"{at}{owner.LABEL if role == 'user' else 'Assistant'}: {text[:3000]}"
         if used + len(line) > tail_cap:
@@ -271,12 +272,10 @@ class ChatBusy(RuntimeError):
 JOINED = frozenset({"steered", "redirected"})  # prompt.submit receipts for a prompt folded into the running turn
 
 
-async def _socket(http, token: str, profile: str, sid: str):
+async def _socket(http, token: str | delegation_auth.CallTickets, profile: str, sid: str):
     """An /api/ws socket resumed onto the chat: (ws, rpc, live sid, scope)."""
     ids = itertools.count(1)
-    headers = {"X-Hermes-Profile": profile} if profile else {}
-    params = {"token": token, **({"profile": profile} if profile else {})}
-    ws = await http.ws_connect(WS, params=params, headers=headers, heartbeat=30, max_msg_size=0)
+    ws = await delegation_auth.connect(http, WS, token, profile)
 
     async def rpc(method, p):
         rid = next(ids)
@@ -299,7 +298,8 @@ async def _socket(http, token: str, profile: str, sid: str):
     return ws, rpc, live, scope
 
 
-async def ask_background(http, token: str, profile: str, sid: str, request: str, on_receipt=None) -> str:
+async def ask_background(http, token: str | delegation_auth.CallTickets, profile: str, sid: str, request: str,
+                         on_receipt=None) -> str:
     """Run one voice request as a Hermes background agent beside the chat's running turn (the dashboard's
     prompt.background, the app's /background): the RPC returns a task id at once, and the answer arrives as
     background.complete {task_id, text} on the chat's sockets. Same profile, tools and approval rules as a chat
@@ -332,15 +332,14 @@ async def ask_background(http, token: str, profile: str, sid: str, request: str,
         await ws.close()
 
 
-async def ask_chat(http, token: str, profile: str, sid: str, request: str, timeout: float,
+async def ask_chat(http, token: str | delegation_auth.CallTickets, profile: str, sid: str, request: str, timeout: float,
                    only_if_idle: bool = False) -> str | None:
     """Submit one voice request into the chat and return the final text of the turn it started, or None when the
     chat was busy and the request joined the running turn: that turn's one final answers both, and it already
     belongs to the request that started it. A queued request waits for its own turn, after the running one."""
     ids = itertools.count(1)
-    headers = {"X-Hermes-Profile": profile} if profile else {}
-    params = {"token": token, **({"profile": profile} if profile else {})}
-    async with http.ws_connect(WS, params=params, headers=headers, heartbeat=30, max_msg_size=0) as ws:
+    ws = await delegation_auth.connect(http, WS, token, profile)
+    try:
         async def rpc(method, p):
             rid = next(ids)
             await ws.send_str(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": p}))
@@ -376,3 +375,5 @@ async def ask_chat(http, token: str, profile: str, sid: str, request: str, timeo
                     raise RuntimeError("the chat turn ended without an answer")
                 return text.strip()
         raise RuntimeError("chat socket closed before the turn finished")
+    finally:
+        await ws.close()

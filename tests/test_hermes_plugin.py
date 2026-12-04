@@ -23,7 +23,8 @@ class PluginTests(unittest.TestCase):
         paths = {"lanes_file": self.tmp / "lanes.json", "tiers_file": self.tmp / "tiers.json",
                  "layout_file": self.tmp / "layout.json",
                  "voices_file": self.tmp / "voices.json", "traces_dir": self.tmp / "traces",
-                 "lane_url": "http://127.0.0.1:9", "z0live_repo": ROOT}
+                 "lane_url": "http://127.0.0.1:9", "z0live_repo": ROOT,
+                 "broker_url": "http://127.0.0.1:9", "device_token_file": self.tmp / "device.token"}
         self.cfg = lambda key: str(paths[key])
         self.tools, self.commands = {}, {}
         z.register(self)
@@ -124,7 +125,58 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(set(self.tools), set(json.loads(tools)))
         self.assertEqual(list(self.commands), ["z0live-lanes"])
 
+    def test_globe_needs_a_token_and_forwards_to_the_broker_command_route(self):
+        with patch.object(z, "_secret", lambda name: ""):
+            self.assertIn("no z0live device token", self.call("globe", action="fly-to")["error"])
+            self.assertIn("args must be an object", self.call("globe", action="fly-to", args="Tokyo")["error"])
+            (self.tmp / "device.token").write_text("file-token\n")
+            displays = z._desktop_module("displays")
+            with patch.object(displays, "client_call", return_value={"ok": True, "status": "done"}) as call:
+                out = self.call("globe", action="fly-to", args={"query": "Tokyo"})
+            self.assertEqual(out, {"ok": True, "status": "done"})
+            call.assert_called_once_with("/v1/displays/gev/command", {"action": "fly-to", "args": {"query": "Tokyo"}},
+                                         token="file-token", base="http://127.0.0.1:9")
+            with patch.object(displays, "client_call", return_value={"connected": False}) as call:
+                self.assertEqual(self.call("globe"), {"connected": False})
+            call.assert_called_once_with("/v1/displays/gev", token="file-token", base="http://127.0.0.1:9")
+            # A real (closed) port: honest unavailability, no raise, no token echo.
+            out = self.call("globe", action="fly-to", args={"query": "Tokyo"})
+            self.assertFalse(out["ok"])
+            self.assertNotIn("file-token", json.dumps(out))
+
     def test_say_rejects_private_free_text_even_without_the_adapter(self):
         with patch.object(z, "HTTPConnection") as connection:
             self.assertIn("error", self.call("say", text="private fixture"))
             connection.assert_not_called()
+
+
+class ProgressPortTests(unittest.TestCase):
+    """z0live_say posts to the active voice slot named by route.json, not a fixed port."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.enterContext(patch.object(z, "VOICE_SLOTS_DIR", str(self.dir)))
+
+    def route(self, text):
+        (self.dir / "route.json").write_text(text)
+
+    def test_follows_the_active_slot(self):
+        for active in (9168, 9169):
+            self.route(json.dumps({"active": active, "phase": "steady"}))
+            self.assertEqual(z._progress_port(), active)
+
+    def test_falls_back_to_9168(self):
+        self.assertEqual(z._progress_port(), 9168)  # no route.json
+        for bad in ('{"active": 1234, "phase": "steady"}', "not json", '{"phase": "steady"}'):
+            self.route(bad)
+            self.assertEqual(z._progress_port(), 9168)
+
+    def test_say_posts_to_the_active_slot(self):
+        self.route('{"active": 9169, "phase": "steady"}')
+        with patch.object(z, "_secret", lambda name: "synthetic-token"), \
+                patch.object(z, "HTTPConnection") as connection:
+            connection.return_value.getresponse.return_value.__enter__.return_value.status = 204
+            out = json.loads(z.make_say(["Still checking."])({"text": "Still checking."}, session_id="s1"))
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(connection.call_args.args[:2], ("127.0.0.1", 9169))

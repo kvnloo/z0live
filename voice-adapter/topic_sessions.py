@@ -39,6 +39,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import delegation_auth
+
 ENABLED = os.environ.get("Z0LIVE_TOPIC_SESSIONS", "1") != "0"
 STICKY_SECONDS = float(os.environ.get("Z0LIVE_TOPIC_STICKY_SECONDS", "300"))
 # How many of a group's requests may wait in its chat at once (the running turn plus queued turns). Past that, a
@@ -67,7 +69,7 @@ class Group:
 REPOS = "~/workspace/repos"
 REPO_ROOT = Path(os.path.expanduser(os.environ.get("Z0LIVE_TOPIC_REPOS", REPOS)))
 CARD = re.compile(r"(?<![A-Za-z0-9_])t_[0-9a-f]{8}(?![A-Za-z0-9_])", re.I)
-# Devices with a chat each. groot is its own group; "pc" is a bot profile, not a device here.
+# Devices with a chat each. the GPU workstation is its own group; "pc" is a bot profile, not a device here.
 DEVICES = {"s22": "S22", "s25": "S25", "lenovo": "Lenovo tablet", "mbp": "MacBook Pro", "macbook": "MacBook Pro",
            "mac studio": "Mac Studio", "quest": "Quest"}
 DEFAULT_GROUPS = (
@@ -79,7 +81,7 @@ DEFAULT_GROUPS = (
                                  "finding page", "needs page", "threads need you", "screen"), f"{REPOS}/atlas-engine-tv"),
     Group("phones", "Phones and cameras", ("s22", "s25", "lenovo", "phone", "camera", "droidcam", "ultra wide",
                                            "ultrawide", "lens", "adb"), ""),
-    Group("groot", "groot", ("groot", "cachyos", "3080", "gpu"), ""),
+    Group("gpu-workstation", "GPU workstation", ("gpu workstation", "cachyos", "3080", "gpu"), ""),
     Group("tokens", "Tokens and routing", ("token", "tokens", "tokenomics", "routing", "router", "semantic router",
                                            "eval", "evals", "hill climb", "hillclimb", "local model", "local models",
                                            "boat"), f"{REPOS}/home"),
@@ -231,7 +233,8 @@ class Refused(RuntimeError):
     """An explicit JSON-RPC refusal, distinct from losing the socket after sending a request."""
 
 
-async def ask_topic(http, ws_url: str, token: str, profile: str, group: Group, compose, known: str = "",
+async def ask_topic(http, ws_url: str, token: str | delegation_auth.CallTickets, profile: str, group: Group,
+                    compose, known: str = "",
                     on_submit=None, on_delta=None) -> tuple[str, str, bool]:
     """Submit one request as a turn of the group's chat; (final text, stored session id, created).
 
@@ -241,11 +244,9 @@ async def ask_topic(http, ws_url: str, token: str, profile: str, group: Group, c
     queued after it (queued: true): never a steer into the running turn (114034). Errors before the submit raise
     NotStarted; after it, the request ran (or is running), so the caller must not run it again."""
     ids = itertools.count(1)
-    headers = {"X-Hermes-Profile": profile} if profile else {}
-    params = {"token": token, **({"profile": profile} if profile else {})}
     scope = {"profile": profile} if profile else {}
     try:
-        ws = await http.ws_connect(ws_url, params=params, headers=headers, heartbeat=30, max_msg_size=0)
+        ws = await delegation_auth.connect(http, ws_url, token, profile)
     except Exception as exc:  # noqa: BLE001 - nothing was submitted
         raise NotStarted(f"dashboard socket: {type(exc).__name__}: {exc}"[:300]) from exc
 

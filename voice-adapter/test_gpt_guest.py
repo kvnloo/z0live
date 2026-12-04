@@ -249,6 +249,34 @@ class GPTGuestTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("backup copy", note)
         self.assertNotIn("timers", note)
 
+    async def test_the_gist_tek_hears_never_carries_the_resume_cue(self):
+        # Take 20: Hermes's resumed reply opened "To finish what I was saying, that's already running, it's poteto's
+        # card t, ...". Tek got that as the gist, then its own hand-back with the same cue, and said Hermes's sentence.
+        for spoken, gist in (("To finish what I was saying, that's already running, it's card t_0a96e2de. "
+                              "Install the staging build.", "starting: that's already running, it's card t_0a96e2de."),
+                             ("To finish what I was saying.", None)):
+            with self.subTest(spoken=spoken):
+                self.call.sent.clear()
+                g = self.guest
+                g.observe("primary", turn("created", "", role="assistant", tid="r1"))
+                g.observe("primary", output(spoken))
+                g.observe("primary", turn("done", "", role="assistant", tid="r1"))
+                notes = [c["text"] for e in self.call.sent if isinstance(e, dict)
+                         for c in e.get("content", []) if "Hermes said" in c.get("text", "")]
+                self.assertEqual([n.split("), ", 1)[1] for n in notes], [gist] if gist else [])
+
+    async def test_what_tek_is_sent_is_traced(self):
+        traced = []
+        g = live.GPTGuest(self.call, None)
+        self.call.trace = lambda ev, **data: traced.append((ev, data))
+        g.subscription = SimpleNamespace(channel=SimpleNamespace(readyState="open", send=lambda _: None))
+        g.note("Hermes said (the user heard it), starting: That's already running.")
+        content = "Hermes said (the user heard it), starting: That's already running."
+        [(sent, wire), (size, metric)] = traced
+        self.assertEqual((sent, wire["leg"], wire["texts"]), ("guest.context.sent", "guest", [content]))
+        self.assertEqual((size, metric["leg"], metric["text_bytes"]), ("guest.context.size", "guest", len(content.encode())))
+        self.assertNotIn("texts", metric)
+
     async def test_barge_in_on_either_leg_but_not_echo_or_backchannel(self):
         for source in ("primary", "guest"):
             with self.subTest(source=source):
@@ -334,7 +362,7 @@ class GPTGuestTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(guest_voice.configured().engine, "grok")
                 path.write_text('{"guest":{"engine":"gpt-live","profile":"tek","name":"tek","voice":"ember"}}')
                 self.assertEqual(guest_voice.configured(), self.guest.config)
-                path.write_text('{"guest":{"engine":"gpt-live","profile":"../poteto","name":"tek","voice":"ember"}}')
+                path.write_text('{"guest":{"engine":"gpt-live","profile":"../primary","name":"tek","voice":"ember"}}')
                 self.assertIsNone(guest_voice.configured())
 
     async def test_people_talk_is_neither_heard_nor_delegated_and_both_voices_are_told(self):
@@ -400,7 +428,7 @@ class GPTGuestTest(unittest.IsolatedAsyncioTestCase):
             keys = Path(home) / ".config/z0live/guest-hosts"
             keys.mkdir(parents=True)
             (keys / "tek.key").write_text("tek-key")
-            (keys / "poteto.key").write_text("primary-key")
+            (keys / "primary.key").write_text("primary-key")
             with patch.object(Path, "home", return_value=Path(home)), patch.dict(
                     live.os.environ, {"Z0LIVE_GUEST_HOST_PORT": str(runner.addresses[0][1])}):
                 async with ClientSession() as http:
@@ -721,8 +749,10 @@ class AnswerDeliveryTest(TimedGuestTest):
         # The sim's provider stops a reply at a random word with nobody talking: the answer was credited as spoken
         # (answer_delivery's few words) and its rest never came back. Take 15 (144.7 and 150.9 s): replies that ended
         # on their own, on a sentence end with the mic quiet, were cut too, and their last sentence re-queued twice.
-        for said, cut in (("It's still running in card t_0a96e2de, so I won't", True),
-                          ("It's still running in card t_0a96e2de, so I won't start a second one.", False)):
+        # The voice is handed no card id (speech_scrub), so it has none to say: the ledger books the same words, and
+        # a sentence counts as said on half of them (the id used to be one).
+        for said, cut in (("It's already running as a card, so I won't start", True),
+                          ("It's already running as a card, so I won't start a second one.", False)):
             with self.subTest(said=said):
                 await self.asyncSetUp()
                 g = self.guest
@@ -996,7 +1026,7 @@ FILM_CHAT = [{"role": "user", "content": [{"type": "input_text", "text": "status
 
 
 class GuestContextTest(unittest.IsolatedAsyncioTestCase):
-    """Take 7: Jules asked Tek "what caused the glass crash in PR twenty eight?". Tek's Hermes got only those words,
+    """Take 7: Sam asked Tek "what caused the glass crash in PR twenty eight?". Tek's Hermes got only those words,
     searched the wrong repo and said "I can't find any glass crash in PR 28"; the call's chat said hermes-android."""
 
     async def call(self):
