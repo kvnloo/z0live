@@ -18,6 +18,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
 
+import intent_loop_view
+
 MAX_ROUNDS = 2
 CARD_ID = re.compile(r"\bt_[0-9a-f]{8}\b")
 # The owner starts the loop by naming Grok and the loop (or its parts) in one turn.
@@ -208,7 +210,8 @@ def read_aloud(spoken: str, answer: str, card: str) -> bool:
 
 
 def file_publisher(call_id: str, root: Path | None = None) -> Callable[[dict], None]:
-    """Write the loop's record where the TV/Dash lane can read it: <root>/<call_id>.json, replaced atomically."""
+    """Write the loop's record, <root>/<call_id>.json, and its TV/Dash page, <root>/../tv-artifacts/intent-loop-<call8>/
+    (intent_loop_view), each replaced atomically. The page's displays write the proof lines intent_loop_accept reads."""
     root = root or default_state_dir()
 
     def publish(record: dict) -> None:
@@ -216,4 +219,5 @@ def file_publisher(call_id: str, root: Path | None = None) -> Callable[[dict], N
         tmp = root / f".{call_id}.json.tmp"
         tmp.write_text(json.dumps(record, indent=1))
         tmp.replace(root / f"{call_id}.json")
+        intent_loop_view.publish(record, root.parent / "tv-artifacts")
     return publish
