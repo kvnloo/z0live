@@ -1,4 +1,4 @@
-"""N216 replay: the 13 false claims of the 11-27 23:42 call (R2 audit, ~/.hermes/profiles/tek/workspace/z0live-loop/
+"""N216 replay: the 13 false claims of the 11-27 23:42 call (R2 audit, <private:local-path>/workspace/z0live-loop/
 R2-REPORT.md, register rows 234227 FALSE) go back through the path that produced each one, with the live records as
 they stood at that minute. Each must come out corrected from the records or refused ("I can't confirm that").
 
@@ -101,7 +101,7 @@ class Replay(unittest.IsolatedAsyncioTestCase):
         cron.write_text(json.dumps({"jobs": [TV_CRON, VOICE_CRON]}))
         rubric = self.tmp / "history.jsonl"
         rubric.write_text(json.dumps(RUBRIC) + "\n")
-        call = live.Call(live.Manager(None), profile="tek")
+        call = live.Call(live.Manager(None), profile="<private:profile-name>")
         call.status_sources = ls.Sources(conductor=state, cron=cron, rubric=rubric, kanban=lambda: list(CARDS),
                                          jobs=lambda: [])
         call.status_clock = lambda: CALL_START + at
@@ -214,6 +214,13 @@ class Replay(unittest.IsolatedAsyncioTestCase):
             self.assertIn("correction: As of 23:49:19: Answer lanes attached:", self.spoken(sent))
         finally:
             await call.close("test")
+
+    async def test_a_fast_lane_speaks_what_the_gate_keeps(self):
+        # 12-04 call: one unsupported sentence ("no workers are running") muted the fast lane's whole partial answer.
+        said, _ = await self.run_path("T", 412, AT_412, "A quick lane is still pulling your running work and open "
+                                      "errors. It has partial results, and no workers are running on this call.", "")
+        self.assertIn("A quick lane is still pulling your running work and open errors.", said)
+        self.assertNotIn("no workers", said)
 
     async def test_completion_worded_as_doing_a_round_still_needs_proof(self):
         said, _ = await self.run_path("B", 412, AT_412, "The orchard monitor did its second round at 11:20 PM.",

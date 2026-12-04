@@ -2829,14 +2829,14 @@ class Call:
         began = time.monotonic()
         if getattr(self, "multi", None):
             if self.pending_delegations or self.closed:
-                self.speak_for(did, "The guest profile is busy. Please try again in a moment.")
+                self.speak_for(did, "The <private:profile-name> profile is busy. Please try again in a moment.")
                 return
             job = asyncio.current_task()
             self.pending_delegations.add(job)
             try:
                 answer = await ask_guest_host(self.manager.http, "guest", self.id, request, shared_room=True)
             except Exception:  # A missing or unavailable guest host leaves the shared call isolated.
-                answer = "The guest profile is unavailable."
+                answer = "The <private:profile-name> profile is unavailable."
             finally:
                 self.pending_delegations.discard(job)
             self.speak_for(did, answer)
@@ -3677,8 +3677,15 @@ class Call:
         _, text = await one("fast") if cfg.get("fast") else ("fast", "")
         fast = None
         if text and current():
-            if (live_status.topics(request) or self.claims_work(text) or tiers.HANDOFF.search(text)
-                    or await self.gate_claims(did, text, "tier_fast") != text):
+            held = bool(live_status.topics(request) or self.claims_work(text) or tiers.HANDOFF.search(text))
+            if not held:
+                # The proof gate drops a fast lane's unsupported status sentences; the rest of its words still speak.
+                # Held when nothing is left or the gate put a record's line in (a tool-free lane never speaks those).
+                gated = await self.gate_claims(did, text, "tier_fast")
+                split = lambda t: re.split(r"(?<=[.!?])\s+", " ".join(t.split()))  # noqa: E731
+                held = not gated.strip() or not set(split(gated)) <= set(split(text))
+                text = text if held else gated
+            if held:
                 self.trace("lanes.tier_claim_held", did=did, tier="fast")
             elif current() and not self.__dict__.get("spoken_for", {}).get(did):
                 fast = TierSpeech(speech_scrub.scrub_speech(text), time.monotonic())
