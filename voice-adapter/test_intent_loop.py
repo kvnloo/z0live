@@ -50,7 +50,7 @@ class LoopUnitTest(unittest.TestCase):
         self.assertEqual((r1.card, r1.receipt["status"]), (CARD_A, "running"))  # one card: the first named
         [(act, _)] = self.loop.grok_said("Accept. That card serves the money loop.")
         self.assertEqual(act, "grok_turn")  # asks Grok for round 2's priority
-        self.loop.grok_said("Cut the queue Kevin triages to ten cards.")
+        self.loop.grok_said("Cut the queue the owner triages to ten cards.")
         self.loop.hermes_answered(f"{CARD_B} is done: the queue is capped.")
         [(act, text)] = self.loop.grok_said("Redirect: prove it on the TV instead.")
         self.assertEqual(act, "primary_note")
