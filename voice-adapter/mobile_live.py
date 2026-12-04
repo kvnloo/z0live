@@ -368,6 +368,7 @@ POLITE_LEAD = re.compile(r"^\W*(?:(?:and|so|okay|ok|well|please)\W+)*(?:can|coul
                          r"i need you to|i want you to|you should|please)\b", re.I)
 DEVICE_CHECK = re.compile(r"\b(?:look at|check|inspect|see|screenshot|read)\b.{0,50}\b(?:screen|phone|display)\b", re.I)
 ACTION_ACK = "Got it. I'll let you know what Hermes finds."
+ACK_LANE_SECONDS = 2.0  # an action's lane ack must land this fast, else the fixed ack is said
 DEVICE_ACK = "Got it. You want Hermes to check what you're seeing."
 # An answer that says it did NOT do the work is honest as it is: no caveat, and the item is blocked, not promised.
 NEGATED = re.compile(r"\b(did not|didn't|could not|couldn't|can't|cannot|unable|wasn't able|was not able|haven't|hasn't|have not|"
@@ -2877,7 +2878,7 @@ class Call:
             self.latest_did = did  # an older question's lanes go quiet once this one starts
             action = request_kind(request) == "action" or bool(DEVICE_CHECK.search(request))
             if action and TIERS_ON and not self.approvals:
-                self.action_ack(did, request)
+                self.spawn(self.tier_lanes(did, request, action=True))
             if action and TIERS_ON and not self.multi and not self.leg and not self.approvals:
                 self.spawn(self.call_workers(did, request))
             self.watch_lane_cards(did, request)
@@ -3536,13 +3537,14 @@ class Call:
         # Never turn a proof warning into a purported result.
         return summary if summary and await self.gate_claims(did, summary, source) == summary else ""
 
-    def action_ack(self, did, request):
+    def action_ack(self, did, request, lane_line=""):
+        """One ack per action: the lane's own line when it made one in time, else the fixed line."""
         acks = self.__dict__.setdefault("action_acks", set())
         if self.closed or self.latest_did != did or did in acks:
             return
         acks.add(did)
-        text = DEVICE_ACK if DEVICE_CHECK.search(request) else ACTION_ACK
-        self.trace("lanes.action_ack", did=did, text=text)
+        text = lane_line or (DEVICE_ACK if DEVICE_CHECK.search(request) else ACTION_ACK)
+        self.trace("lanes.action_ack", did=did, text=text, source="lane" if lane_line else "fixed")
         self.speak_for(did, text)
 
     async def call_workers(self, did, request):
@@ -3634,8 +3636,9 @@ class Call:
                 job.cancel()
         return False
 
-    async def tier_lanes(self, did, request):
-        """Offer fast speech once, then have the existing slower lanes check its central fact."""
+    async def tier_lanes(self, did, request, *, action=False):
+        """Offer fast speech once, then have the existing slower lanes check its central fact. An action ask gets
+        only the fast lane's ACK (or the fixed one after ACK_LANE_SECONDS): its work is already running."""
         began = time.monotonic()
         releases = getattr(self.manager, "lane_releases", None)
         chosen = await releases.active() if releases else LaneRelease(RELEASE, tiers)
@@ -3656,7 +3659,7 @@ class Call:
 
         # An owner ask with a live-state, diagnosis, card or history facet is answered by key from role lanes; when no
         # key fits, the fast answer race below still runs.
-        if (cfg and getattr(self, "profile", "guest") != "guest" and hasattr(lanes, "roles_for")
+        if (cfg and not action and getattr(self, "profile", "guest") != "guest" and hasattr(lanes, "roles_for")
                 and lanes.roles_for(request)
                 and await self.read_lanes(did, request, lanes, cfg, context, chosen.sha, began)):
             return
@@ -3671,10 +3674,24 @@ class Call:
                        release_sha=chosen.sha, s=round(time.monotonic() - began, 3))
             return name, text
 
-        slow = [name for name in lanes.DEADLINE if name != "fast" and cfg.get(name)]
+        slow = [] if action else [name for name in lanes.DEADLINE if name != "fast" and cfg.get(name)]
         if slow:
             self.recall_start(did, request)
-        _, text = await one("fast") if cfg.get("fast") else ("fast", "")
+        text = ""
+        if cfg.get("fast"):
+            try:
+                _, text = await asyncio.wait_for(one("fast"), ACK_LANE_SECONDS if action else None)
+            except TimeoutError:
+                self.trace("lanes.ack_late", did=did, s=ACK_LANE_SECONDS)
+        ack = tiers.ack_of(text) if text else None
+        if action:
+            self.action_ack(did, request, ack or "")
+            return
+        if ack is not None:
+            if ack and current() and not self.__dict__.get("spoken_for", {}).get(did):
+                self.trace("lanes.spoken", did=did, tier="fast", ack=True, text=ack)
+                self.speak_for(did, ack, lane=True)
+            return
         fast = None
         if text and current():
             if (live_status.topics(request) or self.claims_work(text) or tiers.HANDOFF.search(text)
