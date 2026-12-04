@@ -43,7 +43,8 @@ STYLE = """<style>
 body{margin:0;background:#1e2030;color:#e6e9f5;font:28px/1.35 system-ui,sans-serif;padding:48px 64px}
 header{margin-bottom:28px} h1{font-size:44px;margin:0 0 8px} .sub{color:#9aa3c7;font-size:24px}
 .label{display:inline-block;background:#b0413e;color:#fff;border-radius:6px;padding:2px 10px;font-size:20px;margin-left:12px}
-.rounds{display:grid;grid-template-columns:repeat(auto-fit,minmax(560px,1fr));gap:28px}
+.rounds{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(560px,100%),1fr));gap:28px}
+@media (max-width:700px){body{font-size:19px;padding:20px 16px} h1{font-size:30px} .rid{font-size:17px} dt{font-size:14px}}
 article{background:#272a3f;border-radius:14px;padding:24px 28px;border-left:8px solid #5b6290}
 article.accept{border-left-color:#4fb07a} article.redirect{border-left-color:#d9a441}
 .rid{font:600 24px ui-monospace,monospace;color:#c3c9ee} dt{color:#9aa3c7;font-size:20px;margin-top:14px;text-transform:uppercase;letter-spacing:.06em}
@@ -89,7 +90,8 @@ def page(record: dict) -> str:
     refresh = "" if state in SETTLED else '<meta http-equiv="refresh" content="3">'
     tag = "" if label == "live" else f'<span class="label">{html.escape(label or "unlabelled")}, not a live call</span>'
     body = "".join(_round(r) for r in rounds) or '<p class="pending">Waiting for round 1.</p>'
-    return (f'<!doctype html><html><head><meta charset="utf-8">{refresh}'
+    return (f'<!doctype html><html><head><meta charset="utf-8">'
+            f'<meta name="viewport" content="width=device-width,initial-scale=1">{refresh}'
             f'<title>Intent loop · {len(rounds)} of {int(record.get("max_rounds", 2))} rounds</title>{STYLE}</head>'
             f'<body data-call="{html.escape(str(record.get("call_id", "")))}"><header>'
             f'<h1>Intent loop{tag}</h1><div class="sub">{html.escape(str(record.get("call_id", "")))} · {html.escape(state)}</div>'
