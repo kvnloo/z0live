@@ -93,5 +93,113 @@ class Routing(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call.spoke, ["About 70 C."])
 
 
+def key_picker(key):
+    """A lane model that picks `key` from any reply-key menu and SKIPs a free answer race."""
+    return recording_ask(lambda system: key if "Return exactly one key" in system else "SKIP")
+
+
+class CannedOnce(unittest.IsolatedAsyncioTestCase):
+    # Fits every handoff's gate, so each key is on the menu for both asks.
+    ASK = "Why is that card blocked, and what's the ETA?"
+
+    async def test_one_call_never_speaks_the_same_canned_line_twice(self):
+        cfg = {"fast": FIVE[:3]}
+        canned = {**lane_replies.HANDOFFS, **lane_replies.ADVICE}
+        for key, text in canned.items():
+            with self.subTest(key=key):
+                call = OwnerCall()
+                ask, _ = key_picker(key)
+                with (mock.patch.object(tiers, "ask", ask), mock.patch.object(tiers, "load", lambda: cfg),
+                      mock.patch.object(lane_replies, "work_facts", lambda request: {}, create=True)):
+                    for did in ("d1", "d2"):
+                        call.latest_did = did
+                        await call.tier_lanes(did, self.ASK)
+                self.assertEqual(call.spoke.count(text), 1, call.spoke)
+
+
+class WorkQuestions(unittest.IsolatedAsyncioTestCase):
+    """Call 200328: a work question got the work_status deferral twice because the menu had no live work fact."""
+    T38 = ("Can you pull up all running work  and all recurring failures, and uh, how we are cleaning up Rot and "
+           "overall session history and uh, yeah")
+    T122 = "What do you mean pruning's on, but nothing's old enough to delete? Is the work done"
+    FACTS = {"running_cards": "Kanban has 18 cards running: 14 on default, 4 on z0live."}
+
+    async def menu_for(self, request, facts):
+        call, menus = OwnerCall(), []
+
+        async def ask(http, binding, system, user, timeout):
+            menus.append(system)
+            return {"text": "running_cards" if "running_cards:" in system else "SKIP", "first_s": 0.1}
+        with (mock.patch.object(tiers, "ask", ask), mock.patch.object(tiers, "load", lambda: {"fast": FIVE[:3]}),
+              mock.patch.object(lane_replies, "work_facts", lambda request: facts)):
+            await call.tier_lanes("d1", request)
+        return call, menus
+
+    async def test_a_work_question_speaks_a_live_work_fact(self):
+        call, menus = await self.menu_for(self.T38, self.FACTS)
+        self.assertEqual(call.spoke, [self.FACTS["running_cards"]])
+        self.assertNotIn("work_status:", menus[0])
+
+    async def test_the_blocker_deferral_is_not_offered_for_a_question_it_does_not_fit(self):
+        for request in (self.T38, self.T122):
+            with self.subTest(request=request):
+                call, menus = await self.menu_for(request, {})
+                self.assertTrue(menus)
+                self.assertTrue(all("work_status:" not in m for m in menus))
+                self.assertNotIn(lane_replies.HANDOFFS["work_status"], call.spoke)
+
+
+
+class DeferralOwner(OwnerCall):
+    """An owner call that also takes Hermes's early FINDING and final answer."""
+    offer_finding = test_tiers.live.Call.offer_finding
+    finish_finding = test_tiers.live.Call.finish_finding
+
+    async def lanes_pick(self, key, request, facts=None):
+        ask, _ = recording_ask(lambda system: key if "exactly one key" in system else "SKIP")
+        read = mock.AsyncMock(return_value=(facts or {}, "game bridge" if facts else None))
+        with (mock.patch.object(tiers, "ask", ask), mock.patch.object(tiers, "load", lambda: {"fast": FIVE[:3]}),
+              mock.patch.object(game_facts, "read", read), mock.patch.object(lane_replies, "work_facts", lambda r: {})):
+            await self.tier_lanes("d1", request)
+
+
+BLOCKED_ASK = "Is the sample export task blocked?"
+FINDING = "The sample export finished two of three steps."
+
+
+class Deferral(unittest.IsolatedAsyncioTestCase):
+    """A deferral ("Hermes needs to check ...") states no finding, so it never makes Hermes's answer a correction."""
+
+    async def test_a_deferral_is_not_a_finding_so_the_early_finding_is_spoken(self):
+        call = DeferralOwner()
+        await call.lanes_pick("work_status", BLOCKED_ASK)
+        self.assertEqual((call.spoke, call.findings), ([lane_replies.HANDOFFS["work_status"]], {}))
+        await call.offer_finding("d1", f"FINDING: {FINDING} Checking", action=False)
+        self.assertEqual(call.spoke[1:], [FINDING])
+        self.assertEqual(call.finish_finding("d1", f"FINDING: {FINDING} One step remains."), "One step remains.")
+
+    async def test_the_final_answer_after_a_deferral_is_not_called_a_correction(self):
+        call = DeferralOwner()
+        await call.lanes_pick("work_status", BLOCKED_ASK)
+        self.assertEqual(call.finish_finding("d1", FINDING), FINDING)
+        self.assertNotIn("delegation.correction", call.events)
+
+    async def test_no_deferral_key_is_stored_as_a_finding(self):
+        replies = lane_replies.choices({}, {}, None, request=BLOCKED_ASK)
+        for key in (k for k, reply in replies.items() if reply.kind == "deferral"):
+            with self.subTest(key):
+                call = DeferralOwner()
+                await call.lanes_pick(key, BLOCKED_ASK)
+                self.assertEqual((call.spoke, call.findings), ([replies[key].text], {}))
+                self.assertEqual(call.finish_finding("d1", FINDING), FINDING)
+
+    async def test_a_sourced_reading_is_still_a_finding_that_a_different_final_corrects(self):
+        call = DeferralOwner()
+        reading = "The game reports mode: practice."
+        await call.lanes_pick("mode", "Which game mode is this?", {"mode": reading})
+        self.assertEqual(call.findings, {"d1": reading})
+        self.assertEqual(call.finish_finding("d1", "The mode is free play."), "correction: The mode is free play.")
+
+
 if __name__ == "__main__":
     unittest.main()

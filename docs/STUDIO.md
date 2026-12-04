@@ -327,12 +327,12 @@ Run the guest's API-only Hermes host separately from the primary host on `:8644`
 ```sh
 Z0LIVE_HERMES_SOURCE="$HOME/.hermes/hermes-agent" \
 Z0LIVE_HERMES_BIN="$HOME/.hermes/hermes-agent/.hermes/bin/hermes" \
-python3 desktop/hermes_host.py --profile guest
+python3 desktop/hermes_host.py --profile <private:profile-name>
 ```
 
-This binds `127.0.0.1:18644` and `HERMES_HOME=~/.hermes/profiles/guest` without starting messaging or
+This binds `127.0.0.1:18644` and `HERMES_HOME=<private:local-path>` without starting messaging or
 schedulers. Use a sandboxed profile made for guests, never the owner's: no memory, skills, MCP, credentials
-or host tools (on the Studio, the `guest` profile: `platform_toolsets.api_server: []`, `memory_enabled: false`).
+or host tools (on the Studio, the `<private:profile-name>` profile: `platform_toolsets.api_server: []`, `memory_enabled: false`).
 Set `voices.json` `profile` to the same name; the adapter reads `~/.config/z0live/guest-hosts/<profile>.key`. The host creates a private profile-specific API key. The guest uses a fresh Hermes voice session
 per call. It never falls back to the primary's chat if its host is unavailable. If you change the host's
 `--port`, match it with `Z0LIVE_GUEST_HOST_PORT` in the voice adapter.
@@ -393,10 +393,10 @@ group's earlier turns, and the chat shows in the app under its project. A reques
 word stays in the call's last group for 5 minutes (`Z0LIVE_TOPIC_STICKY_SECONDS`).
 
 A new group chat's first turn gets the anchored chat's memory. Its first turn on each call gets the
-call brief. Later turns get only the call's last few lines and the ledger. A turn that lands while
-the group chat is busy is queued behind the running turn (`queued: true`); it never steers into it.
-Past `Z0LIVE_TOPIC_DEPTH` (2) requests in one group, or when the dashboard refuses before the submit,
-the request runs beside the chat as a background agent, as it did before. Traces:
+call brief. Later turns get only the call's last few lines and the ledger. A request that lands while
+the group chat is running a turn (this adapter's from any call, or one typed in the app) is not
+queued behind it: queued turns waited out the running turn, 57-216 s on call 123234. It runs beside
+the chat as a background agent at once, as it does when the dashboard refuses before the submit. Traces:
 `delegation.topic` (group, why, chat, created, status), `delegation.topic_overflow` and
 `delegation.topic_refused`. Groups can be replaced with `~/.config/z0live/topic-groups.json`.
 `Z0LIVE_TOPIC_SESSIONS=0` turns the whole feature off.
