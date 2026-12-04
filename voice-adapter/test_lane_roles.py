@@ -93,5 +93,74 @@ class Routing(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call.spoke, ["About 70 C."])
 
 
+class DeferralOwner(OwnerCall):
+    """An owner call that also takes Hermes's early FINDING and final answer."""
+    offer_finding = test_tiers.live.Call.offer_finding
+    finish_finding = test_tiers.live.Call.finish_finding
+
+    async def lanes_pick(self, key, request, facts=None):
+        ask, _ = recording_ask(lambda system: key if "exactly one key" in system else "SKIP")
+        read = mock.AsyncMock(return_value=(facts or {}, "game bridge" if facts else None))
+        with (mock.patch.object(tiers, "ask", ask), mock.patch.object(tiers, "load", lambda: {"fast": FIVE[:3]}),
+              mock.patch.object(game_facts, "read", read)):
+            await self.tier_lanes("d1", request)
+
+
+BLOCKED_ASK = "Is the sample export task blocked?"
+FINDING = "The sample export finished two of three steps."
+
+
+class Deferral(unittest.IsolatedAsyncioTestCase):
+    async def test_a_deferral_is_not_a_finding_so_the_early_finding_is_spoken(self):
+        call = DeferralOwner()
+        await call.lanes_pick("work_status", BLOCKED_ASK)
+        self.assertEqual((call.spoke, call.findings), ([lane_replies.HANDOFFS["work_status"]], {}))
+        await call.offer_finding("d1", f"FINDING: {FINDING} Checking", action=False)
+        self.assertEqual(call.spoke[1:], [FINDING])
+        self.assertEqual(call.finish_finding("d1", f"FINDING: {FINDING} One step remains."), "One step remains.")
+
+    async def test_the_final_answer_after_a_deferral_is_not_called_a_correction(self):
+        call = DeferralOwner()
+        await call.lanes_pick("work_status", BLOCKED_ASK)
+        self.assertEqual(call.finish_finding("d1", FINDING), FINDING)
+        self.assertNotIn("delegation.correction", call.events)
+
+    async def test_no_deferral_key_is_stored_as_a_finding(self):
+        replies = lane_replies.choices({}, {}, None)
+        for key in (k for k, reply in replies.items() if reply.kind == "deferral"):
+            with self.subTest(key):
+                call = DeferralOwner()
+                await call.lanes_pick(key, BLOCKED_ASK)
+                self.assertEqual((call.spoke, call.findings), ([replies[key].text], {}))
+
+    async def test_a_sourced_reading_is_still_a_finding_that_a_different_final_corrects(self):
+        call = DeferralOwner()
+        reading = "The game reports mode: practice."
+        await call.lanes_pick("mode", "Which game mode is this?", {"mode": reading})
+        self.assertEqual(call.findings, {"d1": reading})
+        self.assertEqual(call.finish_finding("d1", "The mode is free play."), "correction: The mode is free play.")
+
+
+class WorkStatusScope(unittest.IsolatedAsyncioTestCase):
+    def offered(self, request):
+        return "work_status" in lane_replies.choices({}, {}, None, request=request)
+
+    def test_only_a_blocker_or_timing_question_offers_it(self):
+        for request in (BLOCKED_ASK, "What's the ETA on the export?", "How long until the sample build lands?",
+                        "Why is the importer stuck?", "What are we waiting on?", "Is it done yet?",
+                        "When will the docs task finish?", "Any blockers on the sample project?"):
+            with self.subTest(request):
+                self.assertTrue(self.offered(request))
+        for request in ("Pull up all running work and recurring failures.", "Show me the status of every task.",
+                        "List the agents that are working right now.", "Summarize research progress."):
+            with self.subTest(request):
+                self.assertFalse(self.offered(request))
+
+    async def test_a_lane_cannot_pick_it_for_a_running_work_listing(self):
+        call = DeferralOwner()
+        await call.lanes_pick("work_status", "Pull up all running work and recurring failures.")
+        self.assertEqual((call.spoke, call.findings), ([], {}))
+
+
 if __name__ == "__main__":
     unittest.main()
