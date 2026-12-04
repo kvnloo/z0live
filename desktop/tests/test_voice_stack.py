@@ -566,6 +566,29 @@ class StackTests(unittest.TestCase):
         self.assertEqual(request["requested_model"], "literal-model")
         self.assertNotIn("confirmed_runtime_lock", Host()._create_agent())
 
+    def test_native_host_never_writes_gateway_runtime_status(self):
+        from native_policy import NoGatewayStatus, PinnedVoiceRuns
+
+        writes = []
+
+        class Base:
+            def _write_runtime_status_safe(self, context, **kwargs):
+                writes.append(context)
+
+            def _publish_runtime_status(self):
+                self._write_runtime_status_safe("api_server_heartbeat", platform_state="connected")
+
+        class Host(PinnedVoiceRuns, NoGatewayStatus, Base):
+            pass
+
+        host = Host()
+        host._publish_runtime_status()
+        for context in ("connected", "disconnected", "fatal"):
+            host._write_runtime_status_safe(context, platform_state=context)
+        self.assertEqual(writes, [])
+        source = (Path(__file__).resolve().parents[1] / "hermes_host.py").read_text()
+        self.assertIn("class VoiceAPIServer(PinnedVoiceRuns, NoGatewayStatus, APIServerAdapter)", source)
+
     def test_lost_child_acceptance_stays_uncertain_not_false_cancelled(self):
         reply = self.ask()
         self.wait(reply["id"])
