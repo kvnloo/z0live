@@ -13,6 +13,7 @@ import re
 import sys
 
 DATA = Path.home() / ".local/share/z0live"
+OWNER = "tek"  # only the owner bot's calls are scored
 STATUS = {f"delegation.{kind}": kind for kind in ("receipt", "progress", "cap", "status")}
 PATHS = {"delegation.hermes": "cli", "delegation.api": "api",
          "delegation.chat": "chat", "delegation.memory": "background",
@@ -263,7 +264,7 @@ def count_repeat(score, key, recent, wall, tokens):
 def analyze(path, conductor, lane_root, recent, recent_turns, read_ledger=None):
     stream = iter(rows(path))
     first = next(stream, {})
-    if first.get("ev") != "call.created" or first.get("profile") != "tek":
+    if first.get("ev") != "call.created" or first.get("profile") != OWNER:
         return None
     score = Score()
     call = path.stem.split("-", 1)[-1]

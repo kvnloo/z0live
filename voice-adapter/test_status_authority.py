@@ -9,7 +9,7 @@ import mobile_live as live
 
 
 def make_call():
-    call = live.Call(live.Manager(None), profile="tek")
+    call = live.Call(live.Manager(None), profile="owner")
     call.live_records = True
     return call
 

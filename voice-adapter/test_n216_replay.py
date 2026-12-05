@@ -1,4 +1,4 @@
-"""N216 replay: the 13 false claims of the 11-27 23:42 call (R2 audit, ~/.hermes/profiles/tek/workspace/z0live-loop/
+"""N216 replay: the 13 false claims of the 11-27 23:42 call (R2 audit, the owner bot's workspace z0live-loop/
 R2-REPORT.md, register rows 234227 FALSE) go back through the path that produced each one, with the live records as
 they stood at that minute. Each must come out corrected from the records or refused ("I can't confirm that").
 
@@ -101,7 +101,7 @@ class Replay(unittest.IsolatedAsyncioTestCase):
         cron.write_text(json.dumps({"jobs": [TV_CRON, VOICE_CRON]}))
         rubric = self.tmp / "history.jsonl"
         rubric.write_text(json.dumps(RUBRIC) + "\n")
-        call = live.Call(live.Manager(None), profile="tek")
+        call = live.Call(live.Manager(None), profile="owner")
         call.status_sources = ls.Sources(conductor=state, cron=cron, rubric=rubric, kanban=lambda: list(CARDS),
                                          jobs=lambda: [])
         call.status_clock = lambda: CALL_START + at

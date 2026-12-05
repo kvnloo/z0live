@@ -1,4 +1,4 @@
-z0live call regressions receipt, 2026-12-02, host studio.local, code commit a5012e7 (PR kvnloo/z0live#262)
+z0live call regressions receipt, 2026-12-02, on the Studio host, code commit a5012e7 (PR kvnloo/z0live#262)
 trace store (read-only): ~/.local/share/z0live/voice-traces
 
 ## trace inventory
