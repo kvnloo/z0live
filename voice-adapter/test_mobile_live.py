@@ -9,7 +9,7 @@ import unittest
 
 # Unit tests never spawn a real lane or driver: tests patch live.run_hermes and use fake relays.
 os.environ.setdefault('HERMES_MOBILE_VOICE_LIAISON', '0')
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import web, ClientSession
 from aiohttp.test_utils import TestServer
@@ -182,6 +182,87 @@ class HostDelegationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(live.profile_name('default'), '')
 
 
+class CommitAskTests(unittest.IsolatedAsyncioTestCase):
+    """A commit, version, SHA or branch ask keeps its hashes in the words the voice is handed (synthetic hashes)."""
+    ANSWER = 'main is at commit aaa1111; the release branch is at bbb2222.'
+
+    async def spoken(self, request):
+        call = live.Call(live.Manager(None), profile='')
+        call.protocol.seen.append('d1')
+        sent = []
+        call.send = lambda event, to_provider=False: sent.append(event)
+        with patch.object(live, 'run_hermes', return_value=self.ANSWER), \
+                patch.object(live.Call, 'tier_lanes', AsyncMock()):
+            await call.host_delegate('d1', request)
+        await call.close('test')
+        return ' '.join(c['text'] for e in sent for c in e.get('content', []))
+
+    def test_which_asks_want_commits(self):
+        for request in ('which commit is main on?', "what's the deployed SHA", 'what version is live?',
+                        'which branch has the fix?', 'what changed in the diff?', 'is the release tagged?'):
+            self.assertTrue(live.asks_for_commits(request), request)
+        for request in ('weather?', 'how many lanes are running?', 'what did I ask for earlier?'):
+            self.assertFalse(live.asks_for_commits(request), request)
+
+    async def test_a_commit_ask_hears_its_hashes(self):
+        text = await self.spoken('which commits are on main and the release branch?')
+        self.assertIn('aaa1111', text)
+        self.assertIn('bbb2222', text)
+
+    async def test_any_other_ask_still_hears_no_hash(self):
+        text = await self.spoken('what changed today?')
+        self.assertNotIn('aaa1111', text)
+        self.assertIn('the release branch is at', text)
+
+
+class CappedAnswerTests(unittest.IsolatedAsyncioTestCase):
+    """The cap line promises "you'll hear it here": Hermes's late answer is said even after a fast lane spoke."""
+    ANSWER = 'The sample importer needs a schema change and a backfill; both are small.'
+
+    async def run_capped(self, *, capped=True, newer_ask=False, answer=None):
+        call = live.Call(live.Manager(None), profile='')
+        call.protocol.seen.extend(['d1', 'd2'])
+        sent = []
+        call.send = lambda event, to_provider=False: sent.append(event)
+
+        def hermes(request, profile, own_lane=False):
+            # While Hermes worked: a fast lane spoke and was heard, then the cap line went out.
+            call.tier_speech['d1'] = live.TierSpeech('The importer looks fine.', 0.0, heard=True)
+            call.__dict__.setdefault('spoken_for', {}).setdefault('d1', []).append('The importer looks fine.')
+            if capped:
+                call.__dict__.setdefault('capped_dids', set()).add('d1')
+            if newer_ask:
+                call.latest_did = 'd2'
+            return answer or self.ANSWER
+
+        with patch.object(live, 'run_hermes', side_effect=hermes), patch.object(live.Call, 'tier_lanes', AsyncMock()):
+            await call.host_delegate('d1', 'what does the sample importer need?')
+        await call.close('test')
+        return ' '.join(c['text'] for e in sent for c in e.get('content', [])), call
+
+    async def test_a_capped_answer_is_said_after_a_heard_fast_lane(self):
+        text, call = await self.run_capped()
+        self.assertIn(self.ANSWER, text)
+        self.assertEqual(call.counts['host_delegation_covered'], 0)
+        self.assertEqual(call.counts['host_delegation_capped_answer'], 1)
+        self.assertNotIn('d1', call.__dict__.get('capped_dids', ()))
+
+    async def test_a_capped_answer_is_said_after_a_newer_ask(self):
+        text, call = await self.run_capped(newer_ask=True)
+        self.assertIn(self.ANSWER, text)
+        self.assertEqual(call.counts['host_delegation_covered'], 0)
+
+    async def test_an_uncapped_answer_after_a_heard_fast_lane_stays_covered(self):
+        text, call = await self.run_capped(capped=False)
+        self.assertNotIn(self.ANSWER, text)
+        self.assertEqual(call.counts['host_delegation_covered'], 1)
+
+    async def test_a_capped_answer_that_repeats_the_lane_is_not_said_twice(self):
+        text, call = await self.run_capped(answer='The importer looks fine.')
+        self.assertEqual(text, '')
+        self.assertEqual(call.counts['host_delegation_covered'], 1)
+
+
 class SpeakFirstGateTests(unittest.IsolatedAsyncioTestCase):
     async def test_voice_is_silent_until_the_phone_sends_sound(self):
         import av
@@ -331,7 +412,7 @@ class NoLinkedChatTests(unittest.IsolatedAsyncioTestCase):
     newest chat; the CLI is only for when the dashboard cannot be reached."""
 
     async def call(self):
-        call = live.Call(live.Manager(None), profile='tek')
+        call = live.Call(live.Manager(None), profile='<private:profile-name>')
         call.token = 'tok'
         sent = []
         call.send = lambda event, to_provider=False, **kw: sent.append(event)
@@ -418,7 +499,7 @@ class CrossBriefTests(unittest.IsolatedAsyncioTestCase):
     agents get it too. A slow store never holds the call up."""
 
     async def test_the_brief_reaches_background_agents_and_a_slow_store_is_skipped(self):
-        call = live.Call(live.Manager(None), profile='tek')
+        call = live.Call(live.Manager(None), profile='<private:profile-name>')
         self.addAsyncCleanup(call.close, 'test')
         traced, trace = [], call.trace
 
@@ -941,8 +1022,8 @@ class OneFastLaneTests(unittest.IsolatedAsyncioTestCase):
         call, flags, sent, took = await self.delegate(relay, 0.6)
         self.assertEqual(flags, [True])  # FAST_LANE_OFF: the profile plugin starts no second lane
         self.assertEqual(len(sent), 1)
-        self.assertIn('detached HEAD.', sent[-1])  # the commit hash is not words for a voice (speech_scrub)
-        self.assertNotIn('2dd8589', sent[-1])
+        # A branch ask keeps the commit hash it asked about (asks_for_commits); other asks still scrub it.
+        self.assertIn('detached HEAD (2dd8589).', sent[-1])
         self.assertLess(took, 1.2)  # the lane wait never runs before the driver (it used to add up to 9.5 s)
 
     async def test_driver_first_cancels_the_lane_and_speaks_once(self):
