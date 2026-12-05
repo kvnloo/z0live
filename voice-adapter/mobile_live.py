@@ -3579,7 +3579,8 @@ class Call:
 
     async def read_lanes(self, did, request, lanes, cfg, context, release_sha, began):
         """A private ask about live state: each lane selects one key, a sourced reading or a bounded deferral, and the
-        adapter supplies the words. Unverified model prose never reaches speech on this path. True once one is said."""
+        adapter supplies the words. Unverified model prose never reaches speech on this path. True once one is said.
+        Only a reading or advice counts as the request's finding; a deferral states none."""
         async def game():
             return await game_facts.read(self.manager.http) if game_facts.GAME.search(request) else ({}, None)
 
@@ -3597,7 +3598,7 @@ class Call:
 
         (facts, source), tv, card = await asyncio.gather(game(), screen(), task_status())
         self.trace("lanes.live_read", did=did, source=source, keys=sorted(facts), s=round(time.monotonic() - began, 3))
-        choices = lane_replies.choices(cfg, facts, source, tv, card)
+        choices = lane_replies.choices(cfg, facts, source, tv, card, request=request)
 
         def offer(key, lane):
             if (key not in choices or self.closed or getattr(self, "latest_did", did) != did
@@ -3605,7 +3606,8 @@ class Call:
                     or self.__dict__.get("spoken_for", {}).get(did)):
                 return False
             reply = choices[key]
-            self.findings[did] = reply.text
+            if reply.kind != "deferral":  # Hermes's early FINDING and final answer must not be held against a deferral
+                self.findings[did] = reply.text
             self.trace("lanes.spoken", did=did, tier=lane, source=reply.source, key=key, kind=reply.kind,
                        release_sha=release_sha, s=round(time.monotonic() - began, 3), text=reply.text)
             self.speak_for(did, reply.text, lane=True)

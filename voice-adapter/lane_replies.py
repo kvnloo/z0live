@@ -44,6 +44,10 @@ ADVICE = {
 
 
 CARD_ID = re.compile(r"\bt_[0-9a-f]{8}\b")
+# The work_status deferral answers only a blocker or timing question, not a request to list or show running work.
+BLOCKER_OR_ETA = re.compile(
+    r"\b(?:ETA|block(?:ed|er|ers|ing)|stuck|stall(?:ed|ing|s)?|waiting (?:on|for)|holding (?:\w+ )?up|hold-?up|"
+    r"how (?:long|soon|much longer)|when(?:'s| is| are| will| can| should)|(?:done|ready|finished|merged) yet)\b", re.I)
 
 
 def read_card(card_id):
@@ -54,7 +58,7 @@ def read_card(card_id):
         return None
 
 
-def choices(cfg, facts, source, tv=None, card=None):
+def choices(cfg, facts, source, tv=None, card=None, request=None):
     out = {key: Reply(text, source) for key, text in facts.items()}
     if tv and (page := game_facts.value(tv.get("page"))):
         out["tv_page"] = Reply(f"The TV dashboard reports its current page is {page.rstrip('.')}.", "tv /api/now")
@@ -62,5 +66,7 @@ def choices(cfg, facts, source, tv=None, card=None):
         out["card_status"] = Reply(f"Kanban marks that card {card.replace('_', ' ')}.", "kanban board")
     out["voice_inventory"] = Reply(tiers.voice_inventory_text(cfg), "effective voice layout")
     out.update({key: Reply(text, "read-only lane boundary", "deferral") for key, text in HANDOFFS.items()})
+    if request is not None and not BLOCKER_OR_ETA.search(request):
+        del out["work_status"]
     out.update({key: Reply(text, "general advice") for key, text in ADVICE.items()})
     return out
