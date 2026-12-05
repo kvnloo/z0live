@@ -88,6 +88,7 @@ import passthru  # noqa: E402 - sibling module (z0 joins the owner's other video
 import turn_slots  # noqa: E402 - sibling module (a call's bounded line of Hermes runs)
 import voice_fragments  # noqa: E402 - sibling module (F5/F7: fragments never start a run; segments coalesce)
 import topic_sessions  # noqa: E402 - sibling module (one warm Hermes chat per project group, not one per request)
+import listen_mode  # noqa: E402 - sibling module (listening / brainstorming mode: silent notes, speak when addressed)
 CHAT_CONTINUITY = os.environ.get("HERMES_MOBILE_VOICE_CHAT", "1") != "0"
 TTFT_MODEL = os.environ.get("VOICE_TTFT_MODEL", "qwen/qwen3.8-27b")  # Groq: ~0.2 s whole answer (11-15 probe)
 # Children (claude, hermes, lanes) get their own transient scope. Inside this unit's 768M cap they pushed it
@@ -2008,6 +2009,8 @@ class Call:
         # The live environment (live_env): read at call start and re-read every live_env.POLL_SECONDS; a change (engine
         # setting, lanes, TV, guests, dispatch) goes to the live voice engine and every later lane/Hermes prompt.
         self.started_wall = time.time()
+        # Listening / brainstorming mode (listen_mode): "active" by default, where nothing below changes behaviour.
+        self.listen = listen_mode.ListenSession(self.id, started_wall=self.started_wall)
         self.client: str | None = None  # phone/desktop, from what the client sent (live_env.client_surface); None = unknown
         self.env_facts: dict | None = None
         self.env_key = ""
@@ -2196,6 +2199,12 @@ class Call:
         readback_final = False
         self.trace("rx", src="provider" if from_provider else "mobile", type=kind, event=slim(event))
         self.counts[("provider:" if from_provider else "mobile:") + kind] += 1
+        if not from_provider and kind == "session.mode.set":
+            self.mode_set(event)
+            return
+        if not from_provider and kind == "session.thinking.append" and not event.get("delegation_id"):
+            self.listen_guest(event)  # context only, and still forwarded as silent context below
+        listen_turn = None
         if room and from_provider and kind == "turn.done" and (event.get("turn") or {}).get("role") == "user":
             room.end_turn(str((event.get("turn") or {}).get("transcript") or self.protocol.turn_text["user"]))
         if from_provider and kind == "session.started":
@@ -2219,10 +2228,14 @@ class Call:
                 text = (event.get("item") or {}).get("text")
                 if isinstance(text, str) and text.strip():
                     self.trace.begin_turn()
+                    if pending_note := self.__dict__.pop("listen_note_pending", None):
+                        self.note(pending_note)  # a mode set before the first turn waits for it (latency_gate)
             elif kind == "turn.done":
                 turn = event.get("turn") or {}
                 text = turn.get("transcript", "")
                 if turn.get("role") == "user" and isinstance(text, str):
+                    listen_turn = self.listen_turn(text or self.protocol.turn_text["user"])
+                    self.trace.ambient = bool(listen_turn and listen_turn.ambient)  # no user.reaction for banter
                     self.trace.finish_turn(text or self.protocol.turn_text["user"])
                     said = text or self.protocol.turn_text["user"]
                     if said:
@@ -2230,6 +2243,8 @@ class Call:
                         final_id = str(turn.get("id") or uuid.uuid4().hex[:8])
                         self.card_turn += 1
                         self.earlier_this_turn = 0
+                    if listen_turn and listen_turn.kind != "active":  # quiet modes: only addressed words act
+                        final_action = listen_turn.request if listen_turn.kind == "addressed" else ""
                 elif turn.get("role") == "assistant" and self.ack_due:  # the voice acked a request: the gap starts
                     self.ack_due = False
                     self.status_at = time.monotonic()
@@ -2256,7 +2271,7 @@ class Call:
             did = (event.get("item") or {}).get("id")
             if isinstance(did, str) and did in self.protocol.seen and did not in self.trace.delegations:
                 self.trace.bind_delegation(did)
-        if from_provider and kind == "input_transcript.added" and not self.approvals:
+        if from_provider and kind == "input_transcript.added" and not self.approvals and not self.listen.quiet:
             self.words_at = time.monotonic()  # "go to page one" presses the TV now, not after turn.done (~2 s later)
             self.tv_nav(None, self.protocol.turn_text["user"], partial=True)
         if from_provider and isinstance(self.guest, guest_voice.GuestVoice):
@@ -2289,13 +2304,17 @@ class Call:
                     self.controlled_final = True
                     self.protocol.asked.clear()
                     self.protocol.last_request = final_action
+            if handled and listen_turn and listen_turn.kind == "addressed":
+                self.listen.claim_dispatch()  # a deterministic action answered it: no Hermes run as well
+            elif listen_turn and listen_turn.kind == "addressed":
+                self.listen.mark_started(did)  # its status answer may speak while listening
             if turn_preflight.allowed(self.profile):
                 self.spawn(self.refresh_turn_preflight(final_action, self.trace.turn_id))
             if not handled and live_status.topics(final_action) and not (
                     turn_preflight.allowed(self.profile)
                     and turn_preflight.resource_question(final_action)):
                 self.spawn(self.status_answer(did, final_action, turn=self.card_turn))
-        if self.relay and from_provider and not handled:
+        if self.relay and from_provider and not handled and not self.listen.quiet:
             if kind == "input_transcript.added" and self.protocol.turn_text["user"]:
                 self.spawn(self.relay.transcript(self.protocol.turn_text["user"], False))
             elif kind == "turn.done" and (event.get("turn") or {}).get("role") == "user" and self.protocol.last_user \
@@ -2317,8 +2336,12 @@ class Call:
             elif handled or request is None:  # deterministic action or duplicate delegation: no Hermes run
                 self.counts["host_delegation_joined"] += 1
                 self.trace("delegation.joined", did=did, request=self.protocol.last_request[:300])
+            elif self.listen.holds_delegation():  # listening: only an addressed turn runs, once, as its own words
+                self.listen_delegation(did, duplex)
             elif not duplex or duplex.may_delegate("primary", did):
                 self.spawn(self.host_delegate(did, request))
+        if listen_turn and listen_turn.kind == "addressed" and self.listen.pending_request and not self.closed:
+            self.spawn(self.listen_dispatch_later(f"listen-{final_id}", self.listen.pending_request))
         if from_provider and duplex and (duplex.floor.owner == "guest" or duplex.floor.answers["primary"]
                                          or duplex.ledger.entries):
             duplex.flush_answers()
@@ -2747,10 +2770,14 @@ class Call:
             elif time.monotonic() - self.env_sent_at >= live_env.CLOCK_REFRESH:
                 self.deliver_environment("clock")
 
-    def speak_for(self, did, text, lane=False):
+    def speak_for(self, did, text, lane=False, final=False):
         if getattr(self, "speak_mode", False):
             text = lane_cards.voice_only(text)
         if self.closed or not text.strip():
+            return
+        listen = self.__dict__.get("listen")
+        if listen and listen.quiet and (verdict := listen.speech_verdict(did, final=final)) != "speak":
+            self.listen_silenced(did, text, verdict)
             return
         self.__dict__.setdefault("spoken_for", {}).setdefault(did, []).append(text)
         # The text-to-speech boundary: the voice gets no internal id to read. spoken_for, traces and the request
@@ -2779,6 +2806,100 @@ class Call:
         for msg in self.protocol.from_mobile({"type": "session.commentary.append", "delegation_id": did, "content": text,
                                               **({"keep_commits": True} if keep else {})}):
             self.send(msg, to_provider=True)
+
+    # --- listening / brainstorming mode (listen_mode) ---------------------------------------------------------------
+
+    def listen_owner(self) -> bool:
+        """Only the owner's own call can switch modes or make asks: never a guest profile or a shared room."""
+        return not getattr(self, "multi", None) and self.profile != "guest"
+
+    @staticmethod
+    def guest_marked(event) -> bool:
+        return event.get("guest") is True or any(
+            str(event.get(k) or "").casefold() == "guest" for k in ("speaker", "role", "source", "from", "authority"))
+
+    def mode_set(self, event):
+        """Inbound session.mode.set from the owner's phone or bot channel; answered with session.mode.state."""
+        mode = listen_mode.normalize_mode(event.get("mode"))
+        if not self.listen_owner() or self.guest_marked(event):
+            self.counts["listen_mode_refused"] += 1
+            self.trace("listen.mode_refused", wanted=str(event.get("mode"))[:20], profile=self.profile)
+            return
+        raw_epoch = event.get("epoch")
+        epoch = raw_epoch if type(raw_epoch) is int else None
+        if mode and self.listen.set_mode(mode, epoch=epoch):
+            self.listen_mode_changed("data_channel")
+        else:
+            self.send(self.listen.state_event())
+
+    def listen_mode_changed(self, source):
+        mode = self.listen.mode
+        self.trace("listen.mode", mode=mode, source=source)
+        self.protocol.asked.clear()  # words from before the switch never join a later request
+        self.send(self.listen.state_event())
+        note = listen_mode.MODE_NOTES[mode]
+        if self.trace.turn_id == 0:  # nothing extra before the caller's first turn (latency_gate budget)
+            if listen_mode.is_quiet(mode):
+                self.listen_note_pending = note
+            else:
+                self.__dict__.pop("listen_note_pending", None)
+        else:
+            self.note(note)
+
+    def listen_turn(self, said):
+        """The listen-mode decision for one finished turn of the owner's speech (None for a guest call or no words)."""
+        if not said or not said.strip() or not self.listen_owner():
+            return None
+        decision = self.listen.owner_turn(said)
+        if decision.mode_event:
+            self.listen_mode_changed("voice")
+        if decision.kind != "active":
+            self.counts["listen_" + decision.kind] += 1
+            self.trace("listen.turn", kind=decision.kind, notes=len(decision.notes), chars=len(said))
+            self.protocol.asked.clear()  # ambient words never join a request; an addressed turn runs as its own
+        self.listen_emit(decision.notes)
+        return decision
+
+    def listen_guest(self, event):
+        text = event.get("content")
+        if isinstance(text, str) and text.strip() and self.listen.quiet:
+            speaker, body = listen_mode.parse_guest_envelope(text, str(event.get("speaker") or "guest"))
+            if body.strip():
+                self.listen_emit(self.listen.guest_context(body, speaker))
+
+    def listen_emit(self, notes):
+        for note in notes:
+            self.trace("listen.note", kind=note.kind, speaker=note.speaker, chars=len(note.text))
+            self.send(note.event())
+
+    def listen_delegation(self, did, duplex):
+        """A voice delegation while listening: the addressed turn's request runs once; anything else is held."""
+        routed = self.listen.claim_dispatch(did) if self.listen.quiet and self.listen.last_kind == "addressed" else None
+        if routed and (not duplex or duplex.may_delegate("primary", did)):
+            self.spawn(self.host_delegate(did, routed))
+            return
+        self.counts["listen_delegation_held"] += 1
+        self.trace("listen.delegation_held", did=did, kind=self.listen.last_kind)
+
+    async def listen_dispatch_later(self, did, request):
+        """An addressed turn the voice did not delegate within DISPATCH_GRACE_S still reaches Hermes."""
+        await self.sleep(listen_mode.DISPATCH_GRACE_S)
+        if self.closed or not self.listen.quiet or self.listen.pending_request != request:
+            return
+        self.listen.claim_dispatch(did)
+        self.trace("listen.dispatch", did=did, fallback=True)
+        await self.host_delegate(did, request)
+
+    def listen_silenced(self, did, text, verdict):
+        """A line the quiet modes keep off the air: a stale final answer becomes a summary note, the rest is dropped."""
+        self.counts["listen_speech_" + verdict] += 1
+        self.trace("listen.speech_" + verdict, did=did, chars=len(text))
+        if verdict == "note" and (note := self.listen.summary(speech_scrub.scrub_speech(text))):
+            self.listen_emit([note])
+
+    def listen_context(self, did) -> str:
+        listen = self.__dict__.get("listen")
+        return listen.context_for(did) if listen else ""
 
     def passthru_event(self, kind, event):
         """Floor + voice commands for passthru, from the provider's transcripts."""
@@ -2848,6 +2969,8 @@ class Call:
         the owner's own work. The first lane answer is spoken once; the driver is spoken only if it adds to it."""
         self.counts["host_delegations"] += 1
         began = time.monotonic()
+        quiet = self.listen.quiet  # listening: no speculative lanes, workers or acks; the answer alone
+        self.listen.mark_started(did, began)
         if getattr(self, "multi", None):
             if self.pending_delegations or self.closed:
                 self.speak_for(did, "The guest profile is busy. Please try again in a moment.")
@@ -2899,12 +3022,12 @@ class Call:
             self.spawn(self.receipt(did, job))
             self.latest_did = did  # an older question's lanes go quiet once this one starts
             action = request_kind(request) == "action" or bool(DEVICE_CHECK.search(request))
-            if action and TIERS_ON and not self.approvals:
+            if action and TIERS_ON and not self.approvals and not quiet:
                 self.action_ack(did, request)
-            if action and TIERS_ON and not self.multi and not self.leg and not self.approvals:
+            if action and TIERS_ON and not self.multi and not self.leg and not self.approvals and not quiet:
                 self.spawn(self.call_workers(did, request))
             self.watch_lane_cards(did, request)
-            if TIERS_ON and not action and not self.approvals:
+            if TIERS_ON and not action and not self.approvals and not quiet:
                 self.spawn(self.tier_lanes(did, request))
             elif not TIERS_ON:
                 lanes = asyncio.ensure_future(self.fable_lanes(did, time.time(), request))
@@ -2992,10 +3115,10 @@ class Call:
                 self.counts["host_delegation_repeat"] += 1
                 self.trace("delegation.repeat", did=did, caveat_only=True)
                 spoken.add(key)
-                self.speak_for(did, " ".join(answer.split()[len(before.split()):]))
+                self.speak_for(did, " ".join(answer.split()[len(before.split()):]), final=True)
                 return
         spoken.add(key)
-        self.speak_for(did, answer)
+        self.speak_for(did, answer, final=True)
 
     async def offer_finding(self, did, text, *, action):
         """Only a grounded agent's explicitly marked finding can go out before its final. Action proofs wait."""
@@ -4433,7 +4556,10 @@ class Call:
         requests and answers, so a follow-up starts warm and the call leaves one chat per project, not one session
         per request. None when it did not start there (the group's chat is DEPTH deep, or the dashboard refused before
         the submit): the caller runs the request beside the chat as before. Never a second run once submitted."""
-        group, why = self.topics.route(request)
+        if self.listen.quiet:  # one call-scoped brainstorm chat: passing words never flip the topic
+            group, why = topic_sessions.Group(*self.listen.topic), "brainstorm"
+        else:
+            group, why = self.topics.route(request)
         if not self.topics.admit(group.key):
             self.counts["topic_overflow"] += 1
             self.trace("delegation.topic_overflow", did=did, group=group.key, depth=topic_sessions.DEPTH)
@@ -4456,7 +4582,7 @@ class Call:
                 return stream_rule + ((context + "\n\nRequest: " + request) if context else request)
             said = "\n".join(f"{'Caller' if role == 'user' else 'Voice'}: {' '.join(text.split())[:400]}"
                              for role, text in list(self.protocol.exchanges)[-4:])
-            led = self.ledger_brief(did)
+            led = "\n\n".join(x for x in (self.listen_context(did), self.ledger_brief(did)) if x)
             # A follow-up repeats the environment only when it changed since this chat last saw it: the chat keeps
             # one copy per change, not one per request.
             env = Call.environment_text(self) if told.get(group.key) != key else ""
@@ -4546,6 +4672,8 @@ class Call:
         and the call's recent words. Tek's Hermes got only the words to it, so "the glass crash in PR 28" was looked
         up in the wrong repo (11-22 film call, take 7)."""
         led = self.ledger_brief(did) if ledger else ""
+        if heard := self.listen_context(did):  # listening: what was said just before the owner addressed the voice
+            led = f"{heard}\n\n{led}" if led else heard
         cross = self.__dict__.get("cross_brief") or ""
         env = Call.environment_text(self)  # the request's own text (a user turn), so the chat's cached prefix is untouched
         if not (self.context_text or self.call_note or cross):
