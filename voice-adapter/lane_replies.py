@@ -1,7 +1,12 @@
 """Speech candidates are adapter-rendered; a plain model may select a key, not write a claim."""
+from collections import Counter
 from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
 import re
 import sqlite3
+import time
 
 import game_facts
 import live_status
@@ -54,13 +59,105 @@ def read_card(card_id):
         return None
 
 
-def choices(cfg, facts, source, tv=None, card=None):
+# A handoff listed here is offered only when the ask matches it: a lane model picked work_status for "pull up all
+# running work" and for a pruning follow-up (call 200328), neither of which asked for a blocker or an ETA.
+FITS = {
+    "work_status": re.compile(
+        r"\b(?:ETA|block(?:ed|er|ers|ing)|stuck|stall(?:ed|ing|s)?|waiting (?:on|for)|holding (?:\w+ )?up|hold-?up|"
+        r"how (?:long|soon|much longer)|when(?:'s| is| are| will| can| should)|(?:done|ready|finished|merged) yet)\b",
+        re.I),
+}
+
+WORK = re.compile(r"\b(?:cards?|kanban|tasks?|work|running|status|progress|lanes?|workers?|fail\w*|errors?)\b", re.I)
+HERMES_ROOT = Path.home() / ".hermes"
+WATCH_FAILURES = Path(os.environ.get("Z0LIVE_WATCH_FAILURES",
+                                     str(Path.home() / ".local/state/z0live/watch/FAILURES.jsonl")))
+STALE_S = 300
+
+
+def boards(root):
+    """(slug, db) for every kanban board: `default` is <root>/kanban.db, the rest <root>/kanban/boards/<slug>."""
+    yield "default", root / "kanban.db"
+    for db in sorted((root / "kanban" / "boards").glob("*/kanban.db")):
+        if db.parent.name != "default" and not db.parent.name.startswith("_"):
+            yield db.parent.name, db
+
+
+def running_cards(root):
+    running, unread = {}, []
+    for slug, db in boards(root):
+        try:
+            n = sum(row["status"] == "running" for row in live_status.kanban_db(db)())
+        except (OSError, sqlite3.Error):
+            unread.append(slug)
+            continue
+        if n:
+            running[slug] = n
+    if unread and not running:
+        return None
+    total = sum(running.values())
+    text = (f"Kanban has {total} {'card' if total == 1 else 'cards'} running: "
+            + ", ".join(f"{n} on {slug}" for slug, n in sorted(running.items(), key=lambda kv: -kv[1])) + "."
+            if total else "No kanban card is running on any board.")
+    return text[:-1] + f", and I couldn't read {', '.join(unread)}." if unread else text
+
+
+def top_failure(path):
+    try:
+        rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    except (OSError, ValueError):
+        return None
+    causes = [r for r in rows if isinstance(r, dict) and r.get("kind") == "cause" and r.get("sig")]
+    if not causes:
+        return None
+    sig, n = Counter(r["sig"] for r in causes).most_common(1)[0]
+    last = max((r for r in causes if r["sig"] == sig), key=lambda r: r.get("wall") or 0)
+    at = str(last.get("at") or "")[:5]
+    return (f"The call watcher's most repeated failure is {sig.replace('-', ' ')}, logged {n} "
+            f"{'time' if n == 1 else 'times'}" + (f", last at {at}." if at else "."))
+
+
+def conductor_lanes(path, now):
+    try:
+        st = json.loads(path.read_text())
+        asks = [a for a in st.get("asks", []) if any(ln.get("state") == "running" for ln in a.get("lanes", []))]
+        lanes = sum(ln.get("state") == "running" for a in asks for ln in a.get("lanes", []))
+        read = float(st.get("now") or 0)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+    head = f"As of {time.strftime('%H:%M', time.localtime(read))}, the conductor had" if now - read > STALE_S \
+        else "The conductor has"
+    if not lanes:
+        return f"{head} no lanes running."
+    return f"{head} {lanes} {'lane' if lanes == 1 else 'lanes'} running on {len(asks)} {'ask' if len(asks) == 1 else 'asks'}."
+
+
+def work_facts(request, root=None, failures=None, conductor=None, now=None):
+    """Live work readings for a work question, {key: sentence}: running cards per board, the call watcher's most
+    repeated failure signature and the conductor's running lanes. A reader that fails adds no key."""
+    if not WORK.search(request or ""):
+        return {}
+    conductor = conductor or live_status.Sources().conductor
+    found = {"running_cards": running_cards(root or HERMES_ROOT), "top_failure": top_failure(failures or WATCH_FAILURES),
+             "conductor_lanes": conductor_lanes(conductor, now or time.time())}
+    return {key: text for key, text in found.items() if text}
+
+
+WORK_SOURCES = {"running_cards": "kanban boards", "top_failure": "call watch FAILURES.jsonl",
+                "conductor_lanes": "conductor state"}
+
+
+def choices(cfg, facts, source, tv=None, card=None, work=None, request="", said=()):
+    """The reply menu for one ask. A handoff is offered only when it fits the ask (FITS), and a line this call has
+    already spoken (`said`) is never offered again."""
     out = {key: Reply(text, source) for key, text in facts.items()}
+    out.update({key: Reply(text, WORK_SOURCES[key]) for key, text in (work or {}).items()})
     if tv and (page := game_facts.value(tv.get("page"))):
         out["tv_page"] = Reply(f"The TV dashboard reports its current page is {page.rstrip('.')}.", "tv /api/now")
     if card:
         out["card_status"] = Reply(f"Kanban marks that card {card.replace('_', ' ')}.", "kanban board")
     out["voice_inventory"] = Reply(tiers.voice_inventory_text(cfg), "effective voice layout")
-    out.update({key: Reply(text, "read-only lane boundary", "deferral") for key, text in HANDOFFS.items()})
+    out.update({key: Reply(text, "read-only lane boundary", "deferral") for key, text in HANDOFFS.items()
+                if key not in FITS or FITS[key].search(request or "")})
     out.update({key: Reply(text, "general advice") for key, text in ADVICE.items()})
-    return out
+    return {key: reply for key, reply in out.items() if reply.text not in said}

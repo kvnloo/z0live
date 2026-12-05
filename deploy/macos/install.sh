@@ -11,6 +11,8 @@
 # goes through the adapter (and its event trace). The dashboard must bind loopback (docs/STUDIO.md "Front door").
 #   com.zer0.z0live.lanes  voice-adapter/lane_server.py on 127.0.0.1:8646 under the Hermes runtime: fast/medium/
 #                          slow model lanes (tiers.py) as plain model calls through the primary profile's logins
+#   com.zer0.z0live.swarm  voice-adapter/swarm.py on 127.0.0.1:8648: always-on burst swarm, a Haiku lead fans one
+#                          claim each to warm read-only `claude -p` workers; the voice speaks only verified claims
 #   com.zer0.z0live.gemma  optional loopback model server on 127.0.0.1:8650 for the local lane
 #
 # Secrets never live in this repo or the plists. Optional ~/.config/z0live/voice.env (mode 600, bws-synced)
@@ -85,6 +87,9 @@ plist com.zer0.z0live.lanes lane_server.py "    <key>Z0LIVE_PY</key><string>$PY<
     <key>HERMES_HOME</key><string>${Z0LIVE_LANES_HERMES_HOME:-$PRIMARY_HOME}</string>
     <key>Z0LIVE_HERMES_SOURCE</key><string>$HOME/.hermes/hermes-agent</string>"
 
+# Always-on burst swarm (voice-adapter/swarm.py): warm read-only Haiku workers on the Claude seats, 127.0.0.1:8648.
+plist com.zer0.z0live.swarm swarm.py "    <key>Z0LIVE_SWARM_WORKERS</key><string>${Z0LIVE_SWARM_WORKERS:-6}</string>"
+
 plist com.zer0.z0live.proxy dashboard_proxy.py "    <key>Z0LIVE_VOICE_SLOTS</key><string>$SLOTS</string>
     <key>HERMES_PROXY_HOSTS</key><string>127.0.0.1</string>
     <key>HERMES_PROXY_PORT</key><string>9165</string>
@@ -109,7 +114,7 @@ plist com.zer0.z0live.core "../bin/z0live serve" "$CORE_ENV"
 plist com.zer0.z0live.hermes "../desktop/hermes_host.py" "$CORE_ENV
     <key>HERMES_HOME</key><string>$PRIMARY_HOME</string>"
 
-labels=(com.zer0.z0live.core com.zer0.z0live.hermes com.zer0.z0live.lanes com.zer0.z0live.voice com.zer0.z0live.voice-next com.zer0.z0live.proxy)
+labels=(com.zer0.z0live.core com.zer0.z0live.hermes com.zer0.z0live.lanes com.zer0.z0live.swarm com.zer0.z0live.voice com.zer0.z0live.voice-next com.zer0.z0live.proxy)
 if [ -x "$HOME/.local/opt/llama.cpp/b12527/llama-b12527/llama-server" ] && [ -r "$DATA/models/gemma4-e4b.gguf" ]; then
   label=com.zer0.z0live.gemma
   cp "$REPO/deploy/macos/$label.plist" "$AGENTS/$label.plist"
