@@ -335,14 +335,21 @@ class ModeSetTests(CallHarness):
 
     async def test_epoch_monotonic_echo_and_stale_guard(self):
         call = await self.make_call()
-        self.mobile(call, {"type": "session.mode.set", "mode": "listening", "epoch": 3})
-        self.mobile(call, {"type": "session.mode.set", "mode": "active", "epoch": 2})  # stale: ignored
-        self.mobile(call, {"type": "session.mode.set", "mode": "shouting", "epoch": 5})  # invalid: keeps epoch=3
+        with patch.object(live.Call, "host_delegate", lambda *a: asyncio.sleep(0)):
+            # Prior local voice switches before a fresh meeting joins at epoch=1 still accept epoch=1.
+            self.say(call, "Hermes, listen mode", "t0")
+            self.say(call, "Hermes, active mode", "t0b")
+        self.assertEqual(call.listen.epoch, 2)
+        self.mobile(call, {"type": "session.mode.set", "mode": "listening", "epoch": 1})
+        self.mobile(call, {"type": "session.mode.set", "mode": "paired", "epoch": 3})
+        self.mobile(call, {"type": "session.mode.set", "mode": "active", "epoch": 2})  # stale (< 3): ignored
+        self.mobile(call, {"type": "session.mode.set", "mode": "shouting", "epoch": 5})  # invalid: keeps epochs
         with patch.object(live.Call, "host_delegate", lambda *a: asyncio.sleep(0)):
             self.say(call, "Hermes, active mode", "t1")
         states = self.to_mobile("session.mode.state")
         self.assertEqual([(e["mode"], e["epoch"]) for e in states],
-                         [("listening", 3), ("listening", 3), ("listening", 3), ("active", 4)])
+                         [("listening", 1), ("active", 2), ("listening", 2), ("paired", 3), ("paired", 3),
+                          ("paired", 3), ("active", 4)])
 
     async def test_guest_marked_mode_set_is_refused(self):
         call = await self.make_call()

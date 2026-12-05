@@ -427,6 +427,7 @@ class ListenSession:
         self.wall = wall
         self.mode = ACTIVE
         self.epoch: int = 0
+        self._remote_epoch: int = -1
         self.buffer = TranscriptBuffer(clock=lambda: self.clock())
         self.store = store or BrainstormStore(call_id)
         self.topic = brainstorm_topic(call_id, started_wall)
@@ -445,15 +446,17 @@ class ListenSession:
         return {"type": "session.mode.state", "mode": self.mode, "epoch": self.epoch, "ts": round(self.wall(), 3)}
 
     def set_mode(self, mode: str, *, epoch: int | None = None) -> bool:
-        """Switch modes; True when the mode changed. Ignores stale epochs and keeps monotonic epochs."""
+        """Switch modes; True when the mode changed. Tracks remote and local epochs monotonically."""
         has_epoch = type(epoch) is int
-        if has_epoch and epoch < self.epoch:
+        if has_epoch and epoch < self._remote_epoch:
             return False
         mode = normalize_mode(mode) or ""
         if mode not in MODES:
             return False
-        if has_epoch and epoch > self.epoch:
-            self.epoch = epoch
+        if has_epoch:
+            self._remote_epoch = epoch
+            if epoch > self.epoch:
+                self.epoch = epoch
         if mode == self.mode:
             return False
         if not has_epoch:
