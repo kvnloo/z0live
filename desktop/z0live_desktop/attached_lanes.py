@@ -9,8 +9,36 @@ import sqlite3
 from .attached_voice import target_home
 
 
-def conversation(target, limit=12):
+def conversation(target, limit=12, runner=None):
     """Bounded readable context only; never tool bodies or a second transcript writer."""
+    if isinstance(target, dict) and target.get("kind") == "t3":
+        import json
+        import subprocess
+        from .attached_voice import t3_bin
+
+        run = runner or subprocess.run
+        try:
+            done = run(
+                [t3_bin(), "thread", "show", "--json", "--messages", str(limit), target["thread_id"]],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if getattr(done, "returncode", 0) != 0:
+                return []
+            lines = [ln for ln in (done.stdout or "").splitlines() if ln.strip().startswith("{")]
+            data = json.loads(lines[-1]) if lines else {}
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return []
+        msgs = [
+            m for m in (data.get("messages") or [])
+            if isinstance(m, dict) and m.get("role") in ("user", "assistant") and str(m.get("text") or "").strip()
+        ]
+        return [
+            {"id": str(m.get("runId") or idx), "role": m["role"], "text": str(m["text"])[:700]}
+            for idx, m in enumerate(msgs[-limit:])
+        ]
+
     with sqlite3.connect(f"file:{target_home(target['profile']) / 'state.db'}?mode=ro", uri=True, timeout=2) as db:
         rows = db.execute(
             "SELECT id,role,content FROM messages WHERE session_id=? AND role IN ('user','assistant') "
