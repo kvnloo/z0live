@@ -39,9 +39,8 @@ SIZE = int(os.environ.get("Z0LIVE_SWARM_WORKERS", "6"))
 MAX_CLAIMS = int(os.environ.get("Z0LIVE_SWARM_CLAIMS", "4"))
 CLAUDE = os.environ.get("Z0LIVE_SWARM_CLAUDE", "claude")
 MODEL = os.environ.get("Z0LIVE_SWARM_MODEL", "haiku")
-# Claude seats as config dirs, used round-robin (claude = ~/.claude-sub2, claude3 = ~/.claude: the conductor's
-# ADVISOR_SEATS; claude2 is at its weekly cap).
-SEATS = [os.path.expanduser(s) for s in os.environ.get("Z0LIVE_SWARM_SEATS", "~/.claude-sub2 ~/.claude").split()]
+# Claude login dirs (CLAUDE_CONFIG_DIR), used round-robin; set in ~/.config/z0live/voice.env. "" is the default login.
+SEATS = [os.path.expanduser(s) for s in os.environ.get("Z0LIVE_SWARM_SEATS", "").split()] or [""]
 LEAD_URL = os.environ.get("Z0LIVE_LANE_URL", "http://127.0.0.1:8646/v1/ask")
 LEAD = {"provider": "claude-subscription-directsdk-experimental", "model": "claude-haiku-5-5"}
 RUNS = Path(os.environ.get("Z0LIVE_DATA_ROOT", str(Path.home() / ".local/share/z0live"))) / "swarm" / "runs.jsonl"
@@ -103,7 +102,7 @@ class Worker:
 
     def __init__(self, seat: str):
         self.seat, self.born, self.lines = seat, time.monotonic(), queue.Queue()
-        env = dict(os.environ, CLAUDE_CONFIG_DIR=seat)
+        env = dict(os.environ, **({"CLAUDE_CONFIG_DIR": seat} if seat else {}))
         self.proc = subprocess.Popen(
             [CLAUDE, "-p", "--model", MODEL, "--input-format", "stream-json", "--output-format", "stream-json",
              "--verbose", "--allowedTools", TOOLS, "--disallowedTools", "Write Edit NotebookEdit WebFetch WebSearch",
