@@ -43,10 +43,6 @@ import delegation_auth
 
 ENABLED = os.environ.get("Z0LIVE_TOPIC_SESSIONS", "1") != "0"
 STICKY_SECONDS = float(os.environ.get("Z0LIVE_TOPIC_STICKY_SECONDS", "300"))
-# How many of a group's requests may wait in its chat at once (the running turn plus queued turns). Past that, a
-# request runs as a background agent beside the group's chat, so a burst never waits minutes behind one long turn.
-# 3: a burst of three asks about one project (the 11-28 "grok link" x3) shares the one warm chat.
-DEPTH = int(os.environ.get("Z0LIVE_TOPIC_DEPTH", "3"))
 # How long an api_server ask waits for its day session (another call's turn in it) before using its call's own.
 HOLD_WAIT = float(os.environ.get("Z0LIVE_TOPIC_HOLD_WAIT", "60"))
 TITLE_PREFIX = "z0live · "
@@ -185,15 +181,13 @@ def classify(request: str, groups: tuple[Group, ...] = DEFAULT_GROUPS, prior: "s
 
 @dataclass
 class Router:
-    """Per call: which group each request went to, the group chats found or made, and how many of each group's
-    requests are in its chat right now."""
+    """Per call: which group each request went to and the group chats found or made."""
     groups: tuple[Group, ...] = field(default_factory=load_groups)
     last: str = ""
     last_at: float = float("-inf")
     last_group: Group | None = None
     repos: tuple[str, ...] | None = None  # None: the folders under REPO_ROOT
     chats: dict[str, str] = field(default_factory=dict)  # group key -> stored session id
-    inflight: dict[str, int] = field(default_factory=dict)
 
     def route(self, request: str, now: float | None = None) -> tuple[Group, str]:
         now = time.monotonic() if now is None else now
@@ -202,16 +196,6 @@ class Router:
         if group.key != GENERAL:
             self.last, self.last_at, self.last_group = group.key, now, group
         return group, why
-
-    def admit(self, key: str) -> bool:
-        """True (and counted) when the group's chat takes the request; False sends it beside the chat instead."""
-        if self.inflight.get(key, 0) >= DEPTH:
-            return False
-        self.inflight[key] = self.inflight.get(key, 0) + 1
-        return True
-
-    def release(self, key: str):
-        self.inflight[key] = max(0, self.inflight.get(key, 0) - 1)
 
 
 _OPENING: dict[tuple, asyncio.Lock] = {}
@@ -229,6 +213,12 @@ class NotStarted(RuntimeError):
     """Nothing was submitted to the group's chat (dashboard down, lookup or create refused): another path may run it."""
 
 
+class Busy(NotStarted):
+    """The group's chat is running a turn (this adapter's, from any call, or one typed in the app): nothing was
+    submitted. A turn queued behind it would wait out the whole running turn (call 123234: 57-216 s), so the request
+    runs beside the chat instead."""
+
+
 class Refused(RuntimeError):
     """An explicit JSON-RPC refusal, distinct from losing the socket after sending a request."""
 
@@ -240,14 +230,20 @@ async def ask_topic(http, ws_url: str, token: str | delegation_auth.CallTickets,
 
     The chat is `known` (this call already used it) or found by its exact title (session.list {title}, which resolves
     a compacted chat to its live tip), else created with that title and the group's cwd. compose(created) gives the
-    turn's text: a new chat starts empty, so it gets the call's memory. A chat whose turn is running gets the request
-    queued after it (queued: true): never a steer into the running turn (114034). Errors before the submit raise
-    NotStarted; after it, the request ran (or is running), so the caller must not run it again."""
+    turn's text: a new chat starts empty, so it gets the call's memory. A chat that is running a turn is never waited
+    on: Busy, before anything is submitted. Errors before the submit raise NotStarted; after it, the request ran (or
+    is running), so the caller must not run it again."""
+    where = (ws_url, profile, group.title)
+    opening = _opening(where)
+    if opening.locked():  # one voice turn at a time per project: the event stream is scoped to the session
+        raise Busy(f"{group.title}: this adapter's turn is running")
+    await opening.acquire()  # unlocked with no waiters: returns without yielding, so nothing slips in between
     ids = itertools.count(1)
     scope = {"profile": profile} if profile else {}
     try:
         ws = await delegation_auth.connect(http, ws_url, token, profile)
     except Exception as exc:  # noqa: BLE001 - nothing was submitted
+        opening.release()
         raise NotStarted(f"dashboard socket: {type(exc).__name__}: {exc}"[:300]) from exc
 
     async def rpc(method, p):
@@ -261,24 +257,20 @@ async def ask_topic(http, ws_url: str, token: str | delegation_auth.CallTickets,
                 return frame.get("result") or {}
         raise RuntimeError(f"{method}: socket closed")
 
-    where = (ws_url, profile, group.title)
-    opening = _opening(where)
-    acquired = False
     submitting = False
     try:
         try:
-            # One voice turn at a time per project. The event stream is scoped to the session, not to a submit ID.
-            await opening.acquire()
-            acquired = True
             stored = known or _TITLED.get(where, "")
             if not stored:
                 found = ((await rpc("session.list", {"title": group.title, **scope})).get("sessions") or [{}])[0]
                 stored = found.get("resolved_id") or found.get("id") or ""
             created = not stored
             if stored:
-                live = (await rpc("session.resume", {"session_id": stored, "omit_messages": True,
-                                                     "inline_images": False, "lazy": True, **scope})
-                        ).get("session_id") or stored
+                resumed = await rpc("session.resume", {"session_id": stored, "omit_messages": True,
+                                                       "inline_images": False, "lazy": True, **scope})
+                if resumed.get("running"):  # another adapter's turn, or one typed in the app
+                    raise Busy(f"{group.title}: a turn is running in the chat")
+                live = resumed.get("session_id") or stored
             else:
                 cwd = os.path.expanduser(group.cwd) if group.cwd else ""
                 made = await rpc("session.create", {"title": group.title, **scope,
@@ -289,13 +281,15 @@ async def ask_topic(http, ws_url: str, token: str | delegation_auth.CallTickets,
             submitting = True
             status = (await rpc("prompt.submit", {"session_id": live, "text": text, "queued": True, **scope})
                       ).get("status")
+        except Busy:
+            raise
         except (RuntimeError, KeyError, TypeError, ValueError, OSError) as exc:
             if submitting and not isinstance(exc, Refused):
                 raise RuntimeError("project prompt submission could not be confirmed") from exc
             raise NotStarted(str(exc)[:300]) from exc
         if on_submit:
             on_submit(stored, created, status)
-        started = status != "queued"  # a queued turn begins after the running turn's message.complete
+        started = status != "queued"  # a turn began between resume and submit: ours starts after its complete
         async for msg in ws:
             frame = json.loads(msg.data)
             p = frame.get("params") or {}
@@ -313,8 +307,7 @@ async def ask_topic(http, ws_url: str, token: str | delegation_auth.CallTickets,
                 return answer.strip(), stored, created
         raise RuntimeError("chat socket closed before the group chat's turn finished")
     finally:
-        if acquired:
-            opening.release()
+        opening.release()
         await ws.close()
 
 
