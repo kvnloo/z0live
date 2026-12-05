@@ -203,6 +203,29 @@ class CallTraceTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(text=text):
                 self.assertEqual((row["correction"], row["frustration"]), (correction, frustration))
 
+    async def test_reaction_names_explicit_feedback_on_the_last_reply(self):
+        call = await self.make_call()
+        cases = (
+            ("You cut me off, let me finish.", "cut_off"),
+            ("I wasn't done", "cut_off"),
+            ("That was way too slow.", "slow"),
+            ("Why is this so slow?", "slow"),
+            ("That’s way too long, keep it short.", "verbose"),
+            ("No, that's wrong.", "wrong"),
+            ("That's not what I asked", "wrong"),
+            # Ordinary turns, including ones that mention speed, length or a "no", carry no feedback label.
+            ("The build is slow on CI, can you check it?", None),
+            ("No, I don't want the long version of the report yet", None),
+            ("Is the deploy done?", None),
+        )
+        for text, _ in cases:
+            self.user(call, text)
+        rows = self.rows("user.reaction")
+        self.assertEqual(len(rows), len(cases))
+        for (text, label), row in zip(cases, rows):
+            with self.subTest(text=text):
+                self.assertEqual(row["feedback"], label)
+
     async def test_barge_in_uses_audible_output_at_input_onset(self):
         call = await self.make_call()
         voice = live.AudioBridge(Frames(2000, 2000), call, "output")
