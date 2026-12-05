@@ -2266,6 +2266,11 @@ class Call:
                 self.note_tier_speech(said)
             translated = self.protocol.from_provider(event, assistant_audible=audible)
         else:
+            # A client cannot ask for hashes to be said: keep_commits comes only from this call's own commit-ask flag
+            # for the delegation (host_delegate, asks_for_commits), never from the event.
+            event = {k: v for k, v in event.items() if k != "keep_commits"}
+            if kind == "session.commentary.append" and keeps_commits(self, event.get("delegation_id")):
+                event["keep_commits"] = True
             translated = self.protocol.from_mobile(event)
         if from_provider and kind == "delegation.created":
             did = (event.get("item") or {}).get("id")
