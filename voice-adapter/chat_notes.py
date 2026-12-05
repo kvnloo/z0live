@@ -31,10 +31,11 @@ from functools import wraps
 from pathlib import Path
 
 RECONNECT_S = 120.0  # a call that ends and restarts on the same chat within this is one call (phone reconnect)
+ENDED_STALE_S = 3600.0  # an ended call's notes ride only the chat's next turns within this hour; later turns are unrelated
 STALE_S = 4 * 3600.0  # an episode open this long without an end is a crashed adapter, not a live call
 _SID = re.compile(r"^[A-Za-z0-9_.:-]{1,160}$")
 LABEL = "[z0live system note: context about the voice call, not a message from the owner; do not act on it]"
-ENGINE_NAMES = {"gpt-live": "GPT-Live", "grok": "Grok Voice"}
+ENGINE_NAMES = {"gpt-live": "GPT-Live", "grok": "Grok Voice", "local": "the local voice"}
 
 
 DEFAULT_ROOT = "~/.local/state/z0live/chat-notes"
@@ -191,6 +192,8 @@ def pending(rec: dict, told: dict, now: float | None = None) -> tuple[str, dict]
     if not episode or not rec.get("start"):
         return "", told
     ended = isinstance(rec.get("end"), (int, float))
+    if ended and now - float(rec["end"]) >= ENDED_STALE_S:
+        return "", told  # never replay a finished call into an unrelated turn hours later
     if not ended and now - float(rec.get("start") or 0) >= STALE_S:
         return "", told  # a crashed adapter's open episode: never claim a call is live hours later
     same = told.get("episode") == episode

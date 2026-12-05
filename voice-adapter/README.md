@@ -102,3 +102,13 @@ Proxy source: `dashboard_proxy.py` in this folder (vendored from the desktop hos
 To roll back voice routing without changing Hermes, remove only the named proxy
 activation drop-in, daemon-reload, and restart only the proxy. Then disable/stop the
 adapter service. Keep the earlier WebSocket subprotocol fix in the proxy.
+
+## Live call regressions
+
+Every real call in `~/.local/share/z0live/voice-traces` (50 or more events) has a scrambled fixture in `fixtures/calls/` and a replay test in `test_call_regressions.py`; `fixtures/calls/INDEX.md` lists trace -> fixture -> test.
+
+    python -m pytest test_call_regressions.py        # replays all calls (~5 min)
+    python bench/take_fixture.py check               # exit 1 if a new real call has no fixture
+    python bench/take_fixture.py calls               # cut the missing fixtures, rewrite the ledger and INDEX.md (reads the store only)
+
+A call's failure counts (lost, promised, duplicate finals, held, ...) and answer times are pinned: a change may lower them, not raise them (lost, promised, held and finals-into-a-reply move with real-time scheduling, so they get a small allowance). Re-cut after a fix lowers a count.

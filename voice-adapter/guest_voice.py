@@ -218,6 +218,8 @@ class GuestVoice(grok_leg.GrokLeg):
         elif kind == "turn.done":
             turn = event.get("turn") or {}
             if turn.get("role") == "user":
+                if self.addressed and not self.asked and self.heard.strip():
+                    self.loop_event("owner", self.heard)  # before the words are cleared (ask() then sees none)
                 self.heard, self.seen = "", len(user_text)
                 self.ask()  # the owner finished the turn that named Grok
             elif turn.get("role") == "assistant":
@@ -228,6 +230,8 @@ class GuestVoice(grok_leg.GrokLeg):
                     text = SAID.format(turn["transcript"].strip()[:1500])
                     self.tasks.append(asyncio.create_task(self.note(text, turn_id)))
                 self.flush_notes()
+                if not was_muted:
+                    self.loop_event("primary_done", turn.get("transcript") or "")
                 self.exchanges += 1
                 if self.ready and self.exchanges % SHARE_EVERY == 0:
                     self.call.refresh_guest_context()
@@ -244,9 +248,33 @@ class GuestVoice(grok_leg.GrokLeg):
         """End of the addressed turn (whichever side notices first): Grok replies once."""
         if self.ready and self.addressed and not self.asked:
             self.asked = True
+            if self.heard.strip():  # the owner's words that named Grok (the intent loop arms or stops on them)
+                self.loop_event("owner", self.heard)
             self.seen, self.heard = len(self.running), ""  # words after this belong to the next turn
             self.call.trace("guest.asked", after_claim_s=round(time.monotonic() - self.claimed_at, 2))
             self.tasks.append(asyncio.create_task(self.raw({"type": "response.create"})))
+
+    def loop_event(self, kind: str, text: str):
+        """Hand an owner turn or a played Grok reply to the call's intent loop, when the call runs one."""
+        hook = getattr(self.call, "intent_loop_event", None)
+        if callable(hook):
+            hook(kind, text)
+
+    def prompt(self, text: str) -> bool:
+        """The intent loop's next Grok turn (no owner turn names Grok): a silent note, then exactly one reply.
+        Refused while Grok is already answering, so the loop never talks over a reply in flight."""
+        if not self.ready or self.addressed or self.asked:
+            self.call.trace("guest.prompt_refused", busy=bool(self.addressed or self.asked), ready=self.ready)
+            return False
+        self.heard = ""
+        self.claim()
+        self.call.trace("guest.prompted", text=text[:300])
+        self.tasks.append(asyncio.create_task(self._prompt(text)))
+        return True
+
+    async def _prompt(self, text: str):
+        await self.note(text)
+        self.ask()
 
     def floor(self) -> bool:
         """Grok holds the floor (or the primary's reply to Grok's turn is still playing): the phone hears Grok."""
@@ -309,6 +337,7 @@ class GuestVoice(grok_leg.GrokLeg):
             if complete and self.said:
                 self.notes.append(GROK_SAID.format(self.said))
                 self.call.protocol.exchanges.append(("Grok", self.said))
+                self.loop_event("grok", self.said)  # only a reply heard to its end counts as a loop turn
             else:
                 self.notes.append("Some of Grok's audio played on this call; no complete spoken reply is confirmed.")
         else:

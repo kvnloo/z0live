@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent
 TOOLSET = "z0live"
-ENGINES = {"gpt-live": "voice_plan", "grok": "grok_voice"}
+ENGINES = {"gpt-live": "voice_plan", "grok": "grok_voice", "local": "on_device"}
 GUESTS = ("grok", "off")
 TIERS = ("fast", "medium", "slow")
 SUMMARY_EVENTS = ("delegation.start", "lanes.spoken", "delegation.done", "delegation.failed", "engine.unavailable",
@@ -369,7 +369,26 @@ def _secret(name):
     """Profile-scoped secret through Hermes (catalog rule 11); a bare os.environ read can see another profile's key."""
     from agent.secret_scope import get_secret
     return get_secret(name)
-PROGRESS_PORT = 9168
+PROGRESS_PORT = 9168  # fallback: the single-adapter layout, or no readable voice route
+VOICE_SLOTS_DIR = os.environ.get("Z0LIVE_VOICE_SLOTS_DIR", "~/.local/share/z0live/voice-slots")
+
+
+def _progress_port() -> int:
+    """The active voice slot's port from route.json (voice_slots.Slots), so progress follows a blue/green swap."""
+    try:
+        module = sys.modules.get("z0live_voice_slots")
+        if module is None:  # registered before exec: voice_slots' dataclass looks itself up in sys.modules
+            spec = importlib.util.spec_from_file_location("z0live_voice_slots", ROOT / "voice-adapter/voice_slots.py")
+            module = importlib.util.module_from_spec(spec)
+            sys.modules["z0live_voice_slots"] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop("z0live_voice_slots", None)
+                raise
+        return module.Slots(_path(VOICE_SLOTS_DIR)).read().active
+    except Exception:  # missing, unreadable or invalid route: the default slot
+        return PROGRESS_PORT
 
 
 def make_say(lines):
@@ -380,7 +399,7 @@ def make_say(lines):
         token = _secret(PROGRESS_TOKEN_ENV)
         if not token or not session_id:
             return json.dumps({"error": "Voice progress is not configured for this Hermes session"})
-        conn = HTTPConnection("127.0.0.1", PROGRESS_PORT, timeout=2)
+        conn = HTTPConnection("127.0.0.1", _progress_port(), timeout=2)
         try:
             conn.request("POST", "/_z0live/progress", json.dumps({"session_id": session_id, "text": text}),
                          {"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
@@ -452,7 +471,7 @@ STATUS_SCHEMA = {
 }
 CONFIGURE_SCHEMA = {
     "name": "z0live_configure",
-    "description": ("Change z0live: the voice engine for the next call (gpt-live or grok), the second voice that "
+    "description": ("Change z0live: the voice engine for the next call (gpt-live, grok, or the opt-in local engine), the second voice that "
                     "answers when called by name (grok or off), and/or the adapter's fast/medium/slow model tiers. "
                     "Models within each tier race. Set reset_tiers=true instead of tiers to restore defaults."),
     "parameters": {"type": "object", "additionalProperties": False, "properties": {

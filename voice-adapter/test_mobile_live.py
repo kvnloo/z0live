@@ -869,8 +869,8 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 pass
             dc.send(json.dumps({'type': 'session.commentary.append', 'delegation_id': 'd1', 'content': 'Fixture passed'}))
             event = await self.received.get()
-            # the call brief arrives first (11-16), and a live-environment refresh may (session.update + its note)
-            while event['type'] in ('session.context.append', 'session.update'):
+            # The call brief and live-environment refreshes arrive as context appends.
+            while event['type'] == 'session.context.append':
                 event = await self.received.get()
             self.assertEqual(event['type'], 'delegation.context.append')
             self.assertEqual(event['channel'], 'speakable')

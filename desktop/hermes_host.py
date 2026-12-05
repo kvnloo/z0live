@@ -80,9 +80,9 @@ async def main():
     )
     logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
     sys.path.insert(0, str(ROOT / "desktop"))
-    from native_policy import PinnedVoiceRuns
+    from native_policy import NoGatewayStatus, PinnedVoiceRuns
 
-    class VoiceAPIServer(PinnedVoiceRuns, APIServerAdapter):
+    class VoiceAPIServer(PinnedVoiceRuns, NoGatewayStatus, APIServerAdapter):
         pass
 
     adapter = VoiceAPIServer(

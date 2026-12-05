@@ -2,7 +2,9 @@
 # Deploy a commit to the voice adapter without dropping open calls.
 # Usage: deploy/macos/release.sh [commit]   (default: HEAD of this checkout)
 # Builds a read-only archive + venv in ~/.local/share/z0live/releases/<sha> (no Git worktree), runs the latency gate
-# against the live release, then hands it to the release's own rolling-restart.sh. Release only when voice is idle.
+# against the live release, then hands it to the release's own rolling-restart.sh. Safe during a call: an open call
+# stays on its old slot until it ends, and its tier lanes switch to this release at their next request
+# (`lanes.release_changed` in that call's trace).
 #
 # Latency gate (voice-adapter/latency_gate.py, the same gate as CI): call start, lane answers, and adapter
 # turn-to-audio are benched against the live release on
@@ -41,12 +43,9 @@ if [ ! -e "$DIR" ] && [ ! -L "$DIR" ]; then
     trap 'exit 1' HUP INT TERM
     git -C "$REPO" archive "$SHA" | tar -x -C "$DIR"
     PY=$(readlink -f "${Z0LIVE_RELEASE_PYTHON:-$REPO/voice-adapter/.venv/bin/python3}")
-    "$PY" -m venv "$DIR/voice-adapter/.venv"
+    # The interpreter must not be an out-of-export symlink either.
+    "$PY" -m venv --copies "$DIR/voice-adapter/.venv"
     "$DIR/voice-adapter/.venv/bin/pip" install -q --disable-pip-version-check -r "$DIR/voice-adapter/requirements.lock"
-    # Preserve the roller's receipt lookup, but never write into the export. Do not follow symlinks during chmod.
-    for LOGIN in stub real; do
-      ln -s "$RECEIPTS/.latency-gate-$LOGIN.json" "$DIR/.latency-gate-$LOGIN.json"
-    done
     chmod -R -P a-w "$DIR"
     trap - EXIT
   )
@@ -56,12 +55,7 @@ if [ -L "$DIR" ] || [ -w "$DIR" ] || [ -e "$DIR/.git" ] || [ -L "$DIR/.git" ] ||
   echo "release.sh: $DIR is not a prepared read-only export; leaving it untouched" >&2
   exit 1
 fi
-for LOGIN in stub real; do
-  if [ "$(readlink "$DIR/.latency-gate-$LOGIN.json")" != "$RECEIPTS/.latency-gate-$LOGIN.json" ]; then
-    echo "release.sh: $DIR has no external $LOGIN latency receipt link; refusing" >&2
-    exit 1
-  fi
-done
+
 if [ ! -d "$RECEIPTS" ]; then
   mkdir -p "$RECEIPTS"
 fi

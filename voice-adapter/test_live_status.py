@@ -79,7 +79,7 @@ class LaneAnswerTests(Fixture):
         snap = ls.read(["lanes"], self.sources(lanes, cards), now=READ_AT)
         text = ls.render(snap)
         self.assertIn("23:49:22", text)
-        self.assertIn("2 TV lanes running", text)
+        self.assertIn("Background TV agent jobs running: 2", text)
         self.assertIn("1 kanban card running (t_47402876)", text)
         self.assertEqual({"234846-036-1", "234918-037-1", "t_47402876"} & snap["ids"],
                          {"234846-036-1", "234918-037-1", "t_47402876"})
@@ -199,7 +199,7 @@ class GateTests(Fixture):
         for claim in ("Zero lanes are running.", "Every lane has finished.", "Nobody picked up the PC handoff.",
                       "Both hill climbs were stopped by the symlink.", "Five lanes are still running."):
             out, dropped = ls.gate(claim, self.snap())
-            self.assertEqual(out, ls.CANT_CONFIRM, claim)
+            self.assertEqual(out, "", claim)
             self.assertEqual(len(dropped), 1, claim)
 
     def test_a_cited_id_whose_record_disagrees_is_corrected_from_the_record(self):
@@ -215,7 +215,7 @@ class GateTests(Fixture):
 
     def test_an_id_not_read_this_turn_does_not_count(self):
         out, _ = ls.gate("t_12345678 is running.", self.snap())
-        self.assertEqual(out, ls.CANT_CONFIRM)
+        self.assertEqual(out, "")
         out, _ = ls.gate("t_12345678 is running.", self.snap(), extra_ids={"t_12345678"})
         self.assertEqual(out, "t_12345678 is running.")
 

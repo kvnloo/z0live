@@ -12,8 +12,8 @@ This module is the adapter's one source for status:
   call rubric). Every fact keeps its id; the snapshot keeps the read time and the set of ids read.
 - render(snapshot): the spoken answer, digits and clock times as read, the read time first.
 - gate(text, snapshot): a sentence that says something is running, finished, stopped or not picked up stays only
-  if it cites an id read in this snapshot and the record agrees; else it becomes CANT_CONFIRM (or the record's own
-  line when the cited id says otherwise).
+  if it cites an id read in this snapshot and the record agrees. Drop unsupported sentences and use the record's
+  own line when the cited id has a known, contradictory state.
 - reworded(source, spoken): numbers and clock times the voice changed when it spoke a status answer.
 
 Stdlib only; every reader is injectable for tests (Sources).
@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-CANT_CONFIRM = "I can't confirm that."
+UNVERIFIED_ANSWER = "I couldn't verify the answer from the records."
 HOME = Path.home()
 
 # Status topics. A request is a status question when it asks (question form) about one of these, not when it asks
@@ -266,7 +266,7 @@ def _agrees(kind: str, state: str) -> bool:
 def gate(text: str, snap: dict, extra_ids=()) -> tuple[str, list]:
     """Keep a sentence that claims work is running, finished, stopped or not picked up only when it cites an id read
     in this snapshot (or proven this turn: extra_ids) and that record agrees. A cited id whose record disagrees
-    becomes the record's own line; a claim citing nothing becomes CANT_CONFIRM. Returns (text, dropped sentences)."""
+    becomes the record's own line; a claim citing nothing is omitted. Returns (text, dropped sentences)."""
     known, states = set(snap.get("ids") or ()) | set(extra_ids), snap.get("state") or {}
     clock = _clock(snap.get("read_at") or time.time())
     out, dropped = [], []
@@ -280,15 +280,15 @@ def gate(text: str, snap: dict, extra_ids=()) -> tuple[str, list]:
         cited = [tok for tok in re.findall(r"[\w-]+", sentence) if tok in known]
         if not cited:
             dropped.append(sentence)
-            line = CANT_CONFIRM
+            continue
         else:
             wrong = [i for i in cited if not _agrees(kind, states.get(i, ""))]
             if not wrong:
                 out.append(sentence)
                 continue
             dropped.append(sentence)
-            line = " ".join(f"{i} is {states[i]} as of {clock}." for i in dict.fromkeys(wrong))
-        if not out or out[-1] != line:
+            line = " ".join(f"{i} is {states[i]} as of {clock}." for i in dict.fromkeys(wrong) if states.get(i))
+        if line and (not out or out[-1] != line):
             out.append(line)
     return " ".join(out), dropped
 
@@ -355,12 +355,14 @@ def render(snap: dict) -> str:
     parts = [f"As of {_clock(snap['read_at'])}:"]
     cards = snap.get("cards")
     if "lanes" in want:
+        if "answer_lanes" in snap:
+            parts.append(f"Answer lanes attached: {snap['answer_lanes']} (racing on every ask sent to Hermes for an answer).")
         if "lanes" in snap:
             lanes = snap["lanes"]
             by = {}
             for ln in lanes:
                 by[ln.get("model") or "?"] = by.get(ln.get("model") or "?", 0) + 1
-            parts.append(f"{_plural(len(lanes), 'TV lane')} running"
+            parts.append(f"Background TV agent jobs running: {len(lanes)}"
                          + (" (" + ", ".join(f"{n} {m}" for m, n in by.items()) + ")." if by else "."))
         else:
             parts.append("I couldn't read the TV lanes just now.")
