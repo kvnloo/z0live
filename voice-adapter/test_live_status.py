@@ -220,6 +220,79 @@ class GateTests(Fixture):
         self.assertEqual(out, "t_12345678 is running.")
 
 
+class GateFalsePositiveTests(Fixture):
+    """Answers that only say work is not finished yet, describe what is possible, date a past event or record a
+    benchmark claim no state of a piece of work, so the gate keeps them. Unsupported claims that specific work
+    ran, finished, passed checks, stopped or is running are still dropped. Every sentence is synthetic."""
+
+    KEPT = [
+        "No, it isn't done: auto-delete is switched on, but no note is old enough to remove.",
+        "FINDING: No, the cleanup isn't done yet: pruning is on, but nothing is old enough to remove.",
+        "It hasn't finished yet.",
+        "It hasn't finished yet, and the cutoff is longer than the oldest note.",
+        "That architecture has been done before.",
+        "Yes, that part has been done before, in other products.",
+        "A direct fast-lane call returned its first token in 0.73 seconds.",
+        "The warm benchmark took 4.2 seconds to the first word.",
+        "The oldest saved note is from 34 minutes ago.",
+        "That was 34 minutes ago.",
+        "The sample studio test was labeled warm, though records do not state whether server launch time was included "
+        "or whether it was measured after the server was already running.",
+        "Right now there's one thing: your question about running work and repeat errors.",
+        "I'm working on your disk-space ask.",
+        "Forty notes need review, and I haven't gone through them on this call.",
+    ]
+    STILL_DROPPED = [
+        "Three jobs are running right now.",
+        "No workers are running on this call.",
+        "One worker is still running the deeper pass.",
+        "The latest climb check was about eight hours ago.",
+        "The first result takes 30 to 67 seconds.",
+        "First-word latency p50 is 0.9 seconds.",
+        "The release hasn't gone out.",
+        "The handoff hasn't started and no one has picked it up.",
+        "The sweep isn't done, and it stopped an hour ago.",
+        "The export task finished.",
+        "The sample PR passed its checks.",
+        "The checks passed.",
+        "It's done.",
+        "The migration card finished 34 minutes ago.",
+        "The sweep finished in 30 seconds.",
+        "The voice round ran just before the TV dispatch.",
+    ]
+    snap = GateTests.snap
+
+    def test_answers_that_claim_no_state_of_work_are_kept(self):
+        for text in self.KEPT:
+            with self.subTest(text):
+                self.assertEqual(ls.gate(text, self.snap()), (text, []))
+
+    def test_state_claims_citing_nothing_are_still_dropped(self):
+        for text in self.STILL_DROPPED:
+            with self.subTest(text):
+                self.assertEqual(ls.gate(text, self.snap()), ("", [text]))
+
+    def test_a_kept_verdict_keeps_the_sentences_that_lean_on_it(self):
+        text = ("FINDING: No, it isn't done: pruning is on, but no note is old enough yet. The oldest is from the 3rd, "
+                "about two weeks ago. The cutoff is longer than that. A separate job is still running.")
+        out, dropped = ls.gate(text, self.snap())
+        self.assertEqual(dropped, ["A separate job is still running."])
+        self.assertTrue(out.startswith("FINDING: No, it isn't done:"), out)
+        self.assertIn("The cutoff is longer than that.", out)
+
+    def test_not_done_citing_an_id_is_checked_against_its_record(self):
+        self.assertEqual(ls.gate("t_47402876 isn't done yet.", self.snap()), ("t_47402876 isn't done yet.", []))
+        out, _ = ls.gate("t_9a54606c hasn't finished yet.", self.snap())
+        self.assertEqual(out, "t_9a54606c is done as of 23:49:22.")
+        out, _ = ls.gate("t_9a54606c isn't done; it is still running.", self.snap())
+        self.assertEqual(out, "t_9a54606c is done as of 23:49:22.")
+
+    def test_a_cited_finish_or_benchmark_on_a_work_item_still_needs_its_record(self):
+        self.assertEqual(ls.gate("t_9a54606c finished in 30 seconds.", self.snap())[0], "t_9a54606c finished in 30 seconds.")
+        self.assertEqual(ls.gate("t_47402876 finished 34 minutes ago.", self.snap())[0],
+                         "t_47402876 is running as of 23:49:22.")
+
+
 class RewordedTests(unittest.TestCase):
     CLIMBS = ("As of 23:49:22: 2 hill climbs scheduled: z0live TV dashboard hill climb (328934019fc6): every 120m, "
               "last ran 22:09, ok, next 00:09. z0live-intel-climb (bb9f40de45bc): every 60m, last ran 23:23, ok, "

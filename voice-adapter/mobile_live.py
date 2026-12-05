@@ -401,6 +401,22 @@ def request_kind(request: str) -> str:
     return "action"
 
 
+# An ask whose answer is a commit: "which commit is live", "what version", "what's the SHA", "which branch", "what
+# changed in the diff". The hash is then the answer and stays in what the voice is handed (speech_scrub keep_commits).
+COMMIT_ASK = re.compile(r"\b(?:commits?|shas?|hash(?:es)?|versions?|releases?|revisions?|branch(?:es)?|diffs?|"
+                        r"git log|rev-parse)\b", re.I)
+
+
+def asks_for_commits(request: str) -> bool:
+    """The request asks for a commit, version, SHA, release, branch or diff: commit hashes are what it wants said."""
+    return bool(COMMIT_ASK.search(" ".join(str(request or "").split())))
+
+
+def keeps_commits(call, did) -> bool:
+    """The call's delegation `did` asked for commits (host_delegate marks it): its speech keeps commit hashes."""
+    return did is not None and did in getattr(call, "__dict__", {}).get("commit_dids", ())
+
+
 def split_proof(answer: str):
     """(answer without PROOF lines, [(kind, ref, detail)]): a background agent proves work with `PROOF: kind ref`."""
     proofs = [(m.group(1).lower(), m.group(2), m.group(3).strip()) for m in PROOF_LINE.finditer(answer or "")]
@@ -938,7 +954,8 @@ class Protocol:
         channel = "commentary" if kind != "session.commentary.append" else "speakable"
         if channel == "speakable":
             # Words to say carry no internal id; the silent channel and delegation_item_id keep theirs.
-            text = '"Agent Final Message":\n\n' + speech_scrub.scrub_speech(text)
+            text = '"Agent Final Message":\n\n' + speech_scrub.scrub_speech(
+                text, keep_commits=event.get("keep_commits") is True)
         result = []
         for part in chunks(text[:16000]):
             msg = {"type": "delegation.context.append" if did else "session.context.append",
@@ -1618,9 +1635,10 @@ class GPTGuest:
                           (self.call.protocol, lambda msg: self.call.send(msg, to_provider=True)))
 
         def hand(did, text):
+            keep = keeps_commits(self.call, did)
             did = did if did in protocol.seen else None
             for msg in protocol.from_mobile({"type": "session.commentary.append", "delegation_id": did,
-                                             "content": text}):
+                                             "content": text, **({"keep_commits": True} if keep else {})}):
                 send(msg)
             return did
 
@@ -1648,7 +1666,7 @@ class GPTGuest:
                 continue
             # Either voice's answer, scrubbed before the ledger books it: the ledger hands back what a reply never
             # named, and must not wait for an id the voice was never given to say.
-            text = speech_scrub.scrub_speech(answer.text)
+            text = speech_scrub.scrub_speech(answer.text, keep_commits=keeps_commits(self.call, answer.delegation_id))
             # The cue is the floor's, not the answer's: the ledger keeps the rest bare, so a rest of a rest never
             # says it twice (take 15, 152.5 s).
             did = hand(answer.delegation_id, answer_delivery.resumed(text) if answer.rest else text)
@@ -2737,7 +2755,8 @@ class Call:
         self.__dict__.setdefault("spoken_for", {}).setdefault(did, []).append(text)
         # The text-to-speech boundary: the voice gets no internal id to read. spoken_for, traces and the request
         # ledger keep the original; a status answer is checked against the words actually handed (check_verbatim).
-        raw, text = text, speech_scrub.scrub_speech(text)
+        keep = keeps_commits(self, did)
+        raw, text = text, speech_scrub.scrub_speech(text, keep_commits=keep)
         loop = self.__dict__.get("intent_loop")
         if loop and not lane and str(did or "").startswith("il-"):
             # this round's chief-of-staff answer: its card is the receipt, so the loop records the unscrubbed text
@@ -2757,7 +2776,8 @@ class Call:
             return
         # A session renewal clears the ids the new provider knows; an answer to an older delegation still speaks.
         did = did if did in self.protocol.seen else None
-        for msg in self.protocol.from_mobile({"type": "session.commentary.append", "delegation_id": did, "content": text}):
+        for msg in self.protocol.from_mobile({"type": "session.commentary.append", "delegation_id": did, "content": text,
+                                              **({"keep_commits": True} if keep else {})}):
             self.send(msg, to_provider=True)
 
     def passthru_event(self, kind, event):
@@ -2859,6 +2879,8 @@ class Call:
         self.trace("delegation.start", did=did, request=(request or "")[:4000],
                    **({"passthru": True} if self.passthru and self.passthru.active else {}))
         self.ledger_open(did, request)
+        if asks_for_commits(request):
+            self.__dict__.setdefault("commit_dids", set()).add(did)
         turn = self.relay.turn if self.relay else None
         configured = ((turn or {}).get("receipt") or {}).get("configured") if not TIERS_ON else None
         if configured and not self.closed:  # a lane-layout line, not a request for Hermes
@@ -2924,11 +2946,14 @@ class Call:
             self.trace("delegation.done", did=did, s=round(time.monotonic() - began, 3), answer=answer[:4000],
                        closed=self.closed)
             answer = await self.ledger_answer(did, answer)
+            checked = answer
             if fast := self.tier_speech.get(did):
                 answer = await self.finish_tier_answer(did, fast, answer)
                 self.tier_speech.pop(did, None)
             else:
                 answer = self.finish_finding(did, answer)
+            if not answer and did in self.__dict__.get("capped_dids", ()):
+                answer = self.owed_answer(did, checked)
             if not answer:
                 self.counts["host_delegation_covered"] += 1  # the lane already said it
                 self.trace("delegation.covered", did=did)
@@ -2989,6 +3014,18 @@ class Call:
         self.findings[did] = sentence
         self.trace("delegation.finding", did=did, text=sentence)
         self.speak_for(did, sentence)
+
+    def owed_answer(self, did, answer) -> str:
+        """Hermes's late answer to a capped delegation: the cap line told the owner it would be heard, so a lane's
+        earlier words, a newer ask or the overlap rule never cover it. '' when it is empty or was already said."""
+        self.__dict__.get("capped_dids", set()).discard(did)
+        text = re.sub(r"^\s*FINDING:\s*", "", answer or "", flags=re.I).strip()
+        said = {" ".join(t.split()).casefold() for t in self.__dict__.get("spoken_for", {}).get(did, ())}
+        if not text or " ".join(text.split()).casefold() in said:
+            return ""
+        self.counts["host_delegation_capped_answer"] += 1
+        self.trace("delegation.capped_answer", did=did, text=text[:500])
+        return text
 
     def finish_finding(self, did, answer):
         prior = self.findings.pop(did, "")
@@ -3615,7 +3652,8 @@ class Call:
                 return False
             reply = choices[key]
             said.add(reply.text)
-            self.findings[did] = reply.text
+            if reply.kind != "deferral":  # a deferral states no finding: Hermes's answer must not "correct" it
+                self.findings[did] = reply.text
             self.trace("lanes.spoken", did=did, tier=lane, source=reply.source, key=key, kind=reply.kind,
                        release_sha=release_sha, s=round(time.monotonic() - began, 3), text=reply.text)
             self.speak_for(did, reply.text, lane=True)
@@ -3694,11 +3732,19 @@ class Call:
         _, text = await one("fast") if cfg.get("fast") else ("fast", "")
         fast = None
         if text and current():
-            if (live_status.topics(request) or self.claims_work(text) or tiers.HANDOFF.search(text)
-                    or await self.gate_claims(did, text, "tier_fast") != text):
+            held = bool(live_status.topics(request) or self.claims_work(text) or tiers.HANDOFF.search(text))
+            if not held:
+                # The proof gate drops a fast lane's unsupported status sentences; the rest of its words still speak.
+                # Held when nothing is left or the gate put in a record's line (a tool-free lane never speaks those).
+                gated = await self.gate_claims(did, text, "tier_fast")
+                split = lambda t: re.split(r"(?<=[.!?])\s+", " ".join(t.split()))  # noqa: E731
+                held = not gated.strip() or not set(split(gated)) <= set(split(text))
+                text = text if held else gated
+            if held:
                 self.trace("lanes.tier_claim_held", did=did, tier="fast")
             elif current() and not self.__dict__.get("spoken_for", {}).get(did):
-                fast = TierSpeech(speech_scrub.scrub_speech(text), time.monotonic())
+                fast = TierSpeech(speech_scrub.scrub_speech(text, keep_commits=keeps_commits(self, did)),
+                                  time.monotonic())
                 self.tier_speech[did] = fast
                 self.speak_for(did, text, lane=True)
                 self.trace("lanes.spoken", did=did, tier="fast", first=True, text=text)
@@ -3767,9 +3813,10 @@ class Call:
                 if (fast := self.tier_speech.get(did)) is None:
                     if self.__dict__.get("spoken_for", {}).get(did):
                         continue  # something else already answered this ask
-                    self.tier_speech[did] = TierSpeech(speech_scrub.scrub_speech(sentence), time.monotonic())
+                    self.tier_speech[did] = TierSpeech(
+                        speech_scrub.scrub_speech(sentence, keep_commits=keeps_commits(self, did)), time.monotonic())
                 else:
-                    fast.text += " " + speech_scrub.scrub_speech(sentence)
+                    fast.text += " " + speech_scrub.scrub_speech(sentence, keep_commits=keeps_commits(self, did))
                 spoken.append(sentence)
                 self.speak_for(did, sentence, lane=True)
                 self.trace("swarm.spoken", did=did, i=ev["i"], first=len(spoken) == 1, text=sentence,
@@ -4665,6 +4712,8 @@ class Call:
                 self.stamp_status(now)
                 self.counts["status_cap"] = self.counts.get("status_cap", 0) + 1
                 self.trace("delegation.cap", did=did, s=elapsed, path=path)
+                # The cap promised "you'll hear it here": the late answer is owed even after a lane spoke.
+                self.__dict__.setdefault("capped_dids", set()).add(did)
                 self.speak_for(did, text, lane=True)
                 return
             if not await self.until(job, now + 0.5):
