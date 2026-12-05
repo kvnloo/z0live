@@ -84,9 +84,13 @@ def score_call(path):
         nxt = [a for a in audible if w0 <= a < w1]
         if nxt:
             ttfw.append(nxt[0] - w0)
-            # Diagnostic only (ttfw_s keeps the rubric contract): the reply was already audible before this user
-            # turn.done arrived and the caller spoke again before nxt[0], so nxt[0] answers a later utterance.
-            if any(w0 - CARRY_S <= a < w0 for a in audible) and any(w0 + 0.3 < x < nxt[0] for x in heard):
+            # Diagnostic only (ttfw_s keeps the rubric contract): this turn's reply was already audible before its
+            # turn.done arrived (it began after the caller's last onset since the previous user turn, so it is not
+            # the previous reply) and the caller spoke again before nxt[0], so nxt[0] answers a later utterance.
+            w_prev = users[i - 1]["wall"] if i else float("-inf")
+            last_in = max((x for x in heard if w_prev < x <= w0), default=None)
+            early = last_in is not None and any(last_in < a < w0 and a >= w0 - CARRY_S for a in audible)
+            if early and any(w0 + 0.3 < x < nxt[0] for x in heard):
                 carry += 1
             else:
                 ttfw_own.append(nxt[0] - w0)
@@ -254,7 +258,7 @@ def main(argv=None):
     out = {"profile": a.profile, "range": [a.since, a.until], "aggregate": agg, "verdict": verdict(agg) if agg else [],
            "passes": sum(r["pass"] for r in verdict(agg)) if agg else 0, "of": len(TARGETS)}
     if a.per_call:
-        out["calls"] = [{k: v for k, v in c.items() if k not in ("ttfw_s", "ttfw_own_s", "deleg_answer_s")} | {
+        out["calls"] = [{k: v for k, v in c.items() if k not in ("ttfw_s", "ttfw_own_s", "ttfw_carryover", "deleg_answer_s")} | {
             "ttfw_p50_s": pct(c["ttfw_s"], 50), "deleg_p50_s": pct(c["deleg_answer_s"], 50)}
             for c in scored]
     if a.json:

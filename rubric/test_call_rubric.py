@@ -34,9 +34,10 @@ c = score([user_done(W + 10), audio(W + 10.4, "output"), user_done(W + 20)])
 assert len(c["ttfw_s"]) == 1 and abs(c["ttfw_s"][0] - 0.4) < 1e-6, c
 assert c["ttfw_carryover"] == 0 and len(c["ttfw_own_s"]) == 1
 
-# 2. Late turn.done: the reply was audible 0.5 s before it, the caller spoke again at +15 and the next output (+18)
-#    answers that later utterance. ttfw_s keeps the 8 s sample (contract); the diagnostic flags and excludes it.
-c = score([audio(W + 9.5, "output"), user_done(W + 10), audio(W + 15, "input"), audio(W + 18, "output"),
+# 2. Late turn.done: the caller spoke at +8, the reply was audible at +9.5 (before turn.done), the caller spoke
+#    again at +15 and the next output (+18) answers that later utterance. ttfw_s keeps the 8 s sample (contract);
+#    the diagnostic flags and excludes it.
+c = score([audio(W + 8, "input"), audio(W + 9.5, "output"), user_done(W + 10), audio(W + 15, "input"), audio(W + 18, "output"),
            user_done(W + 19)])
 assert abs(c["ttfw_s"][0] - 8.0) < 1e-6, c
 assert c["ttfw_carryover"] == 1 and c["ttfw_own_s"] == [], c
@@ -45,8 +46,19 @@ assert c["ttfw_carryover"] == 1 and c["ttfw_own_s"] == [], c
 c = score([audio(W + 9.5, "output"), user_done(W + 10), audio(W + 13, "output"), user_done(W + 30)])
 assert c["ttfw_carryover"] == 0 and len(c["ttfw_own_s"]) == 1, c
 
+# 3b. The audio before turn.done is the PREVIOUS reply (it began before this turn's caller onset at +7), then a slow
+#     reply with a "hello?" at +14 while waiting: a genuinely slow turn, never flagged.
+c = score([audio(W + 5, "output"), audio(W + 7, "input"), user_done(W + 10), audio(W + 14, "input"),
+           audio(W + 18, "output"), user_done(W + 30)])
+assert c["ttfw_carryover"] == 0 and len(c["ttfw_own_s"]) == 1 and abs(c["ttfw_own_s"][0] - 8.0) < 1e-6, c
+
+# 3c. No caller onset recorded since the previous turn: cannot tell whose audio it is, never flagged.
+c = score([audio(W + 9.5, "output"), user_done(W + 10), audio(W + 15, "input"), audio(W + 18, "output"),
+           user_done(W + 19)])
+assert c["ttfw_carryover"] == 0 and len(c["ttfw_own_s"]) == 1, c
+
 # 4. Aggregate: diagnostics are reported, verdict targets are unchanged.
-agg = call_rubric.aggregate([score([audio(W + 9.5, "output"), user_done(W + 10), audio(W + 15, "input"),
+agg = call_rubric.aggregate([score([audio(W + 8, "input"), audio(W + 9.5, "output"), user_done(W + 10), audio(W + 15, "input"),
                                     audio(W + 18, "output"), user_done(W + 19), audio(W + 19.3, "output")])])
 assert agg["ttfw_carryover_turns"] == 1 and agg["ttfw_p90_excl_carryover_s"] is not None, agg
 assert all(m not in ("ttfw_carryover_turns", "ttfw_p90_excl_carryover_s") for m, _, _ in call_rubric.TARGETS)
