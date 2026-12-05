@@ -140,3 +140,21 @@ class CallWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spoken[0][0], 'one')
         self.assertIn('check what you', spoken[0][1])
         self.assertFalse(call.claims_work(spoken[0][1]))
+
+    async def test_action_ask_speaks_the_lane_ack_in_time_else_the_fixed_one(self):
+        for lane_text, delay, want in (("ACK: You want the TV switched; Hermes will report back.", 0, "You want the TV switched"),
+                                       ("ACK: late line.", 3, "Got it. I'll let you know")):
+            call = live.Call(live.Manager(None), profile='fixture')
+            self.addAsyncCleanup(call.close, 'test')
+            spoken = []
+            call.speak_for = lambda did, text, lane=False: spoken.append(text)
+            call.latest_did = 'one'
+
+            async def race(http, tier, bindings, context, request, **kw):
+                await asyncio.sleep(delay)
+                return lane_text, 'haiku', 0.1, {}
+            with patch.object(live, 'ACK_LANE_SECONDS', 0.05), patch.object(live.tiers, 'race', race):
+                await call.tier_lanes('one', 'Switch the TV to HDMI 2', action=True)
+            self.assertEqual(len(spoken), 1, spoken)
+            self.assertIn(want, spoken[0])
+            self.assertFalse(call.claims_work(spoken[0]))
