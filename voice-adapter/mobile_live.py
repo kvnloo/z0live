@@ -2266,6 +2266,11 @@ class Call:
                 self.note_tier_speech(said)
             translated = self.protocol.from_provider(event, assistant_audible=audible)
         else:
+            # A client cannot ask for hashes to be said: keep_commits comes only from this call's own commit-ask flag
+            # for the delegation (host_delegate, asks_for_commits), never from the event.
+            event = {k: v for k, v in event.items() if k != "keep_commits"}
+            if kind == "session.commentary.append" and keeps_commits(self, event.get("delegation_id")):
+                event["keep_commits"] = True
             translated = self.protocol.from_mobile(event)
         if from_provider and kind == "delegation.created":
             did = (event.get("item") or {}).get("id")
@@ -2810,7 +2815,7 @@ class Call:
     # --- listening / brainstorming mode (listen_mode) ---------------------------------------------------------------
 
     def listen_owner(self) -> bool:
-        """Only the owner's own call can switch modes or make asks: never a guest profile or a shared room."""
+        """Only the owner's own call can switch modes or make asks: never a <private:profile-name> profile or a shared room."""
         return not getattr(self, "multi", None) and self.profile != "guest"
 
     @staticmethod
@@ -2973,14 +2978,14 @@ class Call:
         self.listen.mark_started(did, began)
         if getattr(self, "multi", None):
             if self.pending_delegations or self.closed:
-                self.speak_for(did, "The guest profile is busy. Please try again in a moment.")
+                self.speak_for(did, "The <private:profile-name> profile is busy. Please try again in a moment.")
                 return
             job = asyncio.current_task()
             self.pending_delegations.add(job)
             try:
                 answer = await ask_guest_host(self.manager.http, "guest", self.id, request, shared_room=True)
             except Exception:  # A missing or unavailable guest host leaves the shared call isolated.
-                answer = "The guest profile is unavailable."
+                answer = "The <private:profile-name> profile is unavailable."
             finally:
                 self.pending_delegations.discard(job)
             self.speak_for(did, answer)

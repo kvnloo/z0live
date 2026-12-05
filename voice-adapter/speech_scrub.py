@@ -8,7 +8,8 @@ speakable channel, a Grok tool result, a "say this aloud" note) and names the th
     ask ids            N + 2 to 4 digits             "for ask N731"              -> "for the ask"
     pull requests      # + digits                    "merged #482"               -> "merged the PR"
     git SHAs           7 to 40 hex, with a digit     "at 3fa9c1e"                -> "at the commit"
-                       (kept with keep_commits=True: the owner asked for a commit, version or branch)
+                       (kept, as its 7-character short form, with keep_commits=True: the owner asked for a
+                       commit, version or branch)
     run ids            9 or more digits, UUIDs,      "run 918273645510 failed"   -> "the run failed"
                        20261128_161745_26a214 stamps
 
@@ -28,6 +29,7 @@ NO_IDS = ("Never say an internal id aloud (card, ask, pull-request or run number
           "recalled: name the thing in plain words.")
 NO_IDS_SHORT = "Never say an id or hash aloud."  # for a prompt on a byte budget (the session opening: 500 bytes)
 
+SHORT_SHA = 7  # a commit hash a commit ask hears is its short form ("3fa9c1e"), never the full forty digits
 _OPEN, _CLOSE = "\ue000", "\ue001"  # private-use marks around a found id: K card, A ask, P PR, S commit, R run, U session
 _NOUN = {"K": "card", "A": "ask", "P": "PR", "S": "commit", "R": "run", "U": "session"}
 _PH = rf"{_OPEN}[KAPSRU]s?{_CLOSE}"
@@ -136,21 +138,26 @@ def scrub_speech(text: str, *, keep_commits: bool = False) -> str:
     """The text with each internal identifier replaced by the plain name of the thing, for a voice to say.
 
     keep_commits: the owner asked for a commit, version, SHA or branch, so a commit hash is the answer, not noise;
-    it stays as written while card, ask, PR, run and session ids are still replaced."""
+    it stays, shortened to its first SHORT_SHA characters (no one listens to forty hex digits), while card, ask, PR,
+    run and session ids are still replaced. Only a delegation flagged as a commit ask passes it."""
     if not isinstance(text, str) or not text:
         return text if isinstance(text, str) else ""
     marked = text.replace(_OPEN, "").replace(_CLOSE, "")
     marked = _PR_GLUED.sub(r"\1 #", marked)
     marked = _CARD_REF.sub(f"{_OPEN}K{_CLOSE}", marked)
     for kind, pattern in _FIND:
-        if not (keep_commits and kind == "S"):
+        if keep_commits and kind == "S":
+            marked = pattern.sub(lambda m: m.group(0)[:SHORT_SHA], marked)
+        else:
             marked = pattern.sub(f"{_OPEN}{kind}{_CLOSE}", marked)
-    if not keep_commits:
+    if keep_commits:
+        marked = _SHA_LABELED.sub(lambda m: m.group(1) + m.group(0)[len(m.group(1)):][:SHORT_SHA], marked)
+    else:
         marked = _SHA_LABELED.sub(rf"\1{_OPEN}S{_CLOSE}", marked)
     while (shorter := _PR_SHORT.sub(rf"\1{_OPEN}P{_CLOSE}", marked)) != marked:
         marked = shorter
     if _OPEN not in marked:
-        return text  # nothing found: ordinary prose is never touched
+        return marked if keep_commits else text  # nothing found: ordinary prose is never touched
     marked = _TITLED.sub(lambda m: m.group(1).strip(), marked)
     marked = _LIST.sub(lambda m: f"{_OPEN}{m.group(0)[1]}s{_CLOSE}", marked)
     marked = _ASIDE.sub("", marked)
