@@ -159,10 +159,24 @@ class KeepCommits(unittest.TestCase):
 
     def test_commit_hashes_stay_when_asked_for(self):
         for text in ("The fix landed in commits aaa1111 and bbb2222.",
-                     "main is at commit 3fa9c1e, two ahead of the release.",
-                     "The deployed SHA is 0123abcd4567ef89."):
+                     "main is at commit 3fa9c1e, two ahead of the release."):
             with self.subTest(text):
                 self.assertEqual(scrub_speech(text, keep_commits=True), text)
+
+    def test_a_kept_hash_is_said_in_its_short_form(self):
+        self.assertEqual(scrub_speech("The deployed SHA is 0123abcd4567ef89.", keep_commits=True),
+                         "The deployed SHA is 0123abc.")
+        full = "c0ffee1" + "0" * 32 + "9"
+        got = scrub_speech(f"main is at {full}, release at commit 1234567890abcdef.", keep_commits=True)
+        self.assertEqual(got, "main is at c0ffee1, release at commit 1234567.")
+        self.assertEqual(scrub_speech(got, keep_commits=True), got)
+
+    def test_hashes_go_by_default_long_or_short(self):
+        full = "c0ffee1" + "0" * 32 + "9"
+        for text in (f"main is at {full}.", "main is at c0ffee1.", "The deployed SHA is 0123abcd4567ef89."):
+            with self.subTest(text):
+                got = scrub_speech(text)
+                self.assertNotRegex(got, r"[0-9a-f]{7,}")
 
     def test_without_the_flag_hashes_are_still_named(self):
         self.assertEqual(scrub_speech("The fix landed in commits aaa1111 and bbb2222."),
