@@ -16,7 +16,9 @@ Loopback only. POST /v1/swarm {"request", "context"?, "deadline"?} streams NDJSO
   {"ev": "plan", "claims": [{"q", "where"}], "lead_s", "s"}
   {"ev": "claim", "i", "q", "verified", "finding", "evidence", "tools", "worker_s", "warm", "s"}
   {"ev": "done", "verified", "s"}
-GET /health -> {"ok", "warm", "size"}. Every run is appended to $Z0LIVE_DATA_ROOT/swarm/runs.jsonl.
+GET /health -> {"ok", "warm", "size", "seats"}: 200 only while some warm worker sits on a logged-in seat, else 503
+(12-05: counting live processes said ok with 6 warm while every worker answered "Failed to authenticate").
+Every run is appended to $Z0LIVE_DATA_ROOT/swarm/runs.jsonl.
 """
 from __future__ import annotations
 
@@ -45,6 +47,9 @@ LEAD_URL = os.environ.get("Z0LIVE_LANE_URL", "http://127.0.0.1:8646/v1/ask")
 LEAD = {"provider": "claude-subscription-directsdk-experimental", "model": "claude-haiku-5-5"}
 RUNS = Path(os.environ.get("Z0LIVE_DATA_ROOT", str(Path.home() / ".local/share/z0live"))) / "swarm" / "runs.jsonl"
 MAX_AGE = 1200  # s; a warm worker older than this is replaced before use
+AUTH_RECHECK = 60  # s between `claude auth status` checks of each seat
+AUTH_COOLDOWN = 600  # s a seat sits out after one of its workers failed to authenticate on a claim
+AUTH_FAILED = re.compile(r"Failed to authenticate|OAuth session expired|Invalid API key|Please run /login", re.I)
 DEADLINE = 20.0
 # Read-only: lookups only. sqlite3 only with -readonly; no gh api (it can POST), no git with -C (it reaches push).
 TOOLS = ("Read Glob Grep Bash(ls:*) Bash(cd:*) Bash(git log:*) Bash(git show:*) Bash(git status:*) "
@@ -97,12 +102,26 @@ def tool_text(content) -> str:
     return ""
 
 
+def seat_env(seat: str) -> dict:
+    return dict(os.environ, **({"CLAUDE_CONFIG_DIR": seat} if seat else {}))
+
+
+def logged_in(seat: str) -> bool:
+    """Whether `claude auth status` reports a login for this seat (local, 0.14 s on the Studio)."""
+    try:
+        out = subprocess.run([CLAUDE, "auth", "status"], capture_output=True, text=True, timeout=15,
+                             env=seat_env(seat), cwd=str(Path.home()))
+        return bool(json.loads(out.stdout).get("loggedIn"))
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return False
+
+
 class Worker:
     """One pre-spawned `claude -p` session waiting on stdin for its single claim."""
 
     def __init__(self, seat: str):
         self.seat, self.born, self.lines = seat, time.monotonic(), queue.Queue()
-        env = dict(os.environ, **({"CLAUDE_CONFIG_DIR": seat} if seat else {}))
+        env = seat_env(seat)
         self.proc = subprocess.Popen(
             [CLAUDE, "-p", "--model", MODEL, "--input-format", "stream-json", "--output-format", "stream-json",
              "--verbose", "--allowedTools", TOOLS, "--disallowedTools", "Write Edit NotebookEdit WebFetch WebSearch",
@@ -120,7 +139,7 @@ class Worker:
         return self.proc.poll() is None and time.monotonic() - self.born < MAX_AGE
 
     def run(self, prompt: str, until: float) -> dict:
-        tools, outputs, names, text = [], [], {}, ""
+        tools, outputs, names, text, auth_failed = [], [], {}, "", False
         try:
             self.proc.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": prompt}}) + "\n")
             self.proc.stdin.flush()
@@ -135,6 +154,9 @@ class Worker:
                     msg = json.loads(line)
                 except ValueError:
                     continue
+                # A logged-out or expired seat answers with a synthetic message (error "authentication_failed") and
+                # an is_error result: "Failed to authenticate: OAuth session expired and could not be refreshed".
+                auth_failed |= msg.get("error") == "authentication_failed"
                 body = msg.get("message")
                 for part in (body.get("content") if isinstance(body, dict) else None) or []:
                     if not isinstance(part, dict):
@@ -146,12 +168,13 @@ class Worker:
                         outputs.append(tool_text(part.get("content")))
                 if msg.get("type") == "result":
                     text = str(msg.get("result") or "")
+                    auth_failed |= bool(msg.get("is_error") and AUTH_FAILED.search(text))
                     break
         except (OSError, ValueError) as exc:
             LOG.warning("worker failed: %s", type(exc).__name__)
         finally:
             self.close()
-        return {**verdict(text, outputs), "tools": tools, "text": text[:600]}
+        return {**verdict(text, outputs), "tools": tools, "text": text[:600], "auth_failed": auth_failed}
 
     def close(self):
         try:
@@ -163,46 +186,98 @@ class Worker:
 
 
 class Pool:
-    """SIZE warm workers, refilled in the background as claims use them."""
+    """SIZE warm workers on logged-in seats, refilled in the background as claims use them.
 
-    def __init__(self, size: int = SIZE, spawn=Worker):
+    A seat is live while `claude auth status` says it is logged in (checked every AUTH_RECHECK s) and none of its
+    workers failed to authenticate on a claim in the last AUTH_COOLDOWN s (an expired login can still say loggedIn).
+    Workers spawn only on live seats, and only they count as warm."""
+
+    def __init__(self, size: int = SIZE, spawn=Worker, seats: list[str] | None = None, auth=logged_in):
         self.size, self.spawn, self.warm, self.lock, self.turn = size, spawn, [], threading.Lock(), 0
-        self.wake = threading.Event()
+        self.wake, self.auth = threading.Event(), auth
+        self.seats = {s: {"login": False, "checked": float("-inf"), "cool_until": 0.0} for s in (seats or SEATS)}
+        self.check_seats()
 
-    def seat(self) -> str:
+    def check_seats(self, force: bool = False):
+        now = time.monotonic()
+        due = [s for s, st in self.seats.items() if force or now - st["checked"] >= AUTH_RECHECK]
+        for s in due:
+            ok = bool(self.auth(s))
+            with self.lock:
+                if ok != self.seats[s]["login"] or self.seats[s]["checked"] == float("-inf"):
+                    LOG.warning("seat %s %s", os.path.basename(s) or "default", "logged in" if ok else "logged out")
+                self.seats[s].update(login=ok, checked=time.monotonic())
+
+    def live(self, seat: str) -> bool:
+        st = self.seats.get(seat)
+        return bool(st and st["login"] and time.monotonic() >= st["cool_until"])
+
+    def report(self, seat: str, auth_failed: bool):
+        """A claim's outcome on this seat: an authentication failure sits the seat out for AUTH_COOLDOWN s."""
+        if not auth_failed or seat not in self.seats:
+            return
+        LOG.warning("seat %s failed to authenticate on a claim; out for %d s", os.path.basename(seat) or "default",
+                    AUTH_COOLDOWN)
         with self.lock:
+            self.seats[seat]["cool_until"] = time.monotonic() + AUTH_COOLDOWN
+        self.wake.set()
+
+    def seat(self) -> str | None:
+        with self.lock:
+            live = [s for s in self.seats if self.live(s)]
+            if not live:
+                return None
             self.turn += 1
-            return SEATS[self.turn % len(SEATS)]
+            return live[self.turn % len(live)]
+
+    def usable(self, w) -> bool:
+        return w.fresh() and self.live(getattr(w, "seat", ""))
 
     def take(self) -> tuple[Worker, bool]:
         with self.lock:
             while self.warm:
                 w = self.warm.pop(0)
-                if w.fresh():
+                if self.usable(w):
                     self.wake.set()
                     return w, True
                 w.close()
         self.wake.set()
-        return self.spawn(self.seat()), False
+        seat = self.seat()
+        if seat is None:
+            raise RuntimeError("no logged-in Claude seat")
+        return self.spawn(seat), False
 
     def count(self) -> int:
         with self.lock:
-            return sum(w.fresh() for w in self.warm)
+            return sum(self.usable(w) for w in self.warm)
+
+    def health(self) -> dict:
+        warm = self.count()
+        with self.lock:
+            dead = [{"seat": os.path.basename(s) or "default",
+                     "why": "logged out" if not st["login"] else "failed to authenticate on a claim"}
+                    for s, st in self.seats.items() if not self.live(s)]
+        return {"ok": warm > 0, "warm": warm, "size": self.size,
+                "seats": {"live": len(self.seats) - len(dead), "total": len(self.seats), "dead": dead}}
 
     def fill(self):
         while True:
+            self.check_seats()
             with self.lock:
-                stale = [w for w in self.warm if not w.fresh()]
-                self.warm = [w for w in self.warm if w.fresh()]
+                stale = [w for w in self.warm if not self.usable(w)]
+                self.warm = [w for w in self.warm if self.usable(w)]
                 need = self.size - len(self.warm)
             for w in stale:
                 w.close()
             for _ in range(max(need, 0)):
-                w = self.spawn(self.seat())
+                seat = self.seat()
+                if seat is None:
+                    break
+                w = self.spawn(seat)
                 with self.lock:
                     self.warm.append(w)
                 time.sleep(0.5)  # stagger logins
-            self.wake.wait(30)
+            self.wake.wait(min(30, AUTH_RECHECK))
             self.wake.clear()
 
 
@@ -240,6 +315,7 @@ def burst(pool: Pool, request: str, context: str = "", deadline: float = DEADLIN
         try:
             worker, warm = pool.take()
             out = worker.run(WORKER.format(q=claim["q"], where=claim["where"], request=request, recent=recent), until)
+            pool.report(getattr(worker, "seat", ""), bool(out.get("auth_failed")))
         except Exception as exc:  # noqa: BLE001 - one failed worker is one unverified claim, never a stuck burst
             out = {"finding": "", "evidence": "", "verified": False, "tools": [], "text": type(exc).__name__}
         results.put({"ev": "claim", "i": i, "q": claim["q"], **out, "warm": warm,
@@ -265,7 +341,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path != "/health":
             return self.send_error(404)
-        self.reply({"ok": True, "warm": POOL.count(), "size": POOL.size})
+        health = POOL.health()
+        self.reply(health, 200 if health["ok"] else 503)
 
     def do_POST(self):
         if self.path != "/v1/swarm":
@@ -325,13 +402,15 @@ _UP = [0.0, False]
 
 
 async def up(http) -> bool:
-    """Whether the swarm has warm workers, cached for 10 s so a request never waits on it."""
+    """Whether the swarm has warm workers on a logged-in seat, cached for 10 s so a request never waits on it.
+    Its /health answers 503 when no seat is logged in, so the ask goes to the lanes instead of a dead pool."""
     from aiohttp import ClientTimeout
     if time.monotonic() - _UP[0] < 10:
         return _UP[1]
     try:
         async with http.get(URL + "/health", timeout=ClientTimeout(total=0.4)) as resp:
-            ok = resp.status == 200 and (await resp.json()).get("warm", 0) > 0
+            body = await resp.json() if resp.status == 200 else {}
+            ok = bool(body.get("ok")) and body.get("warm", 0) > 0
     except Exception:  # noqa: BLE001 - down is an answer
         ok = False
     _UP[:] = [time.monotonic(), ok]
@@ -343,7 +422,8 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     POOL = Pool()
     threading.Thread(target=POOL.fill, daemon=True).start()
-    LOG.info("swarm on 127.0.0.1:%d, %d warm %s workers, seats %s", PORT, SIZE, MODEL, len(SEATS))
+    LOG.info("swarm on 127.0.0.1:%d from %s, %d warm %s workers, seats %d logged in of %d", PORT, os.getcwd(), SIZE,
+             MODEL, POOL.health()["seats"]["live"], len(SEATS))
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
 
 
