@@ -146,6 +146,11 @@ with (slots.directory / "deploy.lock").open("a") as lock:
 PYTHON
 echo "$(date '+%F %T') released $SHA via rolling restart (latency gate passed vs $LIVE_SHA)" | tee -a "$Z0/deploy.log"
 
+# Disk: keep the live release, the rollback target and the newest spare; delete older ones (never fails the release).
+if [ -x "$REPO/deploy/macos/prune-releases.sh" ]; then
+  Z0LIVE_REPO=$REPO "$REPO/deploy/macos/prune-releases.sh" || echo "release.sh: prune-releases failed (release is live; continuing)" >&2
+fi
+
 # --- post-roll: the first real call on this release decides keep or roll back (one-shot, exits after it) ---
 if [ "$LIVE" != "$(readlink -f "$DIR")" ]; then
   mkdir -p "$HOME/Library/Logs/z0live"
