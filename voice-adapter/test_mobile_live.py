@@ -214,6 +214,38 @@ class CommitAskTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('aaa1111', text)
         self.assertIn('the release branch is at', text)
 
+    async def test_a_long_hash_is_said_short_on_a_commit_ask(self):
+        self.ANSWER = 'main is at commit ' + 'abc1234' + '0' * 32 + 'f.'
+        text = await self.spoken('which commit is main on?')
+        self.assertIn('abc1234', text)
+        self.assertNotIn('abc12340', text)
+
+    def relayed(self, event, *, commit_ask):
+        """What the voice is handed for a client (phone) commentary event on delegation d1."""
+        call = live.Call(live.Manager(None), profile='')
+        call.protocol.seen.append('d1')
+        if commit_ask:
+            call.__dict__.setdefault('commit_dids', set()).add('d1')
+        sent = []
+        call.send = lambda e, to_provider=False: sent.append(e)
+        call.message(json.dumps(event), False)
+        return ' '.join(c['text'] for e in sent for c in e.get('content', []) if isinstance(c, dict))
+
+    def test_a_client_flag_never_unlocks_hashes(self):
+        for did in ('d1', None):
+            event = {'type': 'session.commentary.append', 'content': self.ANSWER, 'keep_commits': True,
+                     **({'delegation_id': did} if did else {})}
+            with self.subTest(did=did):
+                text = self.relayed(event, commit_ask=False)
+                self.assertIn('the release branch is at', text)
+                self.assertNotIn('aaa1111', text)
+
+    def test_a_relayed_answer_to_a_flagged_commit_ask_keeps_its_hash(self):
+        text = self.relayed({'type': 'session.commentary.append', 'delegation_id': 'd1', 'content': self.ANSWER},
+                            commit_ask=True)
+        self.assertIn('aaa1111', text)
+        self.assertIn('bbb2222', text)
+
 
 class CappedAnswerTests(unittest.IsolatedAsyncioTestCase):
     """The cap line promises "you'll hear it here": Hermes's late answer is said even after a fast lane spoke."""

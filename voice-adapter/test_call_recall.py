@@ -72,16 +72,23 @@ class CallPathTests(unittest.IsolatedAsyncioTestCase):
         call.say_first = lambda did, text: True
         call.ledger_brief = lambda did, *a, **kw: ""
         call.tier_claims_work = lambda did, text: False
+        call.tier_speech, call.spoken_for, call.spoken = {}, {}, []
+        call.speak_for = lambda did, text, **kw: call.spoken.append(text)
+        call.claims_work = lambda text: False
+
+        async def gate(did, text, source):
+            return text
+        call.gate_claims = gate
         for key, value in over.items():
             setattr(call, key, value)
         return call
 
-    async def lanes(self, call, lookup):
+    async def lanes(self, call, lookup, fast="The bracket draft is the newer one."):
         seen = {}
 
         async def race(http, tier, bindings, context, request, *, choices=None):
             seen[tier] = context
-            return "", None, None, {}
+            return (fast, "f", 0.1, {}) if tier == "fast" and fast else ("", None, None, {"x": "SKIP"})
         cfg = {"fast": [{"model": "f"}], "medium": [{"model": "m"}], "slow": [{"model": "s"}]}
         with mock.patch.object(tiers, "race", race), mock.patch.object(tiers, "load", lambda: cfg), \
                 mock.patch.object(tiers, "conductor_mode", return_value="normal"), \
@@ -118,6 +125,33 @@ class CallPathTests(unittest.IsolatedAsyncioTestCase):
                 raise AssertionError("looked up")
             seen = await self.lanes(self.call(**over), never)
             self.assertEqual(set(seen), {"fast", "medium", "slow"})
+
+    async def test_without_a_spoken_fast_answer_the_review_tiers_never_run(self):
+        # Medium/slow only review a spoken fast answer; their own text is never said, so racing them is waste.
+        def never(request):
+            raise AssertionError("looked up for a review that cannot happen")
+        call = self.call()
+        seen = await self.lanes(call, lambda request: {"text": "BLOCK", "hits": [], "s": 0.01, "err": ""}, fast="")
+        self.assertEqual(set(seen), {"fast"})
+        self.assertEqual(call.spoken, [])
+        skipped = [kw for event, kw in call.traces if event == "lanes.review_skipped"]
+        self.assertEqual([kw["tiers"] for kw in skipped], [["medium", "slow"]])
+
+    async def test_a_held_fast_answer_does_not_start_the_review_tiers(self):
+        call = self.call(claims_work=lambda text: True)
+        seen = await self.lanes(call, lambda request: {"text": "BLOCK", "hits": [], "s": 0.01, "err": ""},
+                                fast="It's running now.")
+        self.assertEqual(set(seen), {"fast"})
+        self.assertEqual(call.spoken, [])
+        self.assertIn("lanes.tier_claim_held", [event for event, _ in call.traces])
+
+    async def test_a_spoken_fast_answer_is_reviewed_by_the_slower_tiers(self):
+        call = self.call()
+        seen = await self.lanes(call, lambda request: {"text": "", "hits": [], "s": 0.01, "err": ""})
+        self.assertEqual(set(seen), {"fast", "medium", "slow"})
+        self.assertEqual(call.spoken, ["The bracket draft is the newer one."])
+        self.assertIn("The bracket draft is the newer one.", seen["medium"])  # the REVIEW block quotes it
+        self.assertNotIn("lanes.review_skipped", [event for event, _ in call.traces])
 
     async def test_the_hermes_turn_gets_the_block_next_to_the_request(self):
         fetch = mock.AsyncMock(return_value="BLOCK")
