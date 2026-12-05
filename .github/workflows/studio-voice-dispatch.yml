@@ -1,0 +1,34 @@
+name: Studio voice promote dispatch
+# Owner rule (12-04): services run the bleeding-edge live branch so changes can be tested on a real call; main stays the
+# reviewed branch (home ADR 3, amended). Every push to live whose "z0live checks" run is green asks home's
+# z0live-voice-promote.yml to promote that commit: release.sh's latency gate (staging), the rolling two-slot switch
+# (prod; an open call finishes on its old slot and its tier lanes hand off at the next request) and the post-roll
+# watcher (rollback). home's workflow skips a commit that is no longer the live head, so out-of-order CI never rolls back.
+# Secret STUDIO_RUBRIC_DISPATCH: the same fine-grained token as the rubric dispatch (kvnloo/home, Actions read/write).
+# workflow_run runs this file from the default branch with secrets, so it only acts on pushes to this repo's live.
+# Undo: delete this file; releases on disk and the live slot stay as they are.
+on:
+  workflow_run:
+    workflows: ["z0live checks"]
+    types: [completed]
+    branches: [live]
+permissions: {}
+jobs:
+  dispatch:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == 'kvnloo/z0live'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.STUDIO_RUBRIC_DISPATCH }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::STUDIO_RUBRIC_DISPATCH is not set; live $SHA was not promoted"
+            exit 0
+          fi
+          gh workflow run z0live-voice-promote.yml -R kvnloo/home --ref main -f sha="$SHA"
+          echo "dispatched voice promote (staging gate -> prod -> watched rollback) for live $SHA" | tee -a "$GITHUB_STEP_SUMMARY"

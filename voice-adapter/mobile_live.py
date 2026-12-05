@@ -50,6 +50,7 @@ import turn_preflight  # noqa: E402
 import grok_leg  # noqa: E402 - sibling module (Grok Voice as the voice model)
 import local_leg  # noqa: E402 - sibling module (the opt-in local voice engine)
 import tiers  # noqa: E402 - sibling module (fast/medium/slow model lanes)
+import swarm  # noqa: E402 - sibling module (the always-on burst swarm: Haiku lead, read-only tool workers)
 from lane_release import LaneRelease, LaneReleases  # noqa: E402
 from voice_slots import Slots  # noqa: E402
 import lane_cards  # noqa: E402 - sibling module (the TV conductor's lane cards, spoken on their call)
@@ -3654,6 +3655,13 @@ class Call:
         context = lanes.snapshot(self.context_text, list(self.protocol.exchanges), live=live,
                                   ledger=self.ledger_brief(did, 2500, proof_rule=False))
 
+        # The always-on burst swarm checks the ask with tools first; the tool-less lanes below only run when it is down
+        # or verified nothing (owner 12-04: "Haiku should be able to orchestrate that burst swarm to rapidly get
+        # claims").
+        if (getattr(self, "profile", "guest") != "guest" and await swarm.up(self.manager.http)
+                and await self.swarm_lanes(did, request, context, began)):
+            return
+
         # An owner ask with a live-state, diagnosis, card or history facet is answered by key from role lanes; when no
         # key fits, the fast answer race below still runs.
         if (cfg and getattr(self, "profile", "guest") != "guest" and hasattr(lanes, "roles_for")
@@ -3718,6 +3726,50 @@ class Call:
                 and tiers.words(fast.text) == tiers.words(said)):
             fast.heard = True
             self.trace("lanes.heard", did=did, tier="fast", text=said)
+
+    async def swarm_lanes(self, did, request, context, began) -> bool:
+        """Speak each swarm claim whose evidence a worker's own tool output shows, first one first. True when one was
+        spoken. Hermes's final then only adds or corrects (finish_tier_answer), as after a tier lane."""
+        def current():
+            return (not self.closed and self.latest_did == did and did not in self.__dict__.get("hermes_done", ())
+                    and did not in self.findings)
+
+        spoken = []
+        try:
+            async for ev in swarm.stream(self.manager.http, request, context[-2500:]):
+                if ev["ev"] == "plan":
+                    self.trace("swarm.plan", did=did, claims=ev["claims"], lead_s=ev["lead_s"],
+                               lead_error=ev.get("lead_error"), s=round(time.monotonic() - began, 3))
+                    if not ev["claims"]:
+                        return False
+                    continue
+                if ev["ev"] == "done":
+                    self.trace("swarm.done", did=did, verified=ev["verified"], spoken=len(spoken),
+                               s=round(time.monotonic() - began, 3))
+                    break
+                self.trace("swarm.claim", did=did, i=ev["i"], q=ev["q"][:300], verified=ev["verified"],
+                           finding=ev["finding"][:300], evidence=ev["evidence"][:200], tools=ev["tools"][:6],
+                           warm=ev["warm"], worker_s=ev["worker_s"], s=round(time.monotonic() - began, 3))
+                if not ev["verified"] or not current():
+                    continue
+                sentence = ev["finding"]
+                if await self.gate_claims(did, sentence, "swarm") != sentence or not current():
+                    continue
+                if (fast := self.tier_speech.get(did)) is None:
+                    if self.__dict__.get("spoken_for", {}).get(did):
+                        continue  # something else already answered this ask
+                    self.tier_speech[did] = TierSpeech(speech_scrub.scrub_speech(sentence), time.monotonic())
+                else:
+                    fast.text += " " + speech_scrub.scrub_speech(sentence)
+                spoken.append(sentence)
+                self.speak_for(did, sentence, lane=True)
+                self.trace("swarm.spoken", did=did, i=ev["i"], first=len(spoken) == 1, text=sentence,
+                           s=round(time.monotonic() - began, 3))
+                if len(spoken) == 1:
+                    self.trace("swarm.first_verified", did=did, s=round(time.monotonic() - began, 3))
+        except Exception as exc:  # noqa: BLE001 - a swarm failure falls back to the lanes, never to silence
+            self.trace("swarm.failed", did=did, error=type(exc).__name__, s=round(time.monotonic() - began, 3))
+        return bool(spoken)
 
     async def tier_heard(self, did, fast):
         until = time.monotonic() + 3
