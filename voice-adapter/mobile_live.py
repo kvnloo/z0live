@@ -3596,9 +3596,17 @@ class Call:
                     return None
             return None
 
-        (facts, source), tv, card = await asyncio.gather(game(), screen(), task_status())
-        self.trace("lanes.live_read", did=did, source=source, keys=sorted(facts), s=round(time.monotonic() - began, 3))
-        choices = lane_replies.choices(cfg, facts, source, tv, card)
+        async def work():
+            try:
+                return await asyncio.wait_for(asyncio.to_thread(lane_replies.work_facts, request), 0.8)
+            except TimeoutError:
+                return {}
+
+        (facts, source), tv, card, work_read = await asyncio.gather(game(), screen(), task_status(), work())
+        self.trace("lanes.live_read", did=did, source=source, keys=sorted(facts), work=sorted(work_read),
+                   s=round(time.monotonic() - began, 3))
+        said = self.__dict__.setdefault("lane_lines_said", set())  # a call never hears the same lane line twice
+        choices = lane_replies.choices(cfg, facts, source, tv, card, work_read, request, said)
 
         def offer(key, lane):
             if (key not in choices or self.closed or getattr(self, "latest_did", did) != did
@@ -3606,6 +3614,7 @@ class Call:
                     or self.__dict__.get("spoken_for", {}).get(did)):
                 return False
             reply = choices[key]
+            said.add(reply.text)
             self.findings[did] = reply.text
             self.trace("lanes.spoken", did=did, tier=lane, source=reply.source, key=key, kind=reply.kind,
                        release_sha=release_sha, s=round(time.monotonic() - began, 3), text=reply.text)
