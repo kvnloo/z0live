@@ -115,6 +115,51 @@ class AddressTests(unittest.TestCase):
             self.assertFalse(lm.detect_address(text).addressed, text)
 
 
+class SpokenAddressTests(unittest.TestCase):
+    """Spoken call-outs: fillers before the name, a name opening a later clause, accents, a name then a question."""
+
+    def test_fillers_before_the_name(self):
+        cases = {
+            "Uh, Hermes, how long is the oven timer?": "how long is the oven timer?",
+            "well hermes tell me the forecast": "tell me the forecast",
+            "Okay so um Hermes, what's left on the list?": "what's left on the list?",
+            "Oh and Hermes, set a timer for ten minutes.": "set a timer for ten minutes.",
+            "Sorry Hermes could you repeat that": "could you repeat that",
+        }
+        for text, tail in cases.items():
+            address = lm.detect_address(text)
+            self.assertTrue(address.addressed, text)
+            self.assertEqual(address.tail, tail, text)
+
+    def test_the_name_opening_a_later_clause(self):
+        cases = {
+            "The base is glued. Hermes, could you find the old sketch?": "could you find the old sketch?",
+            "We're done with the spout; and Hermes, what's next?": "what's next?",
+            "Fine, hey, Hermes — read me the totals.": "read me the totals.",
+            "Hold on. Hermes. Can you hear me?": "Can you hear me?",
+        }
+        for text, tail in cases.items():
+            address = lm.detect_address(text)
+            self.assertTrue(address.addressed, text)
+            self.assertEqual(address.tail, tail, text)
+
+    def test_accents_fold_and_a_bare_name_then_a_question(self):
+        self.assertEqual(lm.detect_address("Hermès, which glue did we pick?").tail, "which glue did we pick?")
+        self.assertEqual(lm.detect_address("hermès? You still with us?").tail, "You still with us?")
+        self.assertEqual(lm.detect_address("Anything else, Hermès?").tail, "Anything else")
+        self.assertEqual(lm.detect_address("Hermes is the glue dry yet?").tail, "is the glue dry yet?")
+
+    def test_talk_about_the_assistant_stays_ambient(self):
+        for text in ("Hermes was down all morning.", "So Hermes keeps timing out on me.", "Um, Hermes said it was fine.",
+                     "Okay, Hermes is down again.", "Hey, Hermes just crashed.", "The Hermes app is open on my phone.",
+                     "Wait, Hermes would know that.", "Did Hermes finish the sketch?", "Hermes's answer was wrong.",
+                     "That is what Hermes told me. It was wrong.", "I think Hermes. Or maybe the other one.",
+                     "My aunt collects Hermès scarves.", "Hermes?", "Wait, what? Hermes said that?",
+                     "Hermes is down again?"):
+            address = lm.detect_address(text)
+            self.assertFalse(address.addressed and address.tail, text)
+
+
 class BufferTests(unittest.TestCase):
     def test_window_and_size_are_bounded(self):
         clock = Clock()
@@ -156,6 +201,31 @@ class NoteTests(unittest.TestCase):
         notes = lm.extract_notes("Make a project for the garden sensor. What if we used a darker theme.",
                                  "guest", owner=False)
         self.assertEqual([n.kind for n in notes], ["idea"])
+
+    def test_spoken_ask_phrasings(self):
+        for text in ("Could you add this to the to-do list?", "Pop that on the board.", "Stick it on our list for Friday.",
+                     "Jot that down as an action item.", "Log it as a follow-up for next week.",
+                     "Please make a note to recheck the seal.", "Set a reminder for the glue to cure.",
+                     "Get a card started for the latch.", "Make that a ticket.", "Turn it into a card please.",
+                     "We need a ticket for the fan noise, could you create one?",
+                     "Okay, add the gasket swap to the backlog.", "Make us a card about the nozzle clog.",
+                     "If you can, toss it in the backlog.", "Hermes, mark that as an action item."):
+            notes = lm.extract_notes(text, "owner", owner=True)
+            self.assertEqual([n.kind for n in notes], ["ask"], text)
+
+    def test_past_hypothetical_and_self_actions_are_not_asks(self):
+        for text in ("Did you add it to the list?", "I put it on the board yesterday.",
+                     "We could add that to the backlog someday.", "Don't add that to the backlog.",
+                     "I'll make a note of it.", "Should we make a card for that?", "She already filed an issue for it.",
+                     "I wrote that down as a todo already.", "My reminder went off during lunch.",
+                     "You should add that to the list.", "What if we put it on the board?",
+                     "Add the salt to the water.", "We need a bigger nozzle.", "Remind me what the deadline was."):
+            notes = lm.extract_notes(text, "owner", owner=True)
+            self.assertNotIn("ask", [n.kind for n in notes], text)
+
+    def test_guest_spoken_asks_stay_context(self):
+        for text in ("Add that to the backlog.", "Jot that down as an action item.", "Hermes, make that a ticket."):
+            self.assertNotIn("ask", [n.kind for n in lm.extract_notes(text, "guest", owner=False)], text)
 
     def test_store_appends_private_jsonl_under_the_configured_dir(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"Z0LIVE_BRAINSTORM_DIR": tmp}):
