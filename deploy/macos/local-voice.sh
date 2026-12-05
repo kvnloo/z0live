@@ -9,11 +9,16 @@
 # that call runs GPT-Live (trace: engine.admission / engine.unavailable).
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
+# Machine-specific settings (e.g. Z0LIVE_LOCAL_VOICE_MODELS_SRC): the gitignored .env.local, see .env.example.
+for f in "${XDG_CONFIG_HOME:-$HOME/.config}/z0live/.env.local" "$REPO/.env.local"; do
+  if [ -f "$f" ]; then set -a; . "$f"; set +a; fi
+done
 Z0=$HOME/.local/share/z0live
 HOME_DIR=$Z0/local-voice
 VENV=$HOME_DIR/venv
 MODELS=$HOME_DIR/models
-SRC_MODELS=${Z0LIVE_LOCAL_VOICE_MODELS_SRC:-/Volumes/storage/agents/poteto/z0live-e2e/models}
+# Where setup copies the models from (smart-turn-v3.2-cpu.onnx and lfm25-audio/).
+SRC_MODELS=${Z0LIVE_LOCAL_VOICE_MODELS_SRC:-$Z0/models-src}
 PYBASE=${Z0LIVE_LOCAL_VOICE_PYTHON:-/opt/homebrew/opt/python@3.13/bin/python3.13}
 SMART_SHA=2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f
 LABEL=com.zer0.z0live.local-voice

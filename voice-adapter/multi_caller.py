@@ -38,7 +38,7 @@ SDP_MAX = 131072
 LOUD = 800               # s16 peak that counts as sound (same threshold as mobile_live.LEVEL_ON)
 HOST = "host"
 PERSONA = """You are the guest-profile assistant in a shared voice call. Help the people in the room.
-Your only background agent is the guest profile. Use information from this room and the guest profile."""
+Your only background agent is the sandboxed guest agent. Use information from this room and that guest agent."""
 
 
 def enabled() -> bool:

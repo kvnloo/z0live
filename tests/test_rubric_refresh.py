@@ -23,7 +23,7 @@ class RubricRefreshTest(unittest.TestCase):
 
             def git(repo, *args):
                 subprocess.run(["git", "-C", str(repo), "-c", "user.name=Rubric test",
-                                "-c", "user.email=rubric@example.test", *args], env=env, check=True,
+                                "-c", "user.email=rubric@example.com", *args], env=env, check=True,
                                capture_output=True, text=True)
 
             shutil.copytree(REPO / "rubric", origin / "rubric", ignore=shutil.ignore_patterns("__pycache__"))
