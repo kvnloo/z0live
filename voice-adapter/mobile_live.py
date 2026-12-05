@@ -485,6 +485,7 @@ AFTER_CLOSE = ("This request was asked on a voice call that ended before a run w
                "do the work and leave the answer in this chat.")
 QUEUED = ("That one hasn't started yet: I'm still on {running} earlier requests, so it's queued as number {position}. "
           "It starts as soon as one of them finishes.")
+FAILED_LINES = ("I couldn't finish", "I can't take")  # host_delegate's failure lines (never a ghost card)
 FULL = ("I can't take that one right now: {running} requests are running and {waiting} more are waiting, so I "
         "haven't started it. Ask me again once one of them finishes.")
 
@@ -2152,7 +2153,9 @@ class Call:
         context_sent(self.trace, event, turn_id)
 
     def send(self, event, to_provider=False, *, turn_id=None):
-        self.trace("tx", to="provider" if to_provider else "mobile", type=event.get("type"), event=slim(event))
+        self.trace("tx", to="provider" if to_provider else "mobile", type=event.get("type"),
+                   event=listen_mode.candidate_meta(event) if event.get("type") == "session.mode.candidate"
+                   else slim(event))
         if to_provider:
             if turn_id is None:
                 turn_id = self.trace.delegations.get(event.get("delegation_item_id"), self.trace.turn_id)
@@ -2201,6 +2204,9 @@ class Call:
         self.counts[("provider:" if from_provider else "mobile:") + kind] += 1
         if not from_provider and kind == "session.mode.set":
             self.mode_set(event)
+            return
+        if kind == "session.mode.candidate.act":  # never forwarded; only the owner's channel can act
+            self.candidate_act(event, from_provider)
             return
         if not from_provider and kind == "session.thinking.append" and not event.get("delegation_id"):
             self.listen_guest(event)  # context only, and still forwarded as silent context below
@@ -2284,6 +2290,10 @@ class Call:
                 self.counts["output_gated_text"] += 1  # its audio is silenced (AudioBridge): keep its words off the app
                 continue
             self.send(msg, to_provider=not from_provider)
+        if listen_turn and listen_turn.notes:  # after the turn closed (protocol.user_open): an owner ask is a ghost card
+            for note in listen_turn.notes:
+                if note.kind == "ask":  # the whole clause runs on accept; the card shows it clipped
+                    self.listen_candidate("ask", note.full or note.text, request=note.full or note.text)
         handled = False
         if not room and final_action and not self.closed and not self.muted:
             did = f"turn-{final_id}"
@@ -2770,14 +2780,17 @@ class Call:
             elif time.monotonic() - self.env_sent_at >= live_env.CLOCK_REFRESH:
                 self.deliver_environment("clock")
 
-    def speak_for(self, did, text, lane=False, final=False):
+    def speak_for(self, did, text, lane=False, final=False, accepted=False):
+        """True once the line is handed to the voice. accepted: the owner accepted this ghost card
+        (listen_mode.CandidateBook), so a quiet mode lets it speak."""
         if getattr(self, "speak_mode", False):
             text = lane_cards.voice_only(text)
         if self.closed or not text.strip():
             return
         listen = self.__dict__.get("listen")
-        if listen and listen.quiet and (verdict := listen.speech_verdict(did, final=final)) != "speak":
-            self.listen_silenced(did, text, verdict)
+        if (listen and listen.quiet and not accepted
+                and (verdict := listen.speech_verdict(did, final=final)) != "speak"):
+            self.listen_silenced(did, text, verdict, final=final)
             return
         self.__dict__.setdefault("spoken_for", {}).setdefault(did, []).append(text)
         # The text-to-speech boundary: the voice gets no internal id to read. spoken_for, traces and the request
@@ -2800,17 +2813,18 @@ class Call:
             config = self.duplex.config
             self.duplex.floor.enqueue(Answer("primary", did, text, lane), config.name if config else "")
             self.duplex.flush_answers()
-            return
+            return True
         # A session renewal clears the ids the new provider knows; an answer to an older delegation still speaks.
         did = did if did in self.protocol.seen else None
         for msg in self.protocol.from_mobile({"type": "session.commentary.append", "delegation_id": did, "content": text,
                                               **({"keep_commits": True} if keep else {})}):
             self.send(msg, to_provider=True)
+        return True
 
     # --- listening / brainstorming mode (listen_mode) ---------------------------------------------------------------
 
     def listen_owner(self) -> bool:
-        """Only the owner's own call can switch modes or make asks: never a guest profile or a shared room."""
+        """Only the owner's own call can switch modes or make asks: never a <private:profile-name> profile or a shared room."""
         return not getattr(self, "multi", None) and self.profile != "guest"
 
     @staticmethod
@@ -2890,12 +2904,92 @@ class Call:
         self.trace("listen.dispatch", did=did, fallback=True)
         await self.host_delegate(did, request)
 
-    def listen_silenced(self, did, text, verdict):
-        """A line the quiet modes keep off the air: a stale final answer becomes a summary note, the rest is dropped."""
+    def listen_silenced(self, did, text, verdict, final=False):
+        """A line the quiet modes keep off the air: a stale final answer becomes a summary note, the rest is dropped.
+        A final answer (stale, or for a request this mode never started) also becomes a ghost card."""
         self.counts["listen_speech_" + verdict] += 1
         self.trace("listen.speech_" + verdict, did=did, chars=len(text))
         if verdict == "note" and (note := self.listen.summary(speech_scrub.scrub_speech(text))):
             self.listen_emit([note])
+        if final and not text.startswith(FAILED_LINES):  # a failure is not an answer to offer: dropped as before
+            self.listen_candidate("answer", text, did=did)
+
+    # --- ghost cards: a silent candidate the owner accepts or dismisses (listen_mode.CandidateBook) ---------------
+
+    CANDIDATE_POLL_S = 0.5  # how often a withheld candidate checks whether the talking stopped
+
+    def candidate_floor_busy(self) -> bool:
+        """Someone is talking now: the caller's turn or the voice's reply is open, or either audio leg is loud."""
+        p = getattr(self, "protocol", None)
+        return bool(p and (p.user_open or p.assistant_open)) or self.audio_loud(time.monotonic())
+
+    def listen_candidate(self, kind, text, *, request="", did=None):
+        """Hold an answer or an owner ask as a ghost card: shown now, or withheld while someone talks."""
+        if not self.listen_owner() or self.closed:
+            return None
+        preview = speech_scrub.scrub_speech(text)
+        if not preview.strip():
+            return None
+        if did is not None and not request:
+            request = self.listen.requests.get(str(did), "")
+        request = speech_scrub.scrub_speech(request) if request else ""
+        cand = self.listen.candidate(kind, text, preview=preview, request=request, did=did,
+                                     busy=self.candidate_floor_busy())
+        if cand:
+            self.candidate_emit(cand)
+            if cand.status == listen_mode.WITHHELD and not self.__dict__.get("candidate_waiter"):
+                self.candidate_waiter = True
+                self.spawn(self.candidate_reveal_later())
+        return cand
+
+    def candidate_emit(self, cand, reason=""):
+        self.counts["listen_candidate_" + cand.status] += 1
+        self.trace("listen.candidate", id=cand.id, status=cand.status, kind=cand.kind, epoch=cand.epoch,
+                   chars=len(cand.preview), **({"reason": reason} if reason else {}))
+        self.send(cand.event())
+
+    async def candidate_reveal_later(self):
+        """Withheld ghost cards are shown once nobody is talking."""
+        try:
+            while not self.closed and self.listen.candidates.withheld():
+                await self.sleep(self.CANDIDATE_POLL_S)
+                if not self.closed and not self.candidate_floor_busy():
+                    for cand in self.listen.reveal_candidates():
+                        self.candidate_emit(cand, "speech_ended")
+        finally:
+            self.candidate_waiter = False
+
+    def candidate_act(self, event, from_provider=False):
+        """Inbound session.mode.candidate.act: the owner accepts (speak the held answer once, or dispatch the held ask
+        once) or dismisses a ghost card. The provider, a guest call or a guest-marked payload is refused with only a
+        trace. An unknown id, a mismatched epoch, an already final card or an answer that could not be spoken is
+        refused and reported back on the owner's channel (session.mode.candidate with "refused")."""
+        cid = str(event.get("id") or "")[:40]
+        if from_provider or not self.listen_owner() or self.guest_marked(event) or any(
+                isinstance(v, str) and v.lstrip().startswith("[Meeting guest") for v in event.values()):
+            self.candidate_refused(cid, "provider" if from_provider else "guest", event, report=False)
+            return
+        action = event.get("action")
+        cand, why = self.listen.check_candidate(event.get("id"), action, epoch=event.get("epoch"),
+                                                has_epoch=event.get("epoch") is not None)
+        if not cand:
+            self.candidate_refused(cid, why, event, self.listen.candidates.get(event.get("id")))
+            return
+        if action == "accept" and cand.kind == "answer":
+            if not self.speak_for(cand.did, cand.text, final=True, accepted=True):
+                self.candidate_refused(cid, "unspoken", event, cand)  # still pending: the owner may try again
+                return
+        elif action == "accept":
+            self.trace("listen.dispatch", did=cand.dispatch_id, candidate=cand.id)
+            self.spawn(self.host_delegate(cand.dispatch_id, cand.text))
+        self.listen.settle_candidate(cand, action)
+        self.candidate_emit(cand)
+
+    def candidate_refused(self, cid, why, event, cand=None, *, report=True):
+        self.counts["listen_candidate_refused"] += 1
+        self.trace("listen.candidate_refused", id=cid, reason=why, action=str(event.get("action"))[:12])
+        if report and cid:
+            self.send(cand.refused(why) if cand else listen_mode.refused_unknown(cid, why, time.time()))
 
     def listen_context(self, did) -> str:
         listen = self.__dict__.get("listen")
@@ -2970,17 +3064,17 @@ class Call:
         self.counts["host_delegations"] += 1
         began = time.monotonic()
         quiet = self.listen.quiet  # listening: no speculative lanes, workers or acks; the answer alone
-        self.listen.mark_started(did, began)
+        self.listen.mark_started(did, began, request=request)
         if getattr(self, "multi", None):
             if self.pending_delegations or self.closed:
-                self.speak_for(did, "The guest profile is busy. Please try again in a moment.")
+                self.speak_for(did, "The <private:profile-name> profile is busy. Please try again in a moment.")
                 return
             job = asyncio.current_task()
             self.pending_delegations.add(job)
             try:
                 answer = await ask_guest_host(self.manager.http, "guest", self.id, request, shared_room=True)
             except Exception:  # A missing or unavailable guest host leaves the shared call isolated.
-                answer = "The guest profile is unavailable."
+                answer = "The <private:profile-name> profile is unavailable."
             finally:
                 self.pending_delegations.discard(job)
             self.speak_for(did, answer)
