@@ -2,7 +2,7 @@
 sees the first, and no bg_* session is made. Signs in with the dashboard's basic login from ~/.hermes/.env (never
 printed), runs two short turns on `--profile` (default tek) in a probe chat, then archives the probe chat.
 
-    .venv/bin/python live_topic_probe.py [--profile tek] [--keep]
+    .venv/bin/python live_topic_probe.py [--profile NAME] [--keep]
 """
 from __future__ import annotations
 

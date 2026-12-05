@@ -19,7 +19,7 @@ the owner's chat (loopback control) also waits for the spoken confirm.
 
 **Who hears the meeting.** Nobody, for now. the owner's own provider leg (his full Hermes profile) hears his
 phone alone; room audio is never mixed into it or into any other leg. Routing the room to a sandboxed guest
-leg (guest profile, no brief, no context from the owner's leg) is tracked separately.
+leg (sandboxed guest host, no brief, no context from the owner's leg) is tracked separately.
 
 ## Default service: Element Call
 

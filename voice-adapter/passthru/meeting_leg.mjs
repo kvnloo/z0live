@@ -48,7 +48,7 @@ const browser = await chromium.launch({
     '--use-fake-ui-for-media-stream',               // grant mic/camera without a prompt; our init script supplies the streams
     '--enable-features=WebRtcHideLocalIpsWithMdns',
     // inject.js talks to the adapter on loopback; public meeting sites are otherwise barred from it
-    // (Local/Private Network Access). Only this throwaway z0 profile gets the exemption.
+    // (Local/Private Network Access). Only this throwaway browser profile gets the exemption.
     '--disable-features=LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights,PrivateNetworkAccessRespectPreflightResults',
   ],
 });
