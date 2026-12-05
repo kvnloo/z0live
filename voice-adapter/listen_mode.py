@@ -167,32 +167,33 @@ def _fold(text: str) -> tuple[str, list[int]]:
 _FILLER = (r"(?:so|um+|uh+|uhm|umm|er+m?|hm+|ah+|oh+|and|but|also|alright|all right|ok(?:ay)?|right|well|actually|"
            r"wait|now|yeah|yes|look|listen|sorry|anyway|anyways|then|hey|hi|hello|yo)")
 _GREETING = re.compile(r"\b(?:hey|hi|hello|yo|ok|okay)\b[\s,.!?…—–-]*$", re.I)
-_BEFORE_NAME = re.compile(rf"(?:^|(?P<b>[.!?;:…—–,]))\s*(?P<lead>(?:{_FILLER}\b[\s,.!?…—–-]*)*)$", re.I)
-# A request or question opening the words after the name: "Hermes what ...", "Hermes. How many ...".
-_REQUEST_WORDS = frozenset("""what whats how hows why when where who whos which whose please quick tell give show
-pull find check look read list remind summarize summarise recap make file add open create write note put set start
-stop run send draft book grab get search help play turn take track remember let any anything you""".split())
+_HAIL = re.compile(r"\b(?:hey|hi|hello|yo)\b[\s,]*$", re.I)  # "hey Hermes, ..." is said to it, whatever follows
+# Only a sentence end opens a new call-out mid-turn: a comma or colon is a list, a quote ("he said, Hermes, ...") or
+# an agenda line ("next item: Hermes"), never an address.
+_BEFORE_NAME = re.compile(rf"(?:^|(?P<b>[.!?…]))\s*(?P<lead>(?:{_FILLER}\b[\s,.!?…—–-]*)*)$", re.I)
+_BEFORE_SCAN = 120  # characters before a name searched for its opening (bounded: a long turn never rescans itself)
+_NAME_HITS = 6  # names in one turn examined at most
+# A request opening the words after the name: an imperative, a wh-question or a polite lead.
+_IMPERATIVES = frozenset("""please tell give show pull find check look read list remind summarize summarise recap make
+file add open create write note put set start stop run send draft book grab get search help play turn take track
+quick""".split())
+_WH = frozenset("what whats how hows why when where who whos which whose".split())
 _MODALS = frozenset("can could would will wont do did does are is was were have has should shall".split())
+_CONJUNCTIONS = frozenset("or and nor vs versus but than".split())
 # What a yes/no question to the assistant asks about: "is the queue empty?", "did we order filament?".
-_ASKED_ABOUT = frozenset("the a an my our your we i there it anything any everything everyone all".split())
+_ASKED_ABOUT = frozenset("the a an my our we i there anything everything everyone anyone anybody someone".split())
 # Talk about the assistant: "Hermes is slow", "Hermes keeps saying", "hey, Hermes just crashed".
 _ABOUT = frozenset("""is isnt was wasnt has hasnt had keeps kept said says seems seemed does doesnt did didnt would
 will can could should might must just always never still really apparently told tells thinks thought sounds sounded
-looks looked went goes got gets crashed broke works worked runs ran wants needs""".split())
+looks looked went goes got gets crashed broke works worked runs ran wants needs already actually""".split())
 
 
-def _request_like(tail: str) -> bool:
-    """The words after a mid-utterance or unpunctuated name read as a request or question to it."""
+def _opening(tail: str) -> tuple[str, list[str]]:
     first = re.match(r"[^.?!]*[.?!]?", tail).group(0).strip()
-    words = _words(first).split()
-    if not words:
-        return False
-    second = words[1] if len(words) > 1 else ""
-    if words[0] in _MODALS:  # "can you ...", "is the queue empty?" but not "would know that", "is down again?"
-        return second == "you" or (first.endswith("?") and second in _ASKED_ABOUT)
-    if words[0] in _ABOUT:  # "Hermes said that?" is surprise about it, not a question to it
-        return False
-    return words[0] in _REQUEST_WORDS or first.endswith("?")
+    return first, _words(first).split()
+
+
+_ARTICLES = frozenset("the a an".split())
 
 
 def _first_word(tail: str) -> str:
@@ -200,9 +201,30 @@ def _first_word(tail: str) -> str:
     return words[0] if words else ""
 
 
+def _asks_you(tail: str) -> bool:
+    """"can you ...", "could you ...", "are you there?": the words after the name put a question or request to it."""
+    first, words = _opening(tail)
+    return len(words) > 1 and words[0] in _MODALS and words[1] == "you"
+
+
+def _request_like(tail: str) -> bool:
+    """The words after the name are a request or question to it: an imperative ("check ..."), a wh-question
+    ("what's ...", not "what, exactly?"), "can you ..." or a yes/no question about the work ("is the queue empty?").
+    Never a list ("or Codex?"), a description ("the agent thing") or surprise ("already filed it?")."""
+    first, words = _opening(tail)
+    if not words or words[0] in _CONJUNCTIONS:
+        return False
+    head = words[0]
+    if head in _MODALS:
+        second = words[1] if len(words) > 1 else ""
+        return second == "you" or (first.endswith("?") and second in _ASKED_ABOUT)
+    if head in _WH:  # a wh-word alone or cut off by punctuation is surprise ("what, exactly?"), not a question
+        return bool(re.match(r"\W*[^\W_]+(?:['’][^\W_]+)?\s+[^\W_]", first))
+    return head in _IMPERATIVES
+
+
 _LEAD_CUES = re.compile(
-    rf"^\s*(?:{_FILLER}\b[\s,.!?…—–-]*)*"
-    r"(?:(?:quick|one|a)\s+question\b[\s,:;.!?-]*(?:for you\b[\s,:;.!?-]*)?"
+    r"^\s*(?:(?:quick|one|a)\s+question\b[\s,:;.!?-]*(?:for you\b[\s,:;.!?-]*)?"
     r"|(?:can|could|would|will)\s+you\s+(?:please\s+)?(?=(?:check|look|find|pull|search|open|show|tell|remind|"
     r"summari[sz]e|recap|note|write|add|make|file|create|list|read|grab|get|start|run|draft|book|send)\b))",
     re.I)
@@ -211,30 +233,45 @@ _LEAD_CUES = re.compile(
 def detect_address(text: str) -> Address:
     """Whether the speaker is talking to the assistant, and the request with the address stripped.
 
-    Addressed: the name as a call-out at the start of the turn or of a clause, after any fillers ("Hey Hermes, ...",
-    "So um, Hermes, ...", "... done. Hermes, can you ...", "Hermes? Are you there?"), "..., Hermes?" at the end,
-    "quick question, ..." and "can you check ...". Accents are folded ("Hermès"). Ambient: everything else, including
-    talk *about* the assistant ("I told Hermes yesterday ...", "Hermes is slow today")."""
+    An addressed turn is answered and dispatched with the owner's authority, so this is strict:
+      - the name opening the turn, after any fillers, then a request: "Hey Hermes, ...", "So um, Hermes, can you ...",
+        "Hermes what's ...", "Wait. Hermes. How many ...?", "Hermes? Are you there?";
+      - the name opening a later sentence, then "can/could/would you ...", or after a greeting ("... . Hey Hermes,
+        what's ..."): "That's done. Hermes, can you open the board?";
+      - "..., Hermes?" at the end, "quick question, ..." and "can you check ..." at the start.
+    Accents are folded ("Hermès"). Ambient: talk *about* the assistant ("Hermes is slow", "Hermes already filed
+    it?"), quotes ("he said, Hermes, stop"), lists and agenda lines ("Claude, Hermes, or Codex?", "next: Hermes.")."""
     said = " ".join((text or "").split())
     if not said:
         return Address(False)
     folded, where = _fold(said)
     names = "|".join(re.escape(_fold(n)[0]) for n in _assistant_names())
-    for m in re.finditer(rf"(?<![\w'’])(?:{names})\b(?!['’]\w)(?P<sep>[\s,:;.!?…—–-]*)", folded, re.I):
-        before = _BEFORE_NAME.search(folded[: m.start()])
-        if not before:
-            continue  # inside a clause: "I told Hermes", "the Hermes plugin"
+    hits = re.finditer(rf"(?<![\w'’])(?:{names})\b(?!['’]\w)(?P<sep>[\s,:;.!?…—–-]*)", folded, re.I)
+    for n, m in enumerate(hits):
+        if n >= _NAME_HITS:
+            break
+        lo = max(0, m.start() - _BEFORE_SCAN)
+        before = _BEFORE_NAME.search(folded[lo: m.start()])
+        if not before or (before.group("b") is None and before.start() == 0 and lo > 0):
+            continue  # inside a sentence: "I told Hermes", "the Hermes plugin", "Claude, Hermes, or Codex"
         tail = said[where[m.end()]:].strip()
         if not tail:
             continue
         sep = m.group("sep")
-        greeted = bool(_GREETING.search(before.group("lead") or ""))
-        if before.group("b") is None and re.search(r"[,:;!—–-]", sep):
-            ok = True  # "Hermes, ..." / "So, Hermes: ..." opening the turn: a vocative
-        elif greeted:
-            ok = _request_like(tail) or _first_word(tail) not in _ABOUT  # "hey Hermes ..." unless "hey, Hermes is down"
+        lead = before.group("lead") or ""
+        greeted = bool(_GREETING.search(lead))
+        if "?" in sep:
+            ok = _asks_you(tail)  # "Hermes? Are you there?", never "Sorry, Hermes? Which one ...?"
+        elif _HAIL.search(lead) and re.search(r"[,—–]", sep):
+            first = _first_word(tail)  # "Hey Hermes, I need the tally", never "hey Hermes, the agent is down"
+            ok = _request_like(tail) or bool(first and first not in _ABOUT | _CONJUNCTIONS | _ARTICLES)
+        elif before.group("b") is None and re.search(r"[,:—–]", sep):
+            # "Hermes, check ..." or a long brief that carries an explicit ask ("Hermes, here is ... file an issue ...")
+            ok = _request_like(tail) or bool(ask_clauses(tail))
+        elif before.group("b") is None or greeted:
+            ok = _request_like(tail)  # the turn opens on the name, or "... . Hey Hermes, what's ..."
         else:
-            ok = _request_like(tail)  # "Hermes what ...", "... . Hermes, can you ...", "Hermes. How many ...?"
+            ok = _asks_you(tail)  # a later sentence: "That's done. Hermes, can you ..."
         if ok:
             return Address(True, tail, "name")
     # "..., Hermes?" at the end (a vocative, not "... than Hermes").
@@ -243,16 +280,10 @@ def detect_address(text: str) -> Address:
         return Address(True, said[: where[m.end("tail")]].strip(), "name_end")
     m = _LEAD_CUES.match(said)
     if m:
-        cue = "question" if re.search(r"question", m.group(0), re.I) else "imperative"
-        tail = said[m.end():].strip() if cue == "question" else said[_lead_skip(said):].strip()
+        cue = "question" if "question" in m.group(0).casefold() else "imperative"
+        tail = said[m.end():].strip() if cue == "question" else said.strip()
         return Address(bool(tail), tail, cue)
     return Address(False)
-
-
-def _lead_skip(said: str) -> int:
-    """Where an imperative cue's request starts once leading fillers are dropped ("um, can you ..." -> "can you ...")."""
-    m = re.match(rf"\s*(?:{_FILLER}\b[\s,.!?…—–-]*)*", said, re.I)
-    return m.end() if m else 0
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -342,9 +373,9 @@ class Note:
 _ITEM = (r"(?:project|repo|card|ticket|issue|bug|task|todo|to-?do|kanban card|note|reminder|action item|"
          r"follow[- ]?up|item)")
 _THING = r"(?:that|this|it|these|those|them)"
-_LIST = (r"(?:the|my|our|your)\s+(?:(?:kanban|project|task|todo|to-?do|action|running|shopping)\s+)?"
-         r"(?:board|list|backlog|kanban|tracker|queue|todos|to-?dos|tasks|items)")
-_STRONG_LIST = (r"(?:the|my|our|your)\s+(?:backlog|kanban(?:\s+board)?|tracker|(?:task|todo|to-?do|action)\s+"
+_LIST = (r"(?:the|my|our)\s+(?:(?:kanban|project|task|todo|to-?do|action|running|shopping)\s+)?"
+         r"(?:board|list|backlog|kanban|tracker|todos|to-?dos|tasks|items)")
+_STRONG_LIST = (r"(?:the|my|our)\s+(?:backlog|kanban(?:\s+board)?|tracker|(?:task|todo|to-?do|action)\s+"
                 r"(?:list|board)|todos|to-?dos)")
 _ASK = re.compile(
     r"\b(?:"
@@ -385,13 +416,29 @@ _NOT_ASK = re.compile(
     r"|\b(?:should|shall|do|did)\s+(?:we|i|they|he|she)\s+"
     r"|(?:\b(?:i|we|they|he|she|you)'ll|\bi will|\bi'm (?:going to|gonna)|\blet me)\s+(?:just\s+|also\s+|go\s+)?"
     r"|\b(?:i|we|he|she|they|you|someone|somebody)\s+(?:just\s+|already\s+|also\s+)?"
+    # someone else's plan or duty: "Mike will make ...", "I'd file ...", "he wants to add ...", "told me to open ..."
+    r"|\b[\w']+\s+(?:will|would|could|might|should|may|must|can|shall)\s+(?:[\w']+\s+)?"
+    r"|\b[\w]+'d\s+(?:[\w']+\s+)?"
+    r"|\b(?:wants?|wanted|needs?|needed|plans?|planned|going|has|have|had|asked|asks|asking|told|tells|tried|tries|"
+    r"forgot|meant|likes?|hates?|used|supposed|refuses?|offered|promised|decided|agreed)\s+(?:[\w']+\s+)?to\s+"
     r")$")
-_PLEASE_YOU = re.compile(r"\b(?:(?:can|could|would|will|won't)\s+you|can\s+we)\s+(?:please\s+)?(?:just\s+)?$")
+_PLEASE_YOU = re.compile(r"\b(?:(?:can|could|would|will|won't)\s+you|can\s+we|(?:want|need|like)\s+you\s+to)\s+"
+                         r"(?:please\s+)?(?:just\s+|maybe\s+|also\s+|quickly\s+)?$")
+# A clause that ends on another person's name is said to them: "Can you add that to the list, Sam?"
+_TO_SOMEONE = re.compile(r",\s*(?P<name>[A-Z][a-z]+)\s*[?.!]*$")
+# A clause that reports someone else's words: "Add it to the backlog, he said, but he never did."
+_REPORTED = re.compile(r"[,—–]\s*(?:he|she|they|someone|somebody|[A-Z][a-z]+)\s+(?:said|says|told|tells|asked|asks|wrote|"
+                       r"goes|went)\b")
 
 
 def _is_ask(clause: str) -> bool:
+    if _REPORTED.search(clause):
+        return False
+    to = _TO_SOMEONE.search(clause)
+    if to and _fold(to.group("name").casefold())[0] not in {_fold(n)[0] for n in _assistant_names()}:
+        return False
     for m in _ASK.finditer(clause):
-        before = re.split(r"[,;:—–]", clause[: m.start()])[-1].casefold().replace("’", "'")
+        before = re.split(r"[,;:—–]", clause[max(0, m.start() - 80): m.start()])[-1].casefold().replace("’", "'")
         window = " ".join(re.findall(r"[^\W_]+(?:'[^\W_]+)?", before))
         window = f"{window} " if window else ""
         if window and _NOT_ASK.search(window) and not _PLEASE_YOU.search(window):

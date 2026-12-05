@@ -134,8 +134,8 @@ class SpokenAddressTests(unittest.TestCase):
     def test_the_name_opening_a_later_clause(self):
         cases = {
             "The base is glued. Hermes, could you find the old sketch?": "could you find the old sketch?",
-            "We're done with the spout; and Hermes, what's next?": "what's next?",
-            "Fine, hey, Hermes — read me the totals.": "read me the totals.",
+            "We're done with the spout. And Hermes, could you check the glue?": "could you check the glue?",
+            "Fine. Hey, Hermes — read me the totals.": "read me the totals.",
             "Hold on. Hermes. Can you hear me?": "Can you hear me?",
         }
         for text, tail in cases.items():
@@ -145,9 +145,37 @@ class SpokenAddressTests(unittest.TestCase):
 
     def test_accents_fold_and_a_bare_name_then_a_question(self):
         self.assertEqual(lm.detect_address("Hermès, which glue did we pick?").tail, "which glue did we pick?")
-        self.assertEqual(lm.detect_address("hermès? You still with us?").tail, "You still with us?")
+        self.assertEqual(lm.detect_address("hermès? Are you still with us?").tail, "Are you still with us?")
         self.assertEqual(lm.detect_address("Anything else, Hermès?").tail, "Anything else")
         self.assertEqual(lm.detect_address("Hermes is the glue dry yet?").tail, "is the glue dry yet?")
+
+    def test_agenda_quotes_lists_and_surprise_stay_ambient(self):
+        """An addressed turn is answered and dispatched with the owner's authority: a false address is the worst miss."""
+        for text in ("Next up, Hermes. Who owns the hinge?", "Okay, next item: Hermes. What's the status?",
+                     "She literally said, Hermes, dim the lamp, and nothing happened.", "Then I told it: Hermes, stop.",
+                     "Which is faster, Atlas, Hermes, or Nova?", "Which do you prefer: Hermes or Nova?",
+                     "Seriously, Hermes merged that without review?", "No way, Hermes wrote all of that?",
+                     "Wait, Hermes already filed it?", "Yeah, Hermes, you know, the agent thing.",
+                     "Look, Hermes, any agent would fail at that.", "Hermes, the messenger god, is our mascot.",
+                     "Hey Hermes fans, welcome back.", "Sorry, Hermes? Which one, the agent or the plugin?",
+                     "Remember the demo? Hermes, play some music, and it played the wrong song.",
+                     "Honestly? Hermes. Pull requests are its weak spot.", "But Hermes what, exactly?",
+                     "Okay. Hermes. Let's talk about the plugin.", "Hermès? Is that the handbag brand?"):
+            address = lm.detect_address(text)
+            self.assertFalse(address.addressed and address.tail, text)
+
+    def test_a_polite_lead_after_a_filler_is_said_to_a_person(self):
+        for text in ("Okay, can you send me the deck after?", "Alright, can you pull up the doc?",
+                     "Hey, can you check if Robin is joining?", "Sorry, can you read that back?",
+                     "Wait, can you open the spreadsheet again?"):
+            self.assertFalse(lm.detect_address(text).addressed, text)
+
+    def test_a_long_turn_of_names_is_decided_quickly(self):
+        import time as _time
+        began = _time.perf_counter()
+        for text in (", Hermes" * 3000 + " is slow", ", so, Hermes" * 2000 + " is slow"):
+            self.assertFalse(lm.detect_address(text).addressed)
+        self.assertLess(_time.perf_counter() - began, 0.5)
 
     def test_talk_about_the_assistant_stays_ambient(self):
         for text in ("Hermes was down all morning.", "So Hermes keeps timing out on me.", "Um, Hermes said it was fine.",
@@ -219,7 +247,11 @@ class NoteTests(unittest.TestCase):
                      "I'll make a note of it.", "Should we make a card for that?", "She already filed an issue for it.",
                      "I wrote that down as a todo already.", "My reminder went off during lunch.",
                      "You should add that to the list.", "What if we put it on the board?",
-                     "Add the salt to the water.", "We need a bigger nozzle.", "Remind me what the deadline was."):
+                     "Add the salt to the water.", "We need a bigger nozzle.", "Remind me what the deadline was.",
+                     "He wants to add that to the backlog.", "Can you add that to your list, Robin?",
+                     "Just throw it in the queue and we'll see.", "Move those into the queue before the deploy.",
+                     "Jordan will make a ticket for that.", "My lead told me to open a ticket for it.",
+                     "I'd file an issue for it.", "Add it to the backlog, she said, but she never did."):
             notes = lm.extract_notes(text, "owner", owner=True)
             self.assertNotIn("ask", [n.kind for n in notes], text)
 
