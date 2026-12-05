@@ -149,5 +149,57 @@ class WorkQuestions(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(lane_replies.HANDOFFS["work_status"], call.spoke)
 
 
+
+class DeferralOwner(OwnerCall):
+    """An owner call that also takes Hermes's early FINDING and final answer."""
+    offer_finding = test_tiers.live.Call.offer_finding
+    finish_finding = test_tiers.live.Call.finish_finding
+
+    async def lanes_pick(self, key, request, facts=None):
+        ask, _ = recording_ask(lambda system: key if "exactly one key" in system else "SKIP")
+        read = mock.AsyncMock(return_value=(facts or {}, "game bridge" if facts else None))
+        with (mock.patch.object(tiers, "ask", ask), mock.patch.object(tiers, "load", lambda: {"fast": FIVE[:3]}),
+              mock.patch.object(game_facts, "read", read), mock.patch.object(lane_replies, "work_facts", lambda r: {})):
+            await self.tier_lanes("d1", request)
+
+
+BLOCKED_ASK = "Is the sample export task blocked?"
+FINDING = "The sample export finished two of three steps."
+
+
+class Deferral(unittest.IsolatedAsyncioTestCase):
+    """A deferral ("Hermes needs to check ...") states no finding, so it never makes Hermes's answer a correction."""
+
+    async def test_a_deferral_is_not_a_finding_so_the_early_finding_is_spoken(self):
+        call = DeferralOwner()
+        await call.lanes_pick("work_status", BLOCKED_ASK)
+        self.assertEqual((call.spoke, call.findings), ([lane_replies.HANDOFFS["work_status"]], {}))
+        await call.offer_finding("d1", f"FINDING: {FINDING} Checking", action=False)
+        self.assertEqual(call.spoke[1:], [FINDING])
+        self.assertEqual(call.finish_finding("d1", f"FINDING: {FINDING} One step remains."), "One step remains.")
+
+    async def test_the_final_answer_after_a_deferral_is_not_called_a_correction(self):
+        call = DeferralOwner()
+        await call.lanes_pick("work_status", BLOCKED_ASK)
+        self.assertEqual(call.finish_finding("d1", FINDING), FINDING)
+        self.assertNotIn("delegation.correction", call.events)
+
+    async def test_no_deferral_key_is_stored_as_a_finding(self):
+        replies = lane_replies.choices({}, {}, None, request=BLOCKED_ASK)
+        for key in (k for k, reply in replies.items() if reply.kind == "deferral"):
+            with self.subTest(key):
+                call = DeferralOwner()
+                await call.lanes_pick(key, BLOCKED_ASK)
+                self.assertEqual((call.spoke, call.findings), ([replies[key].text], {}))
+                self.assertEqual(call.finish_finding("d1", FINDING), FINDING)
+
+    async def test_a_sourced_reading_is_still_a_finding_that_a_different_final_corrects(self):
+        call = DeferralOwner()
+        reading = "The game reports mode: practice."
+        await call.lanes_pick("mode", "Which game mode is this?", {"mode": reading})
+        self.assertEqual(call.findings, {"d1": reading})
+        self.assertEqual(call.finish_finding("d1", "The mode is free play."), "correction: The mode is free play.")
+
+
 if __name__ == "__main__":
     unittest.main()
