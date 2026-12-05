@@ -8,8 +8,8 @@ Modes (the hermes-meetings data-channel protocol, see `normalize_mode`):
   paired     the same gating while a meeting bridge (hermes-meetings) is paired with the call and feeds guest context.
 
 Data channel (phone/bot <-> adapter):
-  in   {"type": "session.mode.set", "mode": "active"|"listening"|"paired"}           (owner/bot channel only)
-  out  {"type": "session.mode.state", "mode": ..., "ts": <unix s>}                    (after every set or switch)
+  in   {"type": "session.mode.set", "mode": "active"|"listening"|"paired", "epoch"?: <int>}  (owner/bot channel only)
+  out  {"type": "session.mode.state", "mode": ..., "epoch": <int>, "ts": <unix s>}           (after every set or switch)
   out  {"type": "session.mode.note", "kind": "idea"|"decision"|"ask"|"summary", "text": ..., "speaker": ..., "ts": ...}
 
 Authority: only the owner's own speech can switch modes or produce an `ask`. Guest context (session.thinking.append
@@ -78,6 +78,19 @@ def normalize_mode(value) -> str | None:
 
 def is_quiet(mode: str) -> bool:
     return mode in QUIET_MODES
+
+
+_GUEST_ENVELOPE = re.compile(
+    r"^\s*\[Meeting guest\s+(?P<speaker>[^\]—]+?)(?:\s*(?:—|-\s+)[^\]]*)?\]\s*:\s*(?P<body>.+)$", re.S)
+
+
+def parse_guest_envelope(text: str, speaker: str = "guest") -> tuple[str, str]:
+    """Strip hermes-meetings' safety banner prefix for notes/transcripts while keeping the speaker name."""
+    match = _GUEST_ENVELOPE.match(text or "")
+    if not match:
+        return speaker, text
+    parsed_speaker = match.group("speaker").strip() or speaker
+    return parsed_speaker, match.group("body").strip()
 
 
 def _assistant_names() -> tuple[str, ...]:
@@ -413,6 +426,7 @@ class ListenSession:
         self.clock = clock
         self.wall = wall
         self.mode = ACTIVE
+        self.epoch: int = 0
         self.buffer = TranscriptBuffer(clock=lambda: self.clock())
         self.store = store or BrainstormStore(call_id)
         self.topic = brainstorm_topic(call_id, started_wall)
@@ -428,13 +442,22 @@ class ListenSession:
         return self.mode in QUIET_MODES
 
     def state_event(self) -> dict:
-        return {"type": "session.mode.state", "mode": self.mode, "ts": round(self.wall(), 3)}
+        return {"type": "session.mode.state", "mode": self.mode, "epoch": self.epoch, "ts": round(self.wall(), 3)}
 
-    def set_mode(self, mode: str) -> bool:
-        """Switch modes; True when the mode changed. Entering or leaving the quiet modes starts a fresh buffer."""
-        mode = normalize_mode(mode) or ""
-        if mode not in MODES or mode == self.mode:
+    def set_mode(self, mode: str, *, epoch: int | None = None) -> bool:
+        """Switch modes; True when the mode changed. Ignores stale epochs and keeps monotonic epochs."""
+        has_epoch = type(epoch) is int
+        if has_epoch and epoch < self.epoch:
             return False
+        mode = normalize_mode(mode) or ""
+        if mode not in MODES:
+            return False
+        if has_epoch and epoch > self.epoch:
+            self.epoch = epoch
+        if mode == self.mode:
+            return False
+        if not has_epoch:
+            self.epoch += 1
         if is_quiet(mode) != self.quiet:
             self.buffer.clear()
             self.pending_request, self.pending_context = None, ""

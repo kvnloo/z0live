@@ -2805,7 +2805,9 @@ class Call:
             self.counts["listen_mode_refused"] += 1
             self.trace("listen.mode_refused", wanted=str(event.get("mode"))[:20], profile=self.profile)
             return
-        if mode and self.listen.set_mode(mode):
+        raw_epoch = event.get("epoch")
+        epoch = raw_epoch if type(raw_epoch) is int else None
+        if mode and self.listen.set_mode(mode, epoch=epoch):
             self.listen_mode_changed("data_channel")
         else:
             self.send(self.listen.state_event())
@@ -2841,7 +2843,9 @@ class Call:
     def listen_guest(self, event):
         text = event.get("content")
         if isinstance(text, str) and text.strip() and self.listen.quiet:
-            self.listen_emit(self.listen.guest_context(text, str(event.get("speaker") or "guest")))
+            speaker, body = listen_mode.parse_guest_envelope(text, str(event.get("speaker") or "guest"))
+            if body.strip():
+                self.listen_emit(self.listen.guest_context(body, speaker))
 
     def listen_emit(self, notes):
         for note in notes:

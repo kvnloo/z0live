@@ -52,10 +52,10 @@ The subscription voice is `gpt-live-1-codex`, voice `sol`.
 `listen_mode.py` adds a call mode beside the default `active`: `listening` (silent-first
 brainstorming) and `paired` (the same, while a meeting bridge feeds guest context).
 
-- In: `{"type": "session.mode.set", "mode": "active"|"listening"|"paired"}` from the owner's
+- In: `{"type": "session.mode.set", "mode": "active"|"listening"|"paired", "epoch"?: <int>}` from the owner's
   phone or bot channel (`owner` is accepted as `active`). Guest-marked payloads
   (`speaker`/`role`/`source` = `guest`, or `guest: true`), guest-profile calls and shared rooms are refused.
-- Out: `{"type": "session.mode.state", "mode", "ts"}` after every set or switch, and
+- Out: `{"type": "session.mode.state", "mode", "epoch", "ts"}` (monotonic integer `epoch`) after every set or switch, and
   `{"type": "session.mode.note", "kind": "idea"|"decision"|"ask"|"summary", "text", "speaker", "ts"}`
   for each captured note.
 - The owner can also switch modes by voice, with a short standalone command ("listen mode",
