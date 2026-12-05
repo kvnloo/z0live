@@ -4554,16 +4554,13 @@ class Call:
     async def ask_topic(self, did, request, sid):
         """The request as a turn of its project group's chat (topic_sessions): the chat holds the group's earlier
         requests and answers, so a follow-up starts warm and the call leaves one chat per project, not one session
-        per request. None when it did not start there (the group's chat is DEPTH deep, or the dashboard refused before
-        the submit): the caller runs the request beside the chat as before. Never a second run once submitted."""
+        per request. None when it did not start there (the group's chat is running a turn, or the dashboard refused
+        before the submit): the caller runs the request beside the chat at once, never queued behind the running turn.
+        Never a second run once submitted."""
         if self.listen.quiet:  # one call-scoped brainstorm chat: passing words never flip the topic
             group, why = topic_sessions.Group(*self.listen.topic), "brainstorm"
         else:
             group, why = self.topics.route(request)
-        if not self.topics.admit(group.key):
-            self.counts["topic_overflow"] += 1
-            self.trace("delegation.topic_overflow", did=did, group=group.key, depth=topic_sessions.DEPTH)
-            return None
         self.hermes_path[did] = "topic"
         primed = group.key in self.topic_primed
         self.topic_primed.add(group.key)
@@ -4620,13 +4617,13 @@ class Call:
                     "delegation.topic", did=did, group=group.key, why=why, chat=chat, created=created,
                     status=status), on_delta=delta), DELEGATION_TIMEOUT_SECONDS)
         except topic_sessions.NotStarted as exc:
-            self.counts["topic_refused"] += 1
-            self.trace("delegation.topic_refused", did=did, group=group.key, detail=str(exc)[:200])
+            busy = isinstance(exc, topic_sessions.Busy)
+            self.counts["topic_overflow" if busy else "topic_refused"] += 1
+            self.trace("delegation.topic_overflow" if busy else "delegation.topic_refused", did=did, group=group.key,
+                       detail=str(exc)[:200])
             if not primed:
                 self.topic_primed.discard(group.key)
             return None
-        finally:
-            self.topics.release(group.key)
         self.topics.chats[group.key] = chat
         self.counts["topic_turns"] += 1
         self.counts["topic_chats_created"] += int(created)
