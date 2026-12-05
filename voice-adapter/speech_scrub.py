@@ -8,6 +8,7 @@ speakable channel, a Grok tool result, a "say this aloud" note) and names the th
     ask ids            N + 2 to 4 digits             "for ask N731"              -> "for the ask"
     pull requests      # + digits                    "merged #482"               -> "merged the PR"
     git SHAs           7 to 40 hex, with a digit     "at 3fa9c1e"                -> "at the commit"
+                       (kept with keep_commits=True: the owner asked for a commit, version or branch)
     run ids            9 or more digits, UUIDs,      "run 918273645510 failed"   -> "the run failed"
                        20261128_161745_26a214 stamps
 
@@ -131,16 +132,21 @@ def _replace(pattern: re.Pattern, text: str, *, bare: bool = False) -> str:
     return "".join(out) + text[at:]
 
 
-def scrub_speech(text: str) -> str:
-    """The text with each internal identifier replaced by the plain name of the thing, for a voice to say."""
+def scrub_speech(text: str, *, keep_commits: bool = False) -> str:
+    """The text with each internal identifier replaced by the plain name of the thing, for a voice to say.
+
+    keep_commits: the owner asked for a commit, version, SHA or branch, so a commit hash is the answer, not noise;
+    it stays as written while card, ask, PR, run and session ids are still replaced."""
     if not isinstance(text, str) or not text:
         return text if isinstance(text, str) else ""
     marked = text.replace(_OPEN, "").replace(_CLOSE, "")
     marked = _PR_GLUED.sub(r"\1 #", marked)
     marked = _CARD_REF.sub(f"{_OPEN}K{_CLOSE}", marked)
     for kind, pattern in _FIND:
-        marked = pattern.sub(f"{_OPEN}{kind}{_CLOSE}", marked)
-    marked = _SHA_LABELED.sub(rf"\1{_OPEN}S{_CLOSE}", marked)
+        if not (keep_commits and kind == "S"):
+            marked = pattern.sub(f"{_OPEN}{kind}{_CLOSE}", marked)
+    if not keep_commits:
+        marked = _SHA_LABELED.sub(rf"\1{_OPEN}S{_CLOSE}", marked)
     while (shorter := _PR_SHORT.sub(rf"\1{_OPEN}P{_CLOSE}", marked)) != marked:
         marked = shorter
     if _OPEN not in marked:
