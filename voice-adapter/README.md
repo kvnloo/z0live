@@ -68,6 +68,17 @@ brainstorming) and `paired` (the same, while a meeting bridge feeds guest contex
   and one call-scoped brainstorm topic. Speculative lanes, workers and action acks are off, and
   banter is traced as `user.ambient`, not `user.reaction`. A reply that lands more than 60 s after
   its request (`LISTEN_STALE_TTL_S`) is not spoken. It becomes a `summary` note instead.
+- Ghost cards ("a raised hand"): a final answer that would speak while listening but may not (stale, or for a
+  request this mode never started) and an explicit owner ask become a silent candidate, never speech:
+  `{"type": "session.mode.candidate", "status": "shown"|"withheld"|"accepted"|"dismissed", "id", "kind":
+  "answer"|"ask", "preview" (scrubbed, <= 280 chars), "request" (bounded), "epoch", "ts"}`. A card is `withheld`
+  while the caller or the voice is talking and is sent again as `shown` once both are quiet. The owner's phone or
+  bot answers `{"type": "session.mode.candidate.act", "id", "action": "accept"|"dismiss", "epoch"?}`: accept
+  speaks the held answer once (or dispatches the held ask once), dismiss drops it. The provider, a guest call, a
+  guest-marked payload, an unknown id, a mismatched epoch and a second act on the same card are refused with only a
+  trace (`listen.candidate_refused`). Guest context can never make or act on a card. Each transition is traced
+  (`listen.candidate`) and appended to the brainstorm file (`"kind": "candidate"`). The adapter keeps the
+  last 32 cards per call. Progress lines and lane cards are still dropped, not carded.
 - Notes are the one thing this mode writes to disk: one JSONL file per call under
   `Z0LIVE_BRAINSTORM_DIR` (default `~/.local/share/z0live/brainstorms`, mode 0600). Nothing is
   sent to the voice provider before the caller's first turn (latency gate). Each switch adds one

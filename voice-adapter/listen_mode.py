@@ -11,6 +11,11 @@ Data channel (phone/bot <-> adapter):
   in   {"type": "session.mode.set", "mode": "active"|"listening"|"paired", "epoch"?: <int>}  (owner/bot channel only)
   out  {"type": "session.mode.state", "mode": ..., "epoch": <int>, "ts": <unix s>}           (after every set or switch)
   out  {"type": "session.mode.note", "kind": "idea"|"decision"|"ask"|"summary", "text": ..., "speaker": ..., "ts": ...}
+  out  {"type": "session.mode.candidate", "status": ..., "id": ..., "kind": "answer"|"ask", ...}  (a ghost card)
+  in   {"type": "session.mode.candidate.act", "id": ..., "action": "accept"|"dismiss", "epoch"?: <int>}  (owner only)
+
+Ghost cards: in a quiet mode a late agent answer or an explicit owner ask never speaks on its own. It becomes a
+silent candidate (CandidateBook) the owner accepts (the answer is spoken once, the ask is dispatched once) or dismisses.
 
 Authority: only the owner's own speech can switch modes or produce an `ask`. Guest context (session.thinking.append
 from a meeting bridge) is context only: it is buffered and can yield ideas/decisions, nothing else.
@@ -435,8 +440,10 @@ class ListenSession:
         self.pending_context = ""  # the rolling transcript as it was when that turn was addressed
         self.contexts: OrderedDict[str, str] = OrderedDict()  # did -> transcript context for its Hermes prompt
         self.started: OrderedDict[str, float] = OrderedDict()  # did -> request start (clock)
+        self.requests: OrderedDict[str, str] = OrderedDict()  # did -> its request (bounded), for a ghost card
         self.last_kind = ""  # the latest owner turn's TurnDecision.kind
         self._seen: set[str] = set()
+        self.candidates = CandidateBook(wall=lambda: self.wall())  # ghost cards (silent candidates)
 
     @property
     def quiet(self) -> bool:
@@ -533,13 +540,18 @@ class ListenSession:
         text = self.contexts.get(str(did), "") if did else ""
         return f"Heard on the call just before (listening mode, last {int(BUFFER_WINDOW_S)} s):\n{text}" if text else ""
 
-    def mark_started(self, did, at: float | None = None):
+    def mark_started(self, did, at: float | None = None, request: str = ""):
         if not did:
             return
         self.started[str(did)] = self.clock() if at is None else at
         self.started.move_to_end(str(did))
         while len(self.started) > DISPATCH_MEMORY:
             self.started.popitem(last=False)
+        if request:  # the words a late answer's ghost card shows as its request
+            self.requests[str(did)] = request[:MAX_CANDIDATE_REQUEST_CHARS]
+            self.requests.move_to_end(str(did))
+            while len(self.requests) > DISPATCH_MEMORY:
+                self.requests.popitem(last=False)
 
     def stale(self, did) -> bool:
         at = self.started.get(str(did)) if did else None
@@ -565,3 +577,132 @@ class ListenSession:
         note = Note("summary", text, "assistant", self.wall())
         self.store.append(note.record(self.mode))
         return note
+
+    # --- ghost cards (silent candidates) ---
+
+    def candidate(self, kind: str, text: str, *, preview: str = "", request: str = "", did=None,
+                  busy: bool = False) -> Candidate | None:
+        """Hold an answer or an explicit owner ask as a silent candidate (persisted); None when it carries nothing
+        or the same words are already waiting."""
+        cand = self.candidates.add(kind, text, preview=preview, request=request, did=did, epoch=self.epoch, busy=busy)
+        if cand:
+            self.record_candidate(cand)
+        return cand
+
+    def act_candidate(self, cid, action, *, epoch=None, has_epoch: bool = False) -> tuple[Candidate | None, str]:
+        cand, why = self.candidates.act(cid, action, epoch=epoch, has_epoch=has_epoch)
+        if cand:
+            self.record_candidate(cand)
+        return cand, why
+
+    def reveal_candidates(self) -> list[Candidate]:
+        shown = self.candidates.reveal()
+        for cand in shown:
+            self.record_candidate(cand)
+        return shown
+
+    def record_candidate(self, cand: Candidate):
+        self.store.append(cand.record(self.mode))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Ghost cards: silent candidates the owner accepts or dismisses
+#
+#   out  {"type": "session.mode.candidate", "status": "shown"|"withheld"|"accepted"|"dismissed", "id": <str>,
+#         "kind": "answer"|"ask", "preview": <<= 280 chars>, "request": <bounded>, "epoch": <int>, "ts": <unix s>}
+#   in   {"type": "session.mode.candidate.act", "id": <str>, "action": "accept"|"dismiss", "epoch"?: <int>}
+#        (owner/bot channel only)
+#
+# withheld/shown -> accepted | dismissed; withheld -> shown once nobody is talking. accepted and dismissed are final.
+
+SHOWN, WITHHELD, ACCEPTED, DISMISSED = "shown", "withheld", "accepted", "dismissed"
+CANDIDATE_KINDS = ("answer", "ask")
+CANDIDATE_ACTIONS = {"accept": ACCEPTED, "dismiss": DISMISSED}
+CANDIDATE_MEMORY = 32  # candidates kept per call; the oldest is forgotten (an act on it is then "unknown")
+MAX_CANDIDATE_REQUEST_CHARS = 600
+MAX_HELD_CHARS = 4000  # the held answer spoken on accept
+
+
+@dataclass
+class Candidate:
+    id: str
+    kind: str
+    preview: str
+    request: str
+    epoch: int
+    text: str = ""  # the held answer (kind "answer") or the ask to dispatch (kind "ask")
+    did: str | None = None
+    status: str = SHOWN
+    ts: float = 0.0
+
+    @property
+    def final(self) -> bool:
+        return self.status in (ACCEPTED, DISMISSED)
+
+    def event(self) -> dict:
+        return {"type": "session.mode.candidate", "status": self.status, "id": self.id, "kind": self.kind,
+                "preview": self.preview, "request": self.request, "epoch": self.epoch, "ts": round(self.ts, 3)}
+
+    def record(self, mode: str) -> dict:
+        return {"ts": round(self.ts, 3), "kind": "candidate", "status": self.status, "id": self.id,
+                "candidate": self.kind, "text": self.preview, "epoch": self.epoch, "mode": mode}
+
+
+class CandidateBook:
+    """The call's ghost cards: ids, a bounded memory, epoch checks and the one-way state machine. Pure: the caller
+    sends the events and does the speaking or dispatching that an accepted candidate asks for."""
+
+    def __init__(self, *, wall: Callable[[], float] = time.time, memory: int = CANDIDATE_MEMORY):
+        self.wall = wall
+        self.memory = memory
+        self.items: OrderedDict[str, Candidate] = OrderedDict()
+
+    def add(self, kind: str, text: str, *, preview: str = "", request: str = "", did=None, epoch: int = 0,
+            busy: bool = False) -> Candidate | None:
+        text = (text or "").strip()[:MAX_HELD_CHARS]
+        if kind not in CANDIDATE_KINDS or not text:
+            return None
+        key = _words(text)
+        if any(c.kind == kind and not c.final and _words(c.text) == key for c in self.items.values()):
+            return None
+        cand = Candidate(id="c" + os.urandom(6).hex(), kind=kind, preview=_clip(preview or text),
+                         request=_clip(request or "", MAX_CANDIDATE_REQUEST_CHARS), epoch=epoch, text=text,
+                         did=str(did) if did else None, status=WITHHELD if busy else SHOWN, ts=self.wall())
+        self.items[cand.id] = cand
+        while len(self.items) > self.memory:
+            self.items.popitem(last=False)
+        return cand
+
+    def get(self, cid) -> Candidate | None:
+        return self.items.get(cid) if isinstance(cid, str) else None
+
+    def withheld(self) -> bool:
+        return any(c.status == WITHHELD for c in self.items.values())
+
+    def pending(self) -> list[Candidate]:
+        return [c for c in self.items.values() if not c.final]
+
+    def reveal(self) -> list[Candidate]:
+        """Every withheld candidate becomes shown (call when nobody is talking)."""
+        out = []
+        for cand in self.items.values():
+            if cand.status == WITHHELD:
+                cand.status, cand.ts = SHOWN, self.wall()
+                out.append(cand)
+        return out
+
+    def act(self, cid, action, *, epoch=None, has_epoch: bool = False) -> tuple[Candidate | None, str]:
+        """(candidate, "ok") after an accept or dismiss, or (None, why) with nothing changed: "action", "unknown",
+        "epoch" (a stated epoch that is not the candidate's) or "final" (already accepted or dismissed)."""
+        status = CANDIDATE_ACTIONS.get(action) if isinstance(action, str) else None
+        if status is None:
+            return None, "action"
+        cand = self.get(cid)
+        if cand is None:
+            return None, "unknown"
+        if has_epoch and (type(epoch) is not int or epoch != cand.epoch):
+            return None, "epoch"
+        if cand.final:
+            return None, "final"
+        cand.status, cand.ts = status, self.wall()
+        return cand, "ok"
