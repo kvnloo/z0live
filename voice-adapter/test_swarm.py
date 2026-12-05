@@ -1,6 +1,13 @@
+import json
 import os
+import tempfile
+import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
 from unittest import mock
 
 import swarm
@@ -12,24 +19,131 @@ import mobile_live as live  # noqa: E402
 class Fake:
     """A worker that answers with fixed text after `delay` s, as if its tool printed `output`."""
 
-    def __init__(self, text, output, delay=0.0):
-        self.text, self.output, self.delay = text, output, delay
+    def __init__(self, text, output, delay=0.0, auth_failed=False):
+        self.text, self.output, self.delay, self.auth_failed, self.seat = text, output, delay, auth_failed, ""
 
     def fresh(self):
         return True
 
     def run(self, prompt, until):
         time.sleep(self.delay)
-        return {**swarm.verdict(self.text, [self.output]), "tools": ["Read"], "text": self.text}
+        return {**swarm.verdict(self.text, [self.output]), "tools": ["Read"], "text": self.text,
+                "auth_failed": self.auth_failed}
 
     def close(self):
         pass
 
 
 class Pool(swarm.Pool):
-    def __init__(self, workers):
-        super().__init__(len(workers), spawn=None)
+    """Fake workers on the default seat; `login` is what `claude auth status` says for it."""
+
+    def __init__(self, workers, login=True):
+        super().__init__(len(workers), spawn=None, seats=[""], auth=lambda seat: login)
         self.warm = list(workers)
+
+
+class Health:
+    """swarm's real HTTP handler on a free loopback port, serving `pool`."""
+
+    def __init__(self, pool):
+        self.saved, swarm.POOL = swarm.POOL, pool
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), swarm.Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def get(self):
+        try:
+            with urllib.request.urlopen(self.url + "/health", timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as err:
+            with err:
+                return err.code, json.loads(err.read())
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        swarm.POOL = self.saved
+
+
+class HealthTest(unittest.TestCase):
+    """12-05: /health said {"ok": true, "warm": 6} while every worker answered "Failed to authenticate"."""
+
+    def test_a_logged_out_seat_is_not_ok_even_with_live_worker_processes(self):
+        health = Health(Pool([Fake("", ""), Fake("", "")], login=False))
+        try:
+            status, body = health.get()
+        finally:
+            health.close()
+        self.assertEqual(status, 503)
+        self.assertEqual((body["ok"], body["warm"]), (False, 0))
+        self.assertEqual(body["seats"]["dead"], [{"seat": "default", "why": "logged out"}])
+
+    def test_warm_workers_on_a_logged_in_seat_are_ok(self):
+        health = Health(Pool([Fake("", ""), Fake("", "")]))
+        try:
+            self.assertEqual(health.get(), (200, {"ok": True, "warm": 2, "size": 2,
+                                                  "seats": {"live": 1, "total": 1, "dead": []}}))
+        finally:
+            health.close()
+
+    def test_a_claim_that_fails_to_authenticate_takes_its_seat_out_of_health(self):
+        failed = "Failed to authenticate: OAuth session expired and could not be refreshed"
+        pool = Pool([Fake(failed, "", auth_failed=True), Fake("", "")])
+        events = list(swarm.burst(pool, "q", lead=lambda r, c: [{"q": "a", "where": "x"}], deadline=5))
+        self.assertFalse(events[1]["verified"])
+        self.assertEqual(pool.health()["ok"], False)
+        self.assertEqual(pool.health()["seats"]["dead"],
+                         [{"seat": "default", "why": "failed to authenticate on a claim"}])
+        with self.assertRaises(RuntimeError):
+            pool.take()  # no seat to spawn on: burst reports the claim unverified instead of using a dead login
+
+    def test_the_adapter_falls_back_to_the_lanes_when_no_seat_is_logged_in(self):
+        import asyncio
+
+        import aiohttp
+
+        async def up():
+            async with aiohttp.ClientSession() as http:
+                return await swarm.up(http)
+
+        for login, want in ((False, False), (True, True)):
+            health = Health(Pool([Fake("", "")], login=login))
+            try:
+                with mock.patch.object(swarm, "URL", health.url), mock.patch.object(swarm, "_UP", [0.0, False]):
+                    self.assertIs(asyncio.run(up()), want)
+            finally:
+                health.close()
+
+
+class WorkerAuthTest(unittest.TestCase):
+    """The real Worker and logged_in() against a stand-in `claude` that prints what a logged-out seat printed 12-05."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        fake = Path(self.dir.name) / "claude"
+        fake.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = auth ]; then echo \'{"loggedIn": false, "authMethod": "none"}\'; exit 0; fi\n'
+            "read line\n"
+            'echo \'{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Failed to '
+            'authenticate: OAuth session expired and could not be refreshed"}]},"error":"authentication_failed"}\'\n'
+            'echo \'{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate: OAuth '
+            'session expired and could not be refreshed"}\'\n')
+        fake.chmod(0o755)
+        patcher = mock.patch.object(swarm, "CLAUDE", str(fake))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.dir.cleanup)
+
+    def test_a_logged_out_seat_reads_as_logged_out(self):
+        self.assertFalse(swarm.logged_in(""))
+
+    def test_a_worker_on_an_expired_login_reports_auth_failed(self):
+        worker = swarm.Worker("")
+        out = worker.run("check one claim", time.monotonic() + 10)
+        worker.proc.wait(5)
+        self.assertTrue(out["auth_failed"])
+        self.assertFalse(out["verified"])
 
 
 class VerdictTest(unittest.TestCase):
