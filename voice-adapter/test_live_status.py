@@ -220,6 +220,54 @@ class GateTests(Fixture):
         self.assertEqual(out, "t_12345678 is running.")
 
 
+class GateFalsePositiveTests(Fixture):
+    """12-04 call: answers that name work, date a past event, explain why something is not done yet or give a rough
+    duration claim no state of work, so the gate keeps them (synthetic equivalents of the dropped sentences)."""
+
+    KEPT = [
+        "FINDING: No, the cleanup isn't done yet: pruning is on, but nothing is old enough to remove.",
+        "No, it isn't finished: the cutoff is longer than the oldest note.",
+        "The oldest saved note is from the 3rd, about two weeks ago.",
+        "Right now there's one thing: your question about running work and repeat errors.",
+        "A quick lane is still pulling your running work and open errors.",
+        "I'm working on your disk-space ask.",
+        "Forty notes need review, and I haven't gone through them on this call.",
+        "After that you wait for the slower model, which takes 8 seconds or more.",
+    ]
+    STILL_DROPPED = [
+        "Three jobs are running right now.",
+        "No workers are running on this call.",
+        "One worker is still running the deeper pass.",
+        "The latest climb check was about eight hours ago.",
+        "The first result takes 30 to 67 seconds.",
+        "The release hasn't gone out.",
+        "The handoff hasn't started and no one has picked it up.",
+        "The sweep isn't done, and it stopped an hour ago.",
+    ]
+    snap = GateTests.snap
+
+    def test_answers_that_claim_no_state_of_work_are_kept(self):
+        for text in self.KEPT:
+            self.assertEqual(ls.gate(text, self.snap()), (text, []), text)
+            self.assertFalse(ls.has_claim(text), text)
+
+    def test_state_claims_citing_nothing_are_still_dropped(self):
+        for text in self.STILL_DROPPED:
+            self.assertEqual(ls.gate(text, self.snap()), ("", [text]), text)
+
+    def test_a_kept_verdict_keeps_the_sentences_that_lean_on_it(self):
+        text = ("FINDING: No, it isn't done: pruning is on, but no note is old enough yet. The oldest is from the 3rd, "
+                "about two weeks ago. The cutoff is longer than that. A separate job is still running.")
+        out, dropped = ls.gate(text, self.snap())
+        self.assertEqual(dropped, ["A separate job is still running."])
+        self.assertTrue(out.startswith("FINDING: No, it isn't done:"), out)
+        self.assertIn("The cutoff is longer than that.", out)
+
+    def test_not_done_with_a_cited_id_is_still_checked_for_other_claims(self):
+        out, _ = ls.gate("t_9a54606c isn't done; it is still running.", self.snap())
+        self.assertEqual(out, "t_9a54606c is done as of 23:49:22.")
+
+
 class RewordedTests(unittest.TestCase):
     CLIMBS = ("As of 23:49:22: 2 hill climbs scheduled: z0live TV dashboard hill climb (328934019fc6): every 120m, "
               "last ran 22:09, ok, next 00:09. z0live-intel-climb (bb9f40de45bc): every 60m, last ran 23:23, ok, "

@@ -206,20 +206,34 @@ def read(want, sources: Sources | None = None, now: float | None = None, request
 
 # What a sentence claims about the state of work. NEGATIVE first: "hasn't started" also contains "started".
 NEGATIVE = re.compile(r"\b(?:has(?:n't| not)|have(?:n't| not)|is(?:n't| not)|are(?:n't| not)|was(?:n't| not)|"
-                      r"were(?:n't| not)|did(?:n't| not)|does(?:n't| not)|do(?:n't| not)|never|not)\s+(?:yet\s+|been\s+|even\s+)?(?:start|run|pick|"
-                      r"launch|kick|go|finish|complet|done)\w*|\bnot (?:running|started)\b|\bnobody\b|\bno one\b|"
+                      r"were(?:n't| not)|did(?:n't| not)|does(?:n't| not)|do(?:n't| not)|never|not)\s+(?:yet\s+|been\s+|even\s+)?(?:(?:start|run|pick|"
+                      r"launch|kick|finish|complet|done)\w*|go(?:ne|es|ing|tten)?\b(?!\s+(?:through|over|into|past)\b))"
+                      r"|\bnot (?:running|started)\b|\bnobody\b|\bno one\b|"
                       r"\bnothing (?:is |was )?(?:running|started|ran)\b|\bstopped\b|\bstalled\b|\bblocked by\b|"
                       r"\bno longer (?:running|scheduled|active)\b|\brunning anymore\b|\bnone (?:of them )?(?:is|are|"
                       r"was|were) (?:running|started|done|finished)\b|"
                       r"\b(?:zero|no|none of the)\s+(?:\w+\s+){0,2}?(?:lanes?|jobs?|cards?|workers?|climbs?|tasks?|"
                       r"agents?|runs?)\b", re.I)
-FINISHED = re.compile(r"\b(?:finished|completed|done|ran|succeeded|failed|ended|returned)\b|\bago\b"
+FINISHED = re.compile(r"\b(?:finished|completed|done|ran|succeeded|failed|ended|returned)\b"
                       r"|\blast (?:run|check|checked|round|dispatch)\b"
                       r"|\bdid (?:a|an|its|the) (?:\w+ )?(?:round|run|pass)\b", re.I)
+# "ago" dates a run only next to work ("the latest climb check was eight hours ago"), not any past event ("the oldest
+# chat is from the 18th, about two weeks ago").
+AGO = re.compile(r"\bago\b", re.I)
+WORK = re.compile(r"\b(?:lanes?|jobs?|cards?|climbs?|tasks?|workers?|agents?|runs?|rounds?|checks?|dispatch(?:es)?|"
+                  r"crons?|sweeps?|builds?|deploy(?:s|ments?)?|pass(?:es)?|migrations?)\b", re.I)
 # A measured time ("the first result takes 30 to 67 seconds"): stands only on the numbers of the rubric row read now.
+# It needs a latency word: "takes" alone is any duration ("the main chat takes 8 seconds or more").
 MEASURE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:to|-|–)?\s*(?:\d+(?:\.\d+)?\s*)?(?:s|secs?|seconds?|ms|minutes?)\b", re.I)
-MEASURE_TOPIC = re.compile(r"\b(?:takes?|took|latency|response|reply|answer|result|first|p50|p90|median|average)\b",
-                           re.I)
+MEASURE_TOPIC = re.compile(r"\b(?:latency|response|reply|answer|result|first|p50|p90|median|average)\b", re.I)
+# Words that name work or say it is unfinished without stating a state a record could contradict (12-04 call):
+# "your ask about running work" (the owner's topic), "I'm working on your cleanup ask" (the speaker's own turn), and
+# "No, it isn't done: ..." (not done is never a claim that work ran, stopped or was not picked up). Blanked before the
+# claim words are looked for; the rest of the sentence is still checked.
+NOT_A_CLAIM = re.compile(r"\b(?:your|my|our|about|on|of|for)\s+running\b(?=\s+\w)"
+                         r"|\bI(?:['’]m|\s+am)\s+(?:still\s+|now\s+)?working on\b"
+                         r"|\b(?:is|are|was|were|has|have|had)(?:n['’]t|\s+not)\s+(?:yet\s+|been\s+)?"
+                         r"(?:done|finished|completed?)\b|\bnot\s+(?:yet\s+)?(?:done|finished|completed?)\b", re.I)
 ALL = ["lanes", "cards", "climbs", "jobs", "latency"]
 STARTED = re.compile(r"\b(?:started|kicked(?: it| that| them)? off|launched|picked (?:it |that |them )?up|claimed|"
                      r"dispatched|began|begun)\b", re.I)
@@ -230,7 +244,12 @@ DONE_STATES = {"done", "ok", "completed", "success", "succeeded", "archived", "f
 
 def _claim(sentence: str) -> str:
     """negative | finished | started | running | measure | '' (no claim about the state of work)."""
-    for kind, rx in (("negative", NEGATIVE), ("finished", FINISHED), ("started", STARTED), ("running", RUNNING)):
+    sentence = NOT_A_CLAIM.sub(" ", sentence)
+    if NEGATIVE.search(sentence):
+        return "negative"
+    if FINISHED.search(sentence) or (AGO.search(sentence) and WORK.search(sentence)):
+        return "finished"
+    for kind, rx in (("started", STARTED), ("running", RUNNING)):
         if rx.search(sentence):
             return kind
     if MEASURE.search(sentence) and MEASURE_TOPIC.search(sentence):

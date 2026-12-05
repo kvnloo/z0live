@@ -215,6 +215,13 @@ class Replay(unittest.IsolatedAsyncioTestCase):
         finally:
             await call.close("test")
 
+    async def test_a_fast_lane_speaks_what_the_gate_keeps(self):
+        # 12-04 call: one unsupported sentence ("no workers are running") muted the fast lane's whole partial answer.
+        said, _ = await self.run_path("T", 412, AT_412, "A quick lane is still pulling your running work and open "
+                                      "errors. It has partial results, and no workers are running on this call.", "")
+        self.assertIn("A quick lane is still pulling your running work and open errors.", said)
+        self.assertNotIn("no workers", said)
+
     async def test_completion_worded_as_doing_a_round_still_needs_proof(self):
         said, _ = await self.run_path("B", 412, AT_412, "The orchard monitor did its second round at 11:20 PM.",
                                       "say more about that")
