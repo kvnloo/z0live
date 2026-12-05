@@ -23,13 +23,18 @@ if [ -f "$Z0/rubric/profile" ]; then
   python3 -I "$REPO/deploy/macos/refresh-rubric.py" "$REPO"
 fi
 SHA=$(git -C "$REPO" rev-parse --short "${1:-HEAD}")
-# Only merged code runs (home ADR 3): the candidate's tree must equal a first-parent origin/main commit's tree,
-# so a PR-branch merge with main's tree (4a1a7bb) passes and a branch with no PR (b931c94, 11-30) does not.
-git -C "$REPO" fetch -q origin main 2>/dev/null || true
+# Only pushed code runs (home ADR 3, amended 12-04): services run the bleeding-edge origin/live and main stays the
+# reviewed branch. The candidate's tree must equal the tree of a first-parent commit on origin/live or origin/main, so
+# a PR-branch merge with main's tree (4a1a7bb) passes and a branch nobody pushed to live or main (b931c94, 11-30) does not.
+git -C "$REPO" fetch -q origin live main 2>/dev/null || true
 TREE=$(git -C "$REPO" rev-parse "$SHA^{tree}")
-MAIN_TREES=$(git -C "$REPO" log --first-parent --format=%T origin/main)
-if ! grep -qx "$TREE" <<<"$MAIN_TREES"; then
-  echo "release.sh: $SHA is not a main commit (its tree is on no first-parent origin/main commit); merge its PR first" >&2
+DEPLOY_REFS=()
+for REF in origin/live origin/main; do
+  if git -C "$REPO" rev-parse -q --verify "$REF" >/dev/null; then DEPLOY_REFS+=("$REF"); fi
+done
+DEPLOY_TREES=$(git -C "$REPO" log --first-parent --format=%T "${DEPLOY_REFS[@]}")
+if ! grep -qx "$TREE" <<<"$DEPLOY_TREES"; then
+  echo "release.sh: $SHA is not a live or main commit (its tree is on no first-parent origin/live or origin/main commit); push it to live first" >&2
   exit 1
 fi
 DIR=$Z0/releases/$SHA
