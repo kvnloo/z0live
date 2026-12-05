@@ -215,9 +215,9 @@ def ask(profile: str, message: str, call: str = "", item: str = "", by: str = BY
     message = " ".join(str(message or "").split())[:MAX_MESSAGE]
     caller = caller or caller_profile() or "tek"
     if caller in DENIED:
-        return {"ok": False, "error": "the guest profile cannot message other bots"}
+        return {"ok": False, "error": "guest callers cannot message other bots"}
     if profile in DENIED:
-        return {"ok": False, "error": "the guest profile cannot be messaged"}
+        return {"ok": False, "error": "guests cannot be messaged"}
     table = hosts()
     if profile not in table:
         return {"ok": False, "error": f"no bot host for {profile or '(none)'}; can ask: {', '.join(sorted(table)) or 'none'}"}
