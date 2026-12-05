@@ -67,6 +67,7 @@ class Trace:
         self.turn_id = 0  # setup before the first caller turn
         self.turn_open = False
         self.barge_in = False
+        self.ambient = False  # the next finished turn is ambient talk (listen_mode), not a reaction to the voice
         self.previous = deque(maxlen=3)
         self.delegations = {}
         self.audio = None
@@ -96,8 +97,13 @@ class Trace:
             self.turn_open = True
             self.barge_in = barge_in
 
-    def finish_turn(self, text):
+    def finish_turn(self, text, ambient=None):
         self.begin_turn()
+        ambient, self.ambient = (self.ambient if ambient is None else ambient), False
+        if ambient:  # banter among the people in the room: never a correction, frustration or repeat of the voice
+            self("user.ambient", turn_id=self.turn_id, chars=len(text or ""))
+            self.turn_open = self.barge_in = False
+            return
         normalized = " ".join(text.casefold().replace("’", "'").split())
         tokens = set(TOKENS.findall(normalized))
         repeat = any(len(tokens & old) / len(tokens | old) >= 0.6 for old in self.previous if tokens or old)

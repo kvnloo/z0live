@@ -189,15 +189,24 @@ else:
         self.assertEqual(git_file.read_text(), "gitdir: /legacy/worktree\n")
         self.assertEqual(self.active.readlink(), self.release)
 
-    def test_refuses_a_commit_whose_tree_is_not_on_main(self):
-        """11-30 18:14: b931c94 went live from a branch with no PR. Only a first-parent main tree may roll."""
-        link = self.profile_link("first", self.old)
+    def unpushed_commit(self):
         git = ["git", "-C", str(self.repo), "-c", "user.name=Release Test", "-c", "user.email=test@example.com"]
-        subprocess.run([*git, "commit", "-qm", "Unmerged", "--allow-empty"], check=True, env=self.env)
         (self.repo / "unmerged.txt").write_text("x\n")
         subprocess.run([*git, "add", "unmerged.txt"], check=True, env=self.env)
         subprocess.run([*git, "commit", "-qm", "Unmerged change"], check=True, env=self.env)
+        return subprocess.check_output([*git, "rev-parse", "--short", "HEAD"], text=True).strip()
+
+    def test_refuses_a_commit_whose_tree_is_not_on_live_or_main(self):
+        """11-30 18:14: b931c94 went live from a branch with no PR. Only a first-parent live or main tree may roll."""
+        link = self.profile_link("first", self.old)
+        self.unpushed_commit()
         result = self.run_release()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("not a main commit", result.stderr)
+        self.assertIn("not a live or main commit", result.stderr)
         self.assertEqual(link.readlink(), self.old)
+
+    def test_accepts_a_commit_pushed_only_to_live(self):
+        """12-04: services run the bleeding-edge live branch; main stays the reviewed branch."""
+        self.unpushed_commit()
+        subprocess.run(["git", "-C", str(self.repo), "update-ref", "refs/remotes/origin/live", "HEAD"], check=True)
+        self.assertNotIn("its tree is on no first-parent", self.run_release().stderr)

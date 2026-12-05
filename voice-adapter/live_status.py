@@ -206,20 +206,54 @@ def read(want, sources: Sources | None = None, now: float | None = None, request
 
 # What a sentence claims about the state of work. NEGATIVE first: "hasn't started" also contains "started".
 NEGATIVE = re.compile(r"\b(?:has(?:n't| not)|have(?:n't| not)|is(?:n't| not)|are(?:n't| not)|was(?:n't| not)|"
-                      r"were(?:n't| not)|did(?:n't| not)|does(?:n't| not)|do(?:n't| not)|never|not)\s+(?:yet\s+|been\s+|even\s+)?(?:start|run|pick|"
-                      r"launch|kick|go|finish|complet|done)\w*|\bnot (?:running|started)\b|\bnobody\b|\bno one\b|"
+                      r"were(?:n't| not)|did(?:n't| not)|does(?:n't| not)|do(?:n't| not)|never|not)\s+(?:yet\s+|been\s+|even\s+)?"
+                      r"(?:(?:start|run|pick|launch|kick|finish|complet|done)\w*|go(?:ne|es|ing|tten)?\b(?!\s+(?:through|over|into|past)\b))"
+                      r"|\bnot (?:running|started)\b|\bnobody\b|\bno one\b|"
                       r"\bnothing (?:is |was )?(?:running|started|ran)\b|\bstopped\b|\bstalled\b|\bblocked by\b|"
                       r"\bno longer (?:running|scheduled|active)\b|\brunning anymore\b|\bnone (?:of them )?(?:is|are|"
                       r"was|were) (?:running|started|done|finished)\b|"
                       r"\b(?:zero|no|none of the)\s+(?:\w+\s+){0,2}?(?:lanes?|jobs?|cards?|workers?|climbs?|tasks?|"
                       r"agents?|runs?)\b", re.I)
-FINISHED = re.compile(r"\b(?:finished|completed|done|ran|succeeded|failed|ended|returned)\b|\bago\b"
+# Not finished yet ("No, it isn't done: ...", "It hasn't finished yet"): the honest default when nothing is verified.
+# It never says work ran, stopped or was not picked up, so with no id it stands; a cited id must not be done.
+PENDING = re.compile(r"\b(?:is|are|was|were|has|have|had)(?:n['’]t|\s+not)\s+(?:yet\s+|been\s+|quite\s+)*"
+                     r"(?:done|finished|completed?|ready|over)\b(?:\s+yet\b)?"
+                     r"|\bnot\s+(?:yet\s+|quite\s+)?(?:done|finished|completed?|ready)\b(?:\s+yet\b)?", re.I)
+FINISHED = re.compile(r"\b(?:finished|completed|done|ran|succeeded|failed|ended|returned)\b"
                       r"|\blast (?:run|check|checked|round|dispatch)\b"
-                      r"|\bdid (?:a|an|its|the) (?:\w+ )?(?:round|run|pass)\b", re.I)
+                      r"|\bdid (?:a|an|its|the) (?:\w+ )?(?:round|run|pass)\b"
+                      r"|\bpassed (?:\w+ ){0,2}?(?:checks?|tests?|ci|reviews?)\b"
+                      r"|\b(?:checks?|tests?|ci) (?:all )?(?:passed|went green|are green|is green)\b", re.I)
+AGO = re.compile(r"\bago\b", re.I)
+# Work a record could contradict: a sentence about one of these that says it finished (or dates it with "ago") is a
+# status claim. A time without one ("returned its first token in 0.73 seconds", "34 minutes ago") is a measurement or
+# a date, not a claim that some piece of work is done.
+WORK = re.compile(r"(?<![\w-])(?:lanes?|jobs?|cards?|climbs?|tasks?|workers?|agents?|runs?|rounds?|checks?|dispatch(?:es)?|"
+                  r"crons?|sweeps?|builds?|deploy(?:s|ments?)?|pass(?:es)?|migrations?|PRs?|pull requests?|merges?|"
+                  r"releases?|handoffs?|tickets?|kanban)\b|\bt_[0-9a-f]{6,}\b|#\d+\b", re.I)
 # A measured time ("the first result takes 30 to 67 seconds"): stands only on the numbers of the rubric row read now.
-MEASURE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:to|-|–)?\s*(?:\d+(?:\.\d+)?\s*)?(?:s|secs?|seconds?|ms|minutes?)\b", re.I)
+# "34 minutes ago" is a date, not a measured time.
+MEASURE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:to|-|–)?\s*(?:\d+(?:\.\d+)?\s*)?(?:s|secs?|seconds?|ms|minutes?)\b"
+                     r"(?!\s+ago\b)", re.I)
 MEASURE_TOPIC = re.compile(r"\b(?:takes?|took|latency|response|reply|answer|result|first|p50|p90|median|average)\b",
                            re.I)
+# A measured time is a claim about how the system performs now only in the present or as an aggregate ("takes",
+# "p50 is", "averages"). One past observation ("a direct call returned its first token in 0.73 seconds", "the warm
+# test took 4 seconds") is a benchmark record, not today's latency.
+MEASURE_NOW = re.compile(r"\b(?:takes?|is|are|averages?|runs?|lands?|comes? back|p50|p90|median|average|typical(?:ly)?|"
+                         r"usually|currently|now|today)\b", re.I)
+# Experience or habit, not the state of a piece of work: "that architecture has been done before", "the pattern is
+# usually finished by hand". Completion words here describe what is possible, not what a record would show. "before"
+# counts only as an adverb ("done before."), not as "ran before the dispatch".
+GENERIC = re.compile(r"\bbefore(?=\s*(?:[.!?,;:]|$))|\b(?:previously|in the past|many times|elsewhere|historically|"
+                     r"in general|generally|typically|usually|commonly|by others)\b", re.I)
+# Spans that name work or pose it without asserting a state, blanked before the claim words are looked for: the
+# owner's topic ("your question about running work"), the speaker's own turn ("I'm working on your ask"), and a
+# clause the sentence only wonders about ("records do not state whether it was measured after the server was already
+# running").
+NOT_A_CLAIM = re.compile(r"\b(?:your|my|our|about|on|of|for)\s+running\b(?=\s+\w)"
+                         r"|\bI(?:['’]m|\s+am)\s+(?:still\s+|now\s+)?working on\b"
+                         r"|\bwhether\b[^;:]*", re.I)
 ALL = ["lanes", "cards", "climbs", "jobs", "latency"]
 STARTED = re.compile(r"\b(?:started|kicked(?: it| that| them)? off|launched|picked (?:it |that |them )?up|claimed|"
                      r"dispatched|began|begun)\b", re.I)
@@ -229,11 +263,29 @@ DONE_STATES = {"done", "ok", "completed", "success", "succeeded", "archived", "f
 
 
 def _claim(sentence: str) -> str:
-    """negative | finished | started | running | measure | '' (no claim about the state of work)."""
-    for kind, rx in (("negative", NEGATIVE), ("finished", FINISHED), ("started", STARTED), ("running", RUNNING)):
-        if rx.search(sentence):
-            return kind
-    if MEASURE.search(sentence) and MEASURE_TOPIC.search(sentence):
+    """negative | finished | started | running | pending | measure | '' (no claim about the state of work).
+
+    Spans that assert nothing (NOT_A_CLAIM) are set aside first, then "not done yet" (PENDING), so an honest verdict
+    is judged by the rest of its sentence. A completion word counts unless the sentence is about experience
+    (GENERIC) or only times or dates something that is not a piece of work (a benchmark, "34 minutes ago")."""
+    rest = NOT_A_CLAIM.sub(" ", sentence)
+    pending = bool(PENDING.search(rest))
+    rest = PENDING.sub(" ", rest)
+    if NEGATIVE.search(rest):
+        return "negative"
+    work = bool(WORK.search(rest))
+    timed = bool(AGO.search(rest) or MEASURE.search(rest))
+    if FINISHED.search(rest) and not GENERIC.search(rest) and (work or not timed):
+        return "finished"
+    if AGO.search(rest) and work:
+        return "finished"
+    if STARTED.search(rest) and not GENERIC.search(rest):
+        return "started"
+    if RUNNING.search(rest):
+        return "running"
+    if pending:
+        return "pending"
+    if MEASURE.search(rest) and MEASURE_TOPIC.search(rest) and MEASURE_NOW.search(rest):
         return "measure"
     return ""
 
@@ -256,6 +308,8 @@ def _agrees(kind: str, state: str) -> bool:
         return True
     if kind == "negative":
         return state not in RUN_STATES
+    if kind == "pending":
+        return state not in DONE_STATES
     if kind == "finished":
         return state in DONE_STATES
     if kind == "started":
@@ -278,6 +332,9 @@ def gate(text: str, snap: dict, extra_ids=()) -> tuple[str, list]:
             out.append(sentence)
             continue
         cited = [tok for tok in re.findall(r"[\w-]+", sentence) if tok in known]
+        if not cited and kind == "pending":  # "not done yet" overstates nothing: it stands without an id
+            out.append(sentence)
+            continue
         if not cited:
             dropped.append(sentence)
             continue

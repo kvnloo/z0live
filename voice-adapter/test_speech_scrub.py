@@ -153,5 +153,30 @@ class OrdinaryProse(Cases):
         self.assertEqual(scrub_speech(NO_IDS), NO_IDS)
 
 
+
+class KeepCommits(unittest.TestCase):
+    """An ask for a commit, version, SHA or branch keeps the hashes it asked for; every other id still goes."""
+
+    def test_commit_hashes_stay_when_asked_for(self):
+        for text in ("The fix landed in commits aaa1111 and bbb2222.",
+                     "main is at commit 3fa9c1e, two ahead of the release.",
+                     "The deployed SHA is 0123abcd4567ef89."):
+            with self.subTest(text):
+                self.assertEqual(scrub_speech(text, keep_commits=True), text)
+
+    def test_without_the_flag_hashes_are_still_named(self):
+        self.assertEqual(scrub_speech("The fix landed in commits aaa1111 and bbb2222."),
+                         "The fix landed in the commits.")
+        self.assertEqual(scrub_speech("main is at commit 1234567."), "main is at the commit.")
+
+    def test_other_ids_are_still_scrubbed(self):
+        got = scrub_speech("Card t_ab12cd34 shipped commit aaa1111 in PR #482 for ask N731.", keep_commits=True)
+        self.assertEqual(got, "The card shipped commit aaa1111 in the PR for the ask.")
+        self.assertEqual(scrub_speech(got, keep_commits=True), got)
+
+    def test_plain_prose_is_untouched(self):
+        self.assertEqual(scrub_speech("Nothing to scrub here.", keep_commits=True), "Nothing to scrub here.")
+
+
 if __name__ == "__main__":
     unittest.main()

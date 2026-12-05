@@ -1,4 +1,8 @@
+import json
+import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from aiohttp import ClientSession, web
@@ -48,3 +52,57 @@ class LiveReads(unittest.IsolatedAsyncioTestCase):
                              "The game reports camera and hand tracking status: tracking.")
             self.assertIsNone(game_facts.direct_key("Turn on the camera"))
             self.assertEqual(await game_facts.read(http, bridges=urls[:1]), ({}, None))
+
+
+def board(path, statuses):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path)
+    con.execute("create table tasks (id, title, assignee, status, started_at, created_at)")
+    con.executemany("insert into tasks values (?, '', '', ?, 0, ?)", [(f"t_{i}", s, i) for i, s in enumerate(statuses)])
+    con.commit()
+    con.close()
+
+
+class WorkFacts(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        root = self.dir / "hermes"
+        board(root / "kanban.db", ["running", "running", "done", "blocked"])
+        board(root / "kanban/boards/z0live/kanban.db", ["running"])
+        board(root / "kanban/boards/_archived/kanban.db", ["running"])
+        (root / "kanban/boards/default").mkdir(parents=True)
+        (root / "kanban/boards/default/kanban.db").write_text("")  # the empty stub a board switch leaves
+        failures = self.dir / "FAILURES.jsonl"
+        failures.write_text("\n".join(json.dumps(r) for r in [
+            {"kind": "slow", "at": "20:01:00", "wall": 1},
+            {"kind": "cause", "sig": "guest-failed", "at": "19:00:00", "wall": 2},
+            {"kind": "cause", "sig": "lane-skip-actions", "at": "20:02:10", "wall": 3},
+            {"kind": "cause", "sig": "lane-skip-actions", "at": "20:08:01", "wall": 4}]) + "\n")
+        conductor = self.dir / "state.json"
+        conductor.write_text(json.dumps({"now": 1000.0, "asks": [
+            {"id": "a", "lanes": [{"state": "running"}, {"state": "running"}, {"state": "done"}]},
+            {"id": "b", "lanes": [{"state": "running"}]}, {"id": "c", "lanes": [{"state": "failed"}]}]}))
+        self.paths = dict(root=root, failures=failures, conductor=conductor)
+
+    def test_a_work_question_reads_cards_failures_and_conductor(self):
+        facts = lane_replies.work_facts("Pull up all running work and recurring failures", now=1010.0, **self.paths)
+        self.assertEqual(facts, {
+            "running_cards": "Kanban has 3 cards running: 2 on default, 1 on z0live.",
+            "top_failure": "The call watcher's most repeated failure is lane skip actions, logged 2 times, last at 20:08.",
+            "conductor_lanes": "The conductor has 3 lanes running on 2 asks."})
+
+    def test_a_stale_conductor_says_when_it_was_read_and_a_missing_source_adds_nothing(self):
+        paths = {**self.paths, "failures": self.dir / "missing.jsonl"}
+        facts = lane_replies.work_facts("what is running?", now=1000.0 + 3600, **paths)
+        self.assertNotIn("top_failure", facts)
+        self.assertRegex(facts["conductor_lanes"], r"^As of \d\d:\d\d, the conductor had 3 lanes running on 2 asks\.$")
+
+    def test_a_question_about_something_else_reads_nothing(self):
+        self.assertEqual(lane_replies.work_facts("Is the camera mirrored?", **self.paths), {})
+
+    def test_the_menu_drops_a_spoken_line_and_an_unfitting_handoff(self):
+        menu = lane_replies.choices({}, {}, None, request="what's running?",
+                                    said={lane_replies.HANDOFFS["lane_launch"]})
+        self.assertNotIn("lane_launch", menu)
+        self.assertNotIn("work_status", menu)
+        self.assertIn("work_status", lane_replies.choices({}, {}, None, request="Why is it blocked?"))
