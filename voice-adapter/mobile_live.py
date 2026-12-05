@@ -3874,6 +3874,10 @@ class Call:
 
         if not slow or not current():
             return
+        if not fast:
+            # The slower tiers only review a fast answer that was spoken; without one their text is never said.
+            self.trace("lanes.review_skipped", did=did, tiers=slow, s=round(time.monotonic() - began, 3))
+            return
         found = await self.recall_text(did, request, call_recall.LANE_WAIT)
         if not current():
             return
