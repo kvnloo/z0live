@@ -47,6 +47,32 @@ Quiet progress and speakable final results remain distinct. Unknown/foreign dele
 IDs are rejected, transcript finals are deduplicated, and app mute silences input frames.
 The subscription voice is `gpt-live-1-codex`, voice `sol`.
 
+## Listening / brainstorming mode
+
+`listen_mode.py` adds a call mode beside the default `active`: `listening` (silent-first
+brainstorming) and `paired` (the same, while a meeting bridge feeds guest context).
+
+- In: `{"type": "session.mode.set", "mode": "active"|"listening"|"paired"}` from the owner's
+  phone or bot channel (`owner` is accepted as `active`). Guest-marked payloads
+  (`speaker`/`role`/`source` = `guest`, or `guest: true`), guest-profile calls and shared rooms are refused.
+- Out: `{"type": "session.mode.state", "mode", "ts"}` after every set or switch, and
+  `{"type": "session.mode.note", "kind": "idea"|"decision"|"ask"|"summary", "text", "speaker", "ts"}`
+  for each captured note.
+- The owner can also switch modes by voice, with a short standalone command ("listen mode",
+  "just listen", "back to active", "stop listening"). Saying the phrase inside a longer sentence
+  does not switch, and guest context never does.
+- While listening, turns that don't address the voice are kept in a rolling transcript (30 s, at most
+  800 chars) and mined for notes. They are never answered and never delegated. An explicit ask
+  ("file an issue for ...") is only noted unless the owner addresses the voice ("Hey Hermes, ...").
+  An addressed turn runs once, as its own words, with the bounded transcript in the Hermes prompt
+  and one call-scoped brainstorm topic. Speculative lanes, workers and action acks are off, and
+  banter is traced as `user.ambient`, not `user.reaction`. A reply that lands more than 60 s after
+  its request (`LISTEN_STALE_TTL_S`) is not spoken. It becomes a `summary` note instead.
+- Notes are the one thing this mode writes to disk: one JSONL file per call under
+  `Z0LIVE_BRAINSTORM_DIR` (default `~/.local/share/z0live/brainstorms`, mode 0600). Nothing is
+  sent to the voice provider before the caller's first turn (latency gate). Each switch adds one
+  short silent mode note.
+
 Calls close with the app/provider/transport, after an unsuccessful 35-second connection
 setup, or at a 30-minute safety limit. At most two simultaneous calls are allowed.
 
