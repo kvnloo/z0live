@@ -263,6 +263,7 @@ class Note:
     text: str
     speaker: str
     ts: float = field(default_factory=time.time)
+    full: str = field(default="", compare=False, repr=False)  # an ask's whole clause (<= MAX_REQUEST_CHARS)
 
     def event(self) -> dict:
         return {"type": "session.mode.note", "kind": self.kind, "text": self.text, "speaker": self.speaker,
@@ -320,7 +321,7 @@ def extract_notes(text: str, speaker: str, *, owner: bool, now: float | None = N
     for clause in _clauses(text):
         clean = lead.sub("", clause)
         if owner and _ASK.search(clean):
-            notes.append(Note("ask", _clip(clean), speaker, ts))
+            notes.append(Note("ask", _clip(clean), speaker, ts, full=bound_request(clean)))
         elif _DECISION.search(clean):
             notes.append(Note("decision", _clip(clean), speaker, ts))
         elif _IDEA.search(clean):
@@ -529,9 +530,7 @@ class ListenSession:
         (status answers, topics, TV, lanes) read the request, and passing words must not steer them."""
         request, self.pending_request = self.pending_request, None
         if request is not None and did and self.pending_context:
-            self.contexts[str(did)] = self.pending_context
-            while len(self.contexts) > 32:
-                self.contexts.popitem(last=False)
+            self.keep_context(str(did), self.pending_context)
         self.pending_context = "" if request is not None else self.pending_context
         return request
 
@@ -586,13 +585,24 @@ class ListenSession:
         or the same words are already waiting."""
         cand = self.candidates.add(kind, text, preview=preview, request=request, did=did, epoch=self.epoch, busy=busy)
         if cand:
+            if kind == "ask" and (heard := self.buffer.text(MAX_CONTEXT_BYTES)):
+                self.keep_context(cand.dispatch_id, heard)  # what was said around the ask, for its Hermes prompt
             self.record_candidate(cand)
         return cand
 
+    def check_candidate(self, cid, action, *, epoch=None, has_epoch: bool = False) -> tuple[Candidate | None, str]:
+        """(candidate, "ok") when `action` may be applied, else (None, why); nothing changes either way."""
+        return self.candidates.check(cid, action, epoch=epoch, has_epoch=has_epoch)
+
+    def settle_candidate(self, cand: Candidate, action: str):
+        """Apply a checked accept/dismiss (after the speech or dispatch it promised happened) and persist it."""
+        self.candidates.settle(cand, action)
+        self.record_candidate(cand)
+
     def act_candidate(self, cid, action, *, epoch=None, has_epoch: bool = False) -> tuple[Candidate | None, str]:
-        cand, why = self.candidates.act(cid, action, epoch=epoch, has_epoch=has_epoch)
+        cand, why = self.check_candidate(cid, action, epoch=epoch, has_epoch=has_epoch)
         if cand:
-            self.record_candidate(cand)
+            self.settle_candidate(cand, action)
         return cand, why
 
     def reveal_candidates(self) -> list[Candidate]:
@@ -602,7 +612,16 @@ class ListenSession:
         return shown
 
     def record_candidate(self, cand: Candidate):
-        self.store.append(cand.record(self.mode))
+        """One line per transition; the card's words go to disk once at most, on its first shown line."""
+        words = cand.status == SHOWN and not cand.text_logged
+        cand.text_logged = cand.text_logged or words
+        self.store.append(cand.record(self.mode, words=words))
+
+    def keep_context(self, did: str, text: str):
+        self.contexts[str(did)] = text
+        self.contexts.move_to_end(str(did))
+        while len(self.contexts) > 32:
+            self.contexts.popitem(last=False)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -634,18 +653,40 @@ class Candidate:
     did: str | None = None
     status: str = SHOWN
     ts: float = 0.0
+    text_logged: bool = False
 
     @property
     def final(self) -> bool:
         return self.status in (ACCEPTED, DISMISSED)
 
+    @property
+    def dispatch_id(self) -> str:
+        """The delegation id an accepted ask runs as (its transcript context is kept under it)."""
+        return f"cand-{self.id}"
+
     def event(self) -> dict:
         return {"type": "session.mode.candidate", "status": self.status, "id": self.id, "kind": self.kind,
                 "preview": self.preview, "request": self.request, "epoch": self.epoch, "ts": round(self.ts, 3)}
 
-    def record(self, mode: str) -> dict:
+    def refused(self, why: str) -> dict:
+        """The card as it is now, with why an act on it was refused (sent back so the owner's page can show it)."""
+        return {**self.event(), "refused": why}
+
+    def record(self, mode: str, *, words: bool = False) -> dict:
         return {"ts": round(self.ts, 3), "kind": "candidate", "status": self.status, "id": self.id,
-                "candidate": self.kind, "text": self.preview, "epoch": self.epoch, "mode": mode}
+                "candidate": self.kind, "epoch": self.epoch, "mode": mode, **({"text": self.preview} if words else {})}
+
+
+def refused_unknown(cid: str, why: str, wall: float) -> dict:
+    """The answer to an act on a card this call does not have (never had, or forgot): drop it."""
+    return {"type": "session.mode.candidate", "status": "unknown", "id": cid, "refused": why, "ts": round(wall, 3)}
+
+
+def candidate_meta(event: dict) -> dict:
+    """A session.mode.candidate event for traces: metadata and sizes, never the card's words."""
+    return {**{k: event[k] for k in ("type", "status", "id", "kind", "epoch", "refused") if k in event},
+            "preview_chars": len(str(event.get("preview") or "")),
+            "request_chars": len(str(event.get("request") or ""))}
 
 
 class CandidateBook:
@@ -691,11 +732,10 @@ class CandidateBook:
                 out.append(cand)
         return out
 
-    def act(self, cid, action, *, epoch=None, has_epoch: bool = False) -> tuple[Candidate | None, str]:
-        """(candidate, "ok") after an accept or dismiss, or (None, why) with nothing changed: "action", "unknown",
-        "epoch" (a stated epoch that is not the candidate's) or "final" (already accepted or dismissed)."""
-        status = CANDIDATE_ACTIONS.get(action) if isinstance(action, str) else None
-        if status is None:
+    def check(self, cid, action, *, epoch=None, has_epoch: bool = False) -> tuple[Candidate | None, str]:
+        """(candidate, "ok") when the act may be applied, or (None, why) with nothing changed: "action", "unknown",
+        "epoch" (a stated epoch that is not the card's own, echoed back) or "final" (already accepted or dismissed)."""
+        if not isinstance(action, str) or action not in CANDIDATE_ACTIONS:
             return None, "action"
         cand = self.get(cid)
         if cand is None:
@@ -704,5 +744,14 @@ class CandidateBook:
             return None, "epoch"
         if cand.final:
             return None, "final"
-        cand.status, cand.ts = status, self.wall()
         return cand, "ok"
+
+    def settle(self, cand: Candidate, action: str):
+        cand.status, cand.ts = CANDIDATE_ACTIONS[action], self.wall()
+
+    def act(self, cid, action, *, epoch=None, has_epoch: bool = False) -> tuple[Candidate | None, str]:
+        """check() then settle(): (candidate, "ok") after an accept or dismiss, or (None, why) with nothing changed."""
+        cand, why = self.check(cid, action, epoch=epoch, has_epoch=has_epoch)
+        if cand:
+            self.settle(cand, action)
+        return cand, why

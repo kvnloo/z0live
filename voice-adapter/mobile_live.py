@@ -485,6 +485,7 @@ AFTER_CLOSE = ("This request was asked on a voice call that ended before a run w
                "do the work and leave the answer in this chat.")
 QUEUED = ("That one hasn't started yet: I'm still on {running} earlier requests, so it's queued as number {position}. "
           "It starts as soon as one of them finishes.")
+FAILED_LINES = ("I couldn't finish", "I can't take")  # host_delegate's failure lines (never a ghost card)
 FULL = ("I can't take that one right now: {running} requests are running and {waiting} more are waiting, so I "
         "haven't started it. Ask me again once one of them finishes.")
 
@@ -2152,7 +2153,9 @@ class Call:
         context_sent(self.trace, event, turn_id)
 
     def send(self, event, to_provider=False, *, turn_id=None):
-        self.trace("tx", to="provider" if to_provider else "mobile", type=event.get("type"), event=slim(event))
+        self.trace("tx", to="provider" if to_provider else "mobile", type=event.get("type"),
+                   event=listen_mode.candidate_meta(event) if event.get("type") == "session.mode.candidate"
+                   else slim(event))
         if to_provider:
             if turn_id is None:
                 turn_id = self.trace.delegations.get(event.get("delegation_item_id"), self.trace.turn_id)
@@ -2289,8 +2292,8 @@ class Call:
             self.send(msg, to_provider=not from_provider)
         if listen_turn and listen_turn.notes:  # after the turn closed (protocol.user_open): an owner ask is a ghost card
             for note in listen_turn.notes:
-                if note.kind == "ask":
-                    self.listen_candidate("ask", note.text, request=note.text)
+                if note.kind == "ask":  # the whole clause runs on accept; the card shows it clipped
+                    self.listen_candidate("ask", note.full or note.text, request=note.full or note.text)
         handled = False
         if not room and final_action and not self.closed and not self.muted:
             did = f"turn-{final_id}"
@@ -2778,7 +2781,8 @@ class Call:
                 self.deliver_environment("clock")
 
     def speak_for(self, did, text, lane=False, final=False, accepted=False):
-        """accepted: the owner accepted this ghost card (listen_mode.CandidateBook), so a quiet mode lets it speak."""
+        """True once the line is handed to the voice. accepted: the owner accepted this ghost card
+        (listen_mode.CandidateBook), so a quiet mode lets it speak."""
         if getattr(self, "speak_mode", False):
             text = lane_cards.voice_only(text)
         if self.closed or not text.strip():
@@ -2809,12 +2813,13 @@ class Call:
             config = self.duplex.config
             self.duplex.floor.enqueue(Answer("primary", did, text, lane), config.name if config else "")
             self.duplex.flush_answers()
-            return
+            return True
         # A session renewal clears the ids the new provider knows; an answer to an older delegation still speaks.
         did = did if did in self.protocol.seen else None
         for msg in self.protocol.from_mobile({"type": "session.commentary.append", "delegation_id": did, "content": text,
                                               **({"keep_commits": True} if keep else {})}):
             self.send(msg, to_provider=True)
+        return True
 
     # --- listening / brainstorming mode (listen_mode) ---------------------------------------------------------------
 
@@ -2906,7 +2911,7 @@ class Call:
         self.trace("listen.speech_" + verdict, did=did, chars=len(text))
         if verdict == "note" and (note := self.listen.summary(speech_scrub.scrub_speech(text))):
             self.listen_emit([note])
-        if final:
+        if final and not text.startswith(FAILED_LINES):  # a failure is not an answer to offer: dropped as before
             self.listen_candidate("answer", text, did=did)
 
     # --- ghost cards: a silent candidate the owner accepts or dismisses (listen_mode.CandidateBook) ---------------
@@ -2956,30 +2961,35 @@ class Call:
 
     def candidate_act(self, event, from_provider=False):
         """Inbound session.mode.candidate.act: the owner accepts (speak the held answer once, or dispatch the held ask
-        once) or dismisses a ghost card. The provider, a guest call, a guest-marked payload, an unknown id, a stale
-        epoch or an already final card is refused with no side effect but a trace."""
+        once) or dismisses a ghost card. The provider, a guest call or a guest-marked payload is refused with only a
+        trace. An unknown id, a mismatched epoch, an already final card or an answer that could not be spoken is
+        refused and reported back on the owner's channel (session.mode.candidate with "refused")."""
         cid = str(event.get("id") or "")[:40]
-        why = ("provider" if from_provider else "guest" if not self.listen_owner() or self.guest_marked(event)
-               or any(isinstance(v, str) and v.lstrip().startswith("[Meeting guest") for v in event.values())
-               else "")
-        cand = None
-        if not why:
-            cand, why = self.listen.act_candidate(event.get("id"), event.get("action"), epoch=event.get("epoch"),
-                                                  has_epoch=event.get("epoch") is not None)
-            why = "" if cand else why
+        if from_provider or not self.listen_owner() or self.guest_marked(event) or any(
+                isinstance(v, str) and v.lstrip().startswith("[Meeting guest") for v in event.values()):
+            self.candidate_refused(cid, "provider" if from_provider else "guest", event, report=False)
+            return
+        action = event.get("action")
+        cand, why = self.listen.check_candidate(event.get("id"), action, epoch=event.get("epoch"),
+                                                has_epoch=event.get("epoch") is not None)
         if not cand:
-            self.counts["listen_candidate_refused"] += 1
-            self.trace("listen.candidate_refused", id=cid, reason=why, action=str(event.get("action"))[:12])
+            self.candidate_refused(cid, why, event, self.listen.candidates.get(event.get("id")))
             return
+        if action == "accept" and cand.kind == "answer":
+            if not self.speak_for(cand.did, cand.text, final=True, accepted=True):
+                self.candidate_refused(cid, "unspoken", event, cand)  # still pending: the owner may try again
+                return
+        elif action == "accept":
+            self.trace("listen.dispatch", did=cand.dispatch_id, candidate=cand.id)
+            self.spawn(self.host_delegate(cand.dispatch_id, cand.text))
+        self.listen.settle_candidate(cand, action)
         self.candidate_emit(cand)
-        if cand.status != listen_mode.ACCEPTED:
-            return
-        if cand.kind == "answer":
-            self.speak_for(cand.did, cand.text, final=True, accepted=True)
-        else:
-            did = f"cand-{cand.id}"
-            self.trace("listen.dispatch", did=did, candidate=cand.id)
-            self.spawn(self.host_delegate(did, cand.text))
+
+    def candidate_refused(self, cid, why, event, cand=None, *, report=True):
+        self.counts["listen_candidate_refused"] += 1
+        self.trace("listen.candidate_refused", id=cid, reason=why, action=str(event.get("action"))[:12])
+        if report and cid:
+            self.send(cand.refused(why) if cand else listen_mode.refused_unknown(cid, why, time.time()))
 
     def listen_context(self, did) -> str:
         listen = self.__dict__.get("listen")

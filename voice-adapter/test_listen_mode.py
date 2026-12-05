@@ -648,7 +648,11 @@ class GhostCardCallTests(CallHarness):
         self.mobile(call, {"type": "session.mode.candidate.act", "id": cid, "action": action, **extra})
 
     def statuses(self):
-        return [(c["id"], c["status"]) for c in self.to_mobile("session.mode.candidate")]
+        return [(c["id"], c["status"]) for c in self.to_mobile("session.mode.candidate") if "refused" not in c]
+
+    def refusals(self):
+        """What the owner's channel was told about refused acts: (id, card status now, why)."""
+        return [(c["id"], c["status"], c["refused"]) for c in self.to_mobile("session.mode.candidate") if "refused" in c]
 
     async def test_a_late_answer_is_a_shown_card_and_owner_accept_speaks_it_once(self):
         call = await self.make_call()
@@ -664,8 +668,11 @@ class GhostCardCallTests(CallHarness):
         self.assertIn("bracket draft is ready", spoken[0]["content"][0]["text"])
         self.assertEqual(self.statuses(), [(card["id"], "shown"), (card["id"], "accepted")])
         self.assertEqual([e["reason"] for e in self.evs("listen.candidate_refused")], ["final"])
-        disk = [(r["status"], r["candidate"]) for r in self.notes_on_disk(call) if r["kind"] == "candidate"]
-        self.assertEqual(disk, [("shown", "answer"), ("accepted", "answer")])
+        self.assertEqual(self.refusals(), [(card["id"], "accepted", "final")])  # the second tab learns it is gone
+        disk = [r for r in self.notes_on_disk(call) if r["kind"] == "candidate"]
+        self.assertEqual([(r["status"], r["candidate"]) for r in disk], [("shown", "answer"), ("accepted", "answer")])
+        self.assertIn("bracket draft is ready", disk[0]["text"])
+        self.assertNotIn("text", disk[1])  # the words go to disk once, on the shown line
         self.assertEqual([e["status"] for e in self.evs("listen.candidate")], ["shown", "accepted"])
 
     async def test_dismiss_drops_it_without_speech(self):
@@ -675,6 +682,43 @@ class GhostCardCallTests(CallHarness):
         self.act(call, card["id"], "accept")
         self.assertEqual(self.speakable(), [])
         self.assertEqual(self.statuses(), [(card["id"], "shown"), (card["id"], "dismissed")])
+        self.assertEqual(self.refusals(), [(card["id"], "dismissed", "final")])
+
+    async def test_an_answer_that_could_not_be_spoken_stays_pending(self):
+        call = await self.make_call()
+        card = await self.late_answer(call)
+        with patch.object(live.Call, "speak_for", lambda *a, **k: None):
+            self.act(call, card["id"], "accept")
+        self.assertEqual(self.statuses(), [(card["id"], "shown")])
+        self.assertEqual(self.refusals(), [(card["id"], "shown", "unspoken")])
+        self.assertEqual(call.listen.candidates.get(card["id"]).status, "shown")
+        self.act(call, card["id"], "accept")  # it can be tried again
+        self.assertEqual(len(self.speakable()), 1)
+        self.assertEqual(self.statuses()[-1], (card["id"], "accepted"))
+
+    async def test_a_failure_line_is_never_a_card(self):
+        call = await self.make_call()
+        self.assertIsNone(await self.late_answer(call, text="I couldn't finish that in Hermes. Try again later."))
+        self.assertIsNone(await self.late_answer(await self.make_call(), text=live.FULL))
+        self.assertEqual(self.speakable(), [])
+
+    async def test_card_words_never_reach_the_tx_trace(self):
+        call = await self.make_call()
+        card = await self.late_answer(call)
+        live.Call.send(call, card)  # the real send: traced, then buffered for the phone
+        live.Call.send(call, {**card, "status": "accepted"})
+        traced = [e for e in self.evs("tx") if e.get("type") == "session.mode.candidate"]
+        self.assertEqual([e["event"]["status"] for e in traced], ["shown", "accepted"])
+        self.assertNotIn("bracket", json.dumps(traced))
+        self.assertGreater(traced[0]["event"]["preview_chars"], 10)
+
+    async def test_a_new_call_starts_with_no_cards(self):
+        call = await self.make_call()
+        card = await self.late_answer(call)
+        self.assertIsNotNone(call.listen.candidates.get(card["id"]))
+        fresh = await self.make_call()
+        self.assertIsNone(fresh.listen.candidates.get(card["id"]))
+        self.assertEqual(fresh.listen.candidates.pending(), [])
 
     async def test_guest_and_provider_acts_are_refused_without_side_effects(self):
         call = await self.make_call()
@@ -710,6 +754,8 @@ class GhostCardCallTests(CallHarness):
         self.act(call, card["id"], "accept", epoch="1")
         self.assertEqual(self.speakable(), [])
         self.assertEqual([e["reason"] for e in self.evs("listen.candidate_refused")], ["unknown", "epoch", "epoch"])
+        self.assertEqual(self.refusals(), [("c-unknown", "unknown", "unknown"), (card["id"], "shown", "epoch"),
+                                           (card["id"], "shown", "epoch")])
         self.assertEqual(call.listen.candidates.get(card["id"]).status, "shown")
 
     async def test_withheld_while_someone_talks_then_shown(self):
@@ -747,6 +793,36 @@ class GhostCardCallTests(CallHarness):
         self.assertEqual(runs[0][0], f"cand-{card['id']}")
         self.assertIn("add a task for the bracket draft review", runs[0][1])
         self.assertEqual(self.speakable(), [])
+
+    async def test_an_accepted_long_ask_runs_whole_not_clipped(self):
+        call = await self.make_call()
+        self.mobile(call, {"type": "session.mode.set", "mode": "paired"})
+        runs = []
+        detail = " ".join(f"step {i} of the bracket draft review checks the seeding table" for i in range(10))
+        ask = f"Add a task for {detail} and the final ordering."
+        self.assertGreater(len(ask), 560)
+        with patch.object(live.Call, "host_delegate",
+                          lambda _self, did, request: runs.append((did, request)) or asyncio.sleep(0)):
+            self.say(call, ask, "t1")
+            await asyncio.sleep(0)
+            card = self.to_mobile("session.mode.candidate")[0]
+            self.assertLessEqual(len(card["preview"]), 280)
+            self.act(call, card["id"], "accept")
+            await asyncio.sleep(0)
+        self.assertEqual(len(runs), 1)
+        self.assertGreater(len(runs[0][1]), 280)
+        self.assertIn("the final ordering", runs[0][1])
+        self.assertFalse(runs[0][1].endswith("…"))
+
+    async def test_put_that_on_the_board_carries_what_was_said_before_it(self):
+        call = await self.make_call()
+        self.mobile(call, {"type": "session.mode.set", "mode": "paired"})
+        with patch.object(live.Call, "host_delegate", lambda *a: asyncio.sleep(0)):
+            self.say(call, "What if the bracket draft seeded by last season's standings instead.", "t1")
+            self.say(call, "Put that on the board.", "t2")
+            await asyncio.sleep(0)
+        card = [c for c in self.to_mobile("session.mode.candidate") if c["kind"] == "ask"][-1]
+        self.assertIn("seeded by last season", call.listen_context(f"cand-{card['id']}"))
 
     async def test_quiet_mode_speaks_nothing_without_an_accept(self):
         call = await self.make_call()
