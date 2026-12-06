@@ -12,6 +12,8 @@ from .fx_runner import hermes_binding
 LOG = logging.getLogger("z0live.hermes")
 API = os.environ.get("Z0LIVE_HERMES_API", "http://127.0.0.1:8644")
 MODEL = "claude-opus-5-5"
+# "anthropic" needs a Hermes-owned Anthropic login the host profile lacks (jobs 3-5 failed on it).
+PROVIDER = os.environ.get("Z0LIVE_HERMES_PROVIDER", "claude-subscription-directsdk-experimental")
 SEED = f"""You are z0live, the user's dedicated long-lived real-time work session, using claude-opus-5-5.
 Your repository and terminal cwd are {ROOT}. Always pass explicit workdir to tools. You are not the owner's
 Telegram/main CLI or garden_room session. Do not resume, kill or write into those sessions. Do not start
@@ -66,7 +68,7 @@ class Worker:
                     "title": "z0live",
                     "source": "api_server",
                     "model": MODEL,
-                    "provider": "anthropic",
+                    "provider": PROVIDER,
                     "require_model_lock": True,
                 },
             )
@@ -123,7 +125,7 @@ This message only updates your operating context; do not start tasks or change f
                     binding = (
                         hermes_binding(plan["roles"][plan["meta_role"]])
                         if plan
-                        else {"model": MODEL, "provider": "anthropic"}
+                        else {"model": MODEL, "provider": PROVIDER}
                     )
                 except RuntimeError as exc:
                     db.execute(
