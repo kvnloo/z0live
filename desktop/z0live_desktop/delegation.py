@@ -93,7 +93,7 @@ class Hermes:
         provider = os.environ.get("Z0LIVE_DELEGATE_PROVIDER")
         if model and provider:
             return {"model": model, "provider": provider}
-        return {"model": "claude-opus-5-5", "provider": "anthropic"}
+        return {"model": "claude-opus-5-5", "provider": os.environ.get("Z0LIVE_HERMES_PROVIDER", "claude-subscription-directsdk-experimental")}
 
     def ensure_session(self):
         with self.lock:
