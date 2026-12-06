@@ -157,8 +157,29 @@ CONDUCTOR_STATE = Path(os.environ.get("Z0LIVE_CONDUCTOR", str(Path.home() / ".lo
 # "Turbo mode stacks ... sr:free" when the owner turns turbo on. So the router lane races only while the TV conductor is
 # in turbo/ultra (his spoken switch), and gets the bare request (race() never sends it the brief, TV or call). In
 # normal mode any router binding, even one written into the layout, is dropped. Z0LIVE_SR_FAST=off disables it.
-SR_FAST = {"provider": "custom", "model": os.environ.get("Z0LIVE_SR_FAST_MODEL", "vllm-sr/turbo")}
+# 12-06: the bare "vllm-sr/turbo" alias cascades onto slow NIM reasoning models; the default pins Groq gpt-oss-20b
+# (Z0LIVE_SR_FAST_MODEL overrides it).
+SR_FAST = {"provider": "custom", "model": os.environ.get("Z0LIVE_SR_FAST_MODEL", "vllm-sr/b/groq-gpt-oss-20b")}
 SR_MODES = ("turbo", "ultra")
+# What the owner can say to set the call's own lane mode (Call.turbo_mode): the whole utterance, not a sentence that
+# merely mentions turbo ("what is turbo mode", "my turbo charger"). Normal wins when both appear.
+_LEAD = r"(?:(?:hey|ok|okay|please|can you|could you|let'?s|go|go to|switch to|turn on|enable|use|put (?:us|it) in)\s+)*"
+_TURBO = re.compile(r"^\W*" + _LEAD + r"(turbo|ultra)(?:\s+turbo)?(?:\s+mode)?(?:\s+please)?\W*$", re.I)
+_NORMAL = re.compile(r"^\W*(?:please\s+)?(?:normal\s+mode|(?:back\s+to|go\s+to|switch\s+to)\s+normal(?:\s+mode)?|"
+                     r"(?:turn\s+off|stop|disable|exit|leave|end|cancel)\s+(?:the\s+)?(?:turbo|ultra)(?:\s+turbo)?(?:\s+mode)?)"
+                     r"(?:\s+please)?\W*$", re.I)
+
+
+def turbo_command(text: str) -> str | None:
+    """The lane mode one spoken utterance asks for: "turbo", "ultra", "normal", or None when it is not a mode command.
+    Pure text rules; the caller decides whose words are allowed to use it."""
+    text = " ".join(str(text or "").split())
+    if not text or len(text) > 60:
+        return None
+    if _NORMAL.match(text):
+        return "normal"
+    hit = _TURBO.match(text)
+    return hit.group(1).casefold() if hit else None
 
 
 def conductor_mode(path: Path | None = None) -> str:
@@ -237,15 +258,23 @@ def snapshot(brief: str, exchanges, live: str = "", ledger: str = "") -> str:
            (f"This call so far:\n{turns}" if turns else "")
 
 
+ROUTER_MAX_TOKENS = 450
+# Under MAX_SPOKEN (race() drops longer answers), so a router answer is never shaped into a rejection.
+ROUTER_SHAPE = f"\nAt most 2 short sentences, under {MAX_SPOKEN} characters, plain spoken text with no markdown."
+
+
 async def ask_router(http, binding, system, user, timeout):
-    """A semantic-router lane (vllm-sr on the mbp, OpenAI-compatible): it picks a free upstream per request, so the
+    """A semantic-router lane (vllm-sr <private:host-name>, OpenAI-compatible): it picks a free upstream per request, so the
     adapter calls it directly; lane_server stays Hermes-logins only. Only lane_layout.SR_URL is allowed."""
     import time
     if not lane_layout.SR_URL or binding.get("base_url") != lane_layout.SR_URL:
         raise RuntimeError("base_url not allowed")
     began = time.monotonic()
-    body = {"model": binding["model"], "max_tokens": 300, "temperature": 0,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+    # reasoning_effort low + 450 tokens: Groq gpt-oss spends max_tokens on hidden reasoning first, and at 300 with the
+    # default effort a spoken answer came back blank (12-06). The shaping line keeps the answer short enough to say.
+    body = {"model": binding["model"], "max_tokens": ROUTER_MAX_TOKENS, "temperature": 0, "reasoning_effort": "low",
+            "messages": [{"role": "system", "content": system + ROUTER_SHAPE},
+                         {"role": "user", "content": user}]}
     async with http.post(binding["base_url"].rstrip("/") + "/chat/completions", json=body,
                          timeout=ClientTimeout(total=timeout)) as resp:
         data = await resp.json(content_type=None)

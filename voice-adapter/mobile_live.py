@@ -2829,7 +2829,7 @@ class Call:
     # --- listening / brainstorming mode (listen_mode) ---------------------------------------------------------------
 
     def listen_owner(self) -> bool:
-        """Only the owner's own call can switch modes or make asks: never a guest profile or a shared room."""
+        """Only the owner's own call can switch modes or make asks: never a <private:profile-name> profile or a shared room."""
         return not getattr(self, "multi", None) and self.profile != "guest"
 
     @staticmethod
@@ -3072,14 +3072,14 @@ class Call:
         self.listen.mark_started(did, began, request=request)
         if getattr(self, "multi", None):
             if self.pending_delegations or self.closed:
-                self.speak_for(did, "The guest profile is busy. Please try again in a moment.")
+                self.speak_for(did, "The <private:profile-name> profile is busy. Please try again in a moment.")
                 return
             job = asyncio.current_task()
             self.pending_delegations.add(job)
             try:
                 answer = await ask_guest_host(self.manager.http, "guest", self.id, request, shared_room=True)
             except Exception:  # A missing or unavailable guest host leaves the shared call isolated.
-                answer = "The guest profile is unavailable."
+                answer = "The <private:profile-name> profile is unavailable."
             finally:
                 self.pending_delegations.discard(job)
             self.speak_for(did, answer)
@@ -3914,7 +3914,7 @@ class Call:
         if previous != chosen.sha:
             self.lane_release_sha = chosen.sha
             self.trace("lanes.release_changed", did=did, previous_sha=previous, release_sha=chosen.sha)
-        mode = lanes.conductor_mode()
+        mode = Call.effective_turbo_mode(self, lanes)  # the owner's spoken call mode, else the TV conductor's
         cfg = lanes.for_request(lanes.load(), mode)
 
         if mode != "normal":
@@ -3924,13 +3924,24 @@ class Call:
         context = lanes.snapshot(self.context_text, list(self.protocol.exchanges), live=live,
                                   ledger=self.ledger_brief(did, 2500, proof_rule=False))
 
-        # The always-on burst swarm checks the ask with tools first; the tool-less lanes below only run when it is down
-        # or verified nothing (owner 12-04: "Haiku should be able to orchestrate that burst swarm to rapidly get
-        # claims").
-        if (getattr(self, "profile", "guest") != "guest" and await swarm.up(self.manager.http)
-                and await self.swarm_lanes(did, request, context, began)):
-            return
+        # The always-on burst swarm checks the ask with tools (owner 12-04: "Haiku should be able to orchestrate that
+        # burst swarm to rapidly get claims"). It runs beside the tool-less lanes below, not before them: its lead
+        # call alone took 2.4-5.7 s and planned nothing for most asks, which held a 0.4 s answer back (12-06). Whichever
+        # speaks first owns the ask (spoken_for / tier_speech); a later verified swarm claim only adds what was not said.
+        side = (asyncio.create_task(Call.swarm_side(self, did, request, context, began))
+                if getattr(self, "profile", "guest") != "guest" else None)
+        try:
+            await Call.tier_race(self, did, request, lanes, cfg, context, chosen, began)
+            if side:
+                await side  # claims still arriving are spoken until the swarm is done or the ask goes stale
+        finally:
+            if side and not side.done():
+                side.cancel()  # the call closed, or the lanes failed: no swarm work outlives this ask
 
+    async def swarm_side(self, did, request, context, began) -> bool:
+        return await swarm.up(self.manager.http) and await self.swarm_lanes(did, request, context, began)
+
+    async def tier_race(self, did, request, lanes, cfg, context, chosen, began):
         # An owner ask with a live-state, diagnosis, card or history facet is answered by key from role lanes; when no
         # key fits, the fast answer race below still runs.
         if (cfg and getattr(self, "profile", "guest") != "guest" and hasattr(lanes, "roles_for")
@@ -4018,6 +4029,9 @@ class Call:
         spoken = []
         try:
             async for ev in swarm.stream(self.manager.http, request, context[-2500:]):
+                if not current():  # superseded, closed, or answered by Hermes / a read lane: stop reading the stream
+                    self.trace("swarm.stale", did=did, spoken=len(spoken), s=round(time.monotonic() - began, 3))
+                    break
                 if ev["ev"] == "plan":
                     self.trace("swarm.plan", did=did, claims=ev["claims"], lead_s=ev["lead_s"],
                                lead_error=ev.get("lead_error"), s=round(time.monotonic() - began, 3))
@@ -4042,6 +4056,9 @@ class Call:
                     self.tier_speech[did] = TierSpeech(
                         speech_scrub.scrub_speech(sentence, keep_commits=keeps_commits(self, did)), time.monotonic())
                 else:
+                    if not spoken and lane_cards.said_already(sentence, self.__dict__.get("spoken_for", {}).get(did, [])):
+                        self.trace("swarm.already_said", did=did, i=ev["i"], text=sentence)
+                        continue  # a fast lane said this while the swarm worked: no second telling
                     fast.text += " " + speech_scrub.scrub_speech(sentence, keep_commits=keeps_commits(self, did))
                 spoken.append(sentence)
                 self.speak_for(did, sentence, lane=True)
