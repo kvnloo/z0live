@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import Counter, defaultdict, deque
+from contextlib import aclosing
 from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
@@ -79,6 +80,7 @@ from aiortc.contrib.media import MediaRelay  # noqa: E402
 # Z0LIVE_TIERS=on: a delegated request runs the tiers.py lanes (via lane_server.py) beside Hermes, instead of
 # the warm-Haiku/Groq instant lane, the Fable lanes and the core lanes relay.
 TIERS_ON = os.environ.get("Z0LIVE_TIERS", "off") == "on"
+TURBO_TTL = float(os.environ.get("Z0LIVE_TURBO_TTL_S", "1800"))  # a call's spoken turbo/ultra lapses after this long
 import needs_voice  # noqa: E402 - sibling module (blockers spoken when the TV is away)
 import finding_voice  # noqa: E402 - narrates and highlights the current TV finding
 import handoff  # noqa: E402 - sibling module (call continues on z0live when the owner leaves the screen)
@@ -1925,6 +1927,17 @@ class TierSpeech:
     corrected: bool = False
 
 
+def groq_body(model, system, user, max_tokens):
+    """One Groq chat body. A gpt-oss model (VOICE_TTFT_MODEL) spends max_tokens on hidden reasoning before the first word,
+    so 120-200 tokens at its default effort came back blank; those get reasoning_effort low and room for the answer.
+    The default Qwen model answers directly and is sent exactly what it was probed with."""
+    body = {"model": model, "max_tokens": max_tokens,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+    if "gpt-oss" in model:
+        body.update(reasoning_effort="low", max_tokens=max(max_tokens, 450))
+    return body
+
+
 class Call:
     def __init__(self, manager, profile: str = "", *, handoff_identity=None):
         self.manager = manager
@@ -1974,6 +1987,10 @@ class Call:
         self.lane_said = {}  # delegation id -> (lane answer, entry id)
         self.spoken_for: dict = {}  # delegation id -> every line handed to a voice for it (lane cards never repeat)
         self.tier_speech: dict[str, TierSpeech] = {}
+        # The owner's spoken lane mode for THIS call ("turbo", "ultra"), None = follow the TV conductor. Only the owner's
+        # own transcript sets it (turbo_command); it lapses after TURBO_TTL and ends with the call.
+        self.turbo_mode: str | None = None
+        self.turbo_until = 0.0
         self.ask_dids: dict[str, str] = {}  # conductor ask text (lane_cards.request_key) -> delegation id
         self.item_of: dict[str, str] = {}  # delegation id -> request ledger item id
         self.earlier_cards: list[tuple[str, dict]] = []
@@ -2251,6 +2268,8 @@ class Call:
                         self.earlier_this_turn = 0
                     if listen_turn and listen_turn.kind != "active":  # quiet modes: only addressed words act
                         final_action = listen_turn.request if listen_turn.kind == "addressed" else ""
+                    if said and listen_turn and listen_turn.kind == "command" and not self.muted:
+                        self.turbo_command(None, said, quiet=True)  # "normal mode" is listen's command and ends turbo too
                 elif turn.get("role") == "assistant" and self.ack_due:  # the voice acked a request: the gap starts
                     self.ack_due = False
                     self.status_at = time.monotonic()
@@ -2313,8 +2332,9 @@ class Call:
                 handled = self.controlled_final = True
                 self.protocol.asked.clear()
             if not handled and not duplex and self.profile != "guest":  # duplex keeps its addressed-utterance path
-                handled = self.tv_nav(action_did, final_action) or self.lane_command(
-                    action_did, final_action, final=True) or self.bot_ask(action_did, final_action, final=True)
+                handled = (self.tv_nav(action_did, final_action) or self.turbo_command(action_did, final_action)
+                           or self.lane_command(action_did, final_action, final=True)
+                           or self.bot_ask(action_did, final_action, final=True))
                 if handled:
                     self.controlled_final = True
                     self.protocol.asked.clear()
@@ -3394,6 +3414,40 @@ class Call:
             self.speak_for(did, speech)
         return True
 
+    def effective_turbo_mode(self, lanes) -> str:
+        """The lane mode this request races in: the owner's spoken call mode while it holds, else the TV conductor's
+        (which never carries a sticky mode from a typed ask, conductor.py). A lapsed or closed call falls back."""
+        mode = self.__dict__.get("turbo_mode")
+        if mode:
+            if not self.closed and time.monotonic() < self.__dict__.get("turbo_until", 0.0):
+                return mode
+            self.turbo_mode = None
+        return lanes.conductor_mode()
+
+    def turbo_command(self, did, text, *, quiet=False) -> bool:
+        """The owner's spoken "turbo" / "ultra turbo" / "normal mode" sets this call's lane mode and says so. Only
+        the provider's transcript of the owner's own microphone reaches here (the final_action path of message()):
+        never a guest profile or room, a typed or agent-relayed ask, a delegation's paraphrase or listen-mode banter.
+        The router lane it unlocks still gets the bare request only (tiers.race). True when the words were a command.
+        quiet: the words are also a listen-mode command ("normal mode" means "back to active"), which has its own
+        acknowledgement: they only clear the turbo mode, silently."""
+        if not Call.owner_features_allowed(self):
+            return False
+        wanted = tiers.turbo_command(text)
+        if wanted is None or (quiet and wanted != "normal"):
+            return False
+        if wanted == "normal":
+            self.turbo_mode, self.turbo_until = None, 0.0
+            speech = "Back to normal mode."
+        else:
+            self.turbo_mode, self.turbo_until = wanted, time.monotonic() + TURBO_TTL
+            speech = f"{wanted.capitalize()} mode on for this call."
+        self.counts["turbo_" + wanted] += 1
+        self.trace("lanes.turbo_mode", did=did, mode=wanted, ttl_s=TURBO_TTL if wanted != "normal" else 0)
+        if not self.closed and not quiet:
+            self.speak_for(did, speech)
+        return True
+
     def tv_nav_start(self, text, *, partial=False):
         """Spoken TV navigation ("go to page one", "next page", "the one that looks like a bar chart"): tv_intent
         decides by rules, and the press (tv_link, GET /api/tvact, 0.8 s timeout) starts at once, once per act per
@@ -3914,7 +3968,7 @@ class Call:
         if previous != chosen.sha:
             self.lane_release_sha = chosen.sha
             self.trace("lanes.release_changed", did=did, previous_sha=previous, release_sha=chosen.sha)
-        mode = lanes.conductor_mode()
+        mode = Call.effective_turbo_mode(self, lanes)  # the owner's spoken call mode, else the TV conductor's
         cfg = lanes.for_request(lanes.load(), mode)
 
         if mode != "normal":
@@ -3924,13 +3978,24 @@ class Call:
         context = lanes.snapshot(self.context_text, list(self.protocol.exchanges), live=live,
                                   ledger=self.ledger_brief(did, 2500, proof_rule=False))
 
-        # The always-on burst swarm checks the ask with tools first; the tool-less lanes below only run when it is down
-        # or verified nothing (owner 12-04: "Haiku should be able to orchestrate that burst swarm to rapidly get
-        # claims").
-        if (getattr(self, "profile", "guest") != "guest" and await swarm.up(self.manager.http)
-                and await self.swarm_lanes(did, request, context, began)):
-            return
+        # The always-on burst swarm checks the ask with tools (owner 12-04: "Haiku should be able to orchestrate that
+        # burst swarm to rapidly get claims"). It runs beside the tool-less lanes below, not before them: its lead
+        # call alone took 2.4-5.7 s and planned nothing for most asks, which held a 0.4 s answer back (12-06). Whichever
+        # speaks first owns the ask (spoken_for / tier_speech); a later verified swarm claim only adds what was not said.
+        side = (asyncio.create_task(Call.swarm_side(self, did, request, context, began))
+                if getattr(self, "profile", "guest") != "guest" else None)
+        try:
+            await Call.tier_race(self, did, request, lanes, cfg, context, chosen, began)
+            if side:
+                await side  # claims still arriving are spoken until the swarm is done or the ask goes stale
+        finally:
+            if side and not side.done():
+                side.cancel()  # the call closed, or the lanes failed: no swarm work outlives this ask
 
+    async def swarm_side(self, did, request, context, began) -> bool:
+        return await swarm.up(self.manager.http) and await self.swarm_lanes(did, request, context, began)
+
+    async def tier_race(self, did, request, lanes, cfg, context, chosen, began):
         # An owner ask with a live-state, diagnosis, card or history facet is answered by key from role lanes; when no
         # key fits, the fast answer race below still runs.
         if (cfg and getattr(self, "profile", "guest") != "guest" and hasattr(lanes, "roles_for")
@@ -4017,38 +4082,45 @@ class Call:
 
         spoken = []
         try:
-            async for ev in swarm.stream(self.manager.http, request, context[-2500:]):
-                if ev["ev"] == "plan":
-                    self.trace("swarm.plan", did=did, claims=ev["claims"], lead_s=ev["lead_s"],
-                               lead_error=ev.get("lead_error"), s=round(time.monotonic() - began, 3))
-                    if not ev["claims"]:
-                        return False
-                    continue
-                if ev["ev"] == "done":
-                    self.trace("swarm.done", did=did, verified=ev["verified"], spoken=len(spoken),
+            async with aclosing(swarm.stream(self.manager.http, request, context[-2500:])) as events:
+                async for ev in events:
+                    if not current():  # superseded, closed, or answered by Hermes / a read lane: stop reading the stream
+                        self.trace("swarm.stale", did=did, spoken=len(spoken), s=round(time.monotonic() - began, 3))
+                        break
+                    if ev["ev"] == "plan":
+                        self.trace("swarm.plan", did=did, claims=ev["claims"], lead_s=ev["lead_s"],
+                                   lead_error=ev.get("lead_error"), s=round(time.monotonic() - began, 3))
+                        if not ev["claims"]:
+                            return False
+                        continue
+                    if ev["ev"] == "done":
+                        self.trace("swarm.done", did=did, verified=ev["verified"], spoken=len(spoken),
+                                   s=round(time.monotonic() - began, 3))
+                        break
+                    self.trace("swarm.claim", did=did, i=ev["i"], q=ev["q"][:300], verified=ev["verified"],
+                               finding=ev["finding"][:300], evidence=ev["evidence"][:200], tools=ev["tools"][:6],
+                               warm=ev["warm"], worker_s=ev["worker_s"], s=round(time.monotonic() - began, 3))
+                    if not ev["verified"] or not current():
+                        continue
+                    sentence = ev["finding"]
+                    if await self.gate_claims(did, sentence, "swarm") != sentence or not current():
+                        continue
+                    if (fast := self.tier_speech.get(did)) is None:
+                        if self.__dict__.get("spoken_for", {}).get(did):
+                            continue  # something else already answered this ask
+                        self.tier_speech[did] = TierSpeech(
+                            speech_scrub.scrub_speech(sentence, keep_commits=keeps_commits(self, did)), time.monotonic())
+                    else:
+                        if not spoken and lane_cards.said_already(sentence, self.__dict__.get("spoken_for", {}).get(did, [])):
+                            self.trace("swarm.already_said", did=did, i=ev["i"], text=sentence)
+                            continue  # a fast lane said this while the swarm worked: no second telling
+                        fast.text += " " + speech_scrub.scrub_speech(sentence, keep_commits=keeps_commits(self, did))
+                    spoken.append(sentence)
+                    self.speak_for(did, sentence, lane=True)
+                    self.trace("swarm.spoken", did=did, i=ev["i"], first=len(spoken) == 1, text=sentence,
                                s=round(time.monotonic() - began, 3))
-                    break
-                self.trace("swarm.claim", did=did, i=ev["i"], q=ev["q"][:300], verified=ev["verified"],
-                           finding=ev["finding"][:300], evidence=ev["evidence"][:200], tools=ev["tools"][:6],
-                           warm=ev["warm"], worker_s=ev["worker_s"], s=round(time.monotonic() - began, 3))
-                if not ev["verified"] or not current():
-                    continue
-                sentence = ev["finding"]
-                if await self.gate_claims(did, sentence, "swarm") != sentence or not current():
-                    continue
-                if (fast := self.tier_speech.get(did)) is None:
-                    if self.__dict__.get("spoken_for", {}).get(did):
-                        continue  # something else already answered this ask
-                    self.tier_speech[did] = TierSpeech(
-                        speech_scrub.scrub_speech(sentence, keep_commits=keeps_commits(self, did)), time.monotonic())
-                else:
-                    fast.text += " " + speech_scrub.scrub_speech(sentence, keep_commits=keeps_commits(self, did))
-                spoken.append(sentence)
-                self.speak_for(did, sentence, lane=True)
-                self.trace("swarm.spoken", did=did, i=ev["i"], first=len(spoken) == 1, text=sentence,
-                           s=round(time.monotonic() - began, 3))
-                if len(spoken) == 1:
-                    self.trace("swarm.first_verified", did=did, s=round(time.monotonic() - began, 3))
+                    if len(spoken) == 1:
+                        self.trace("swarm.first_verified", did=did, s=round(time.monotonic() - began, 3))
         except Exception as exc:  # noqa: BLE001 - a swarm failure falls back to the lanes, never to silence
             self.trace("swarm.failed", did=did, error=type(exc).__name__, s=round(time.monotonic() - began, 3))
         return bool(spoken)
@@ -4360,8 +4432,7 @@ class Call:
         key = _ttft_key()
         if not key:
             return ""
-        body = {"model": TTFT_MODEL, "max_tokens": max_tokens,
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+        body = groq_body(TTFT_MODEL, system, user, max_tokens)
         try:
             async with self.manager.http.post("https://api.groq.com/openai/v1/chat/completions", json=body,
                                               headers={"Authorization": "Bearer " + key},
@@ -5098,6 +5169,7 @@ class Call:
         if self.closed:
             return
         self.closed = True
+        self.turbo_mode, self.turbo_until = None, 0.0  # the spoken mode ends with the call
         if self.haiku:
             self.haiku.close()
         self.send({"type": "session.closed", "reason": reason,
