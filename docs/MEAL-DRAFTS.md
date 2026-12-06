@@ -1,6 +1,6 @@
 # Meal drafts: "log lunch: two eggs and toast"
 
-Saying a meal to z0live creates a **draft** in Kevin's OpenNutriTracker fork
+Saying a meal to z0live creates a **draft** in the owner's OpenNutriTracker fork
 (kvnloo/OpenNutriTracker, `flow/meal-text-voice-t_8e80ce61`). The app shows it on
 Home. He opens it, sees each food with its own 95% kcal range, and one tap on the
 Quick Add sheet logs it. Until that tap nothing is in the diary.
@@ -9,8 +9,8 @@ Quick Add sheet logs it. Until that tap nothing is in the diary.
 
 | Option | Verdict | Why |
 |---|---|---|
-| **File inbox**, `/sdcard/Android/data/<app>/files/meal-inbox/<id>.json`, written by `bin/phone-adb exec push` | **chosen** | No listener anywhere. The Studio already holds the pinned wireless-adb identity, so no new service on groot and no new port. A draft the phone missed stays in `~/.local/state/z0live/meal-outbox/` and goes over on `z0live_meal action=flush`. |
-| Tailscale endpoint on the phone | rejected | Needs an always-on listener inside the app and a tailnet. Kevin has said he does not want Tailscale (ask t_3b479717). |
+| **File inbox**, `/sdcard/Android/data/<app>/files/meal-inbox/<id>.json`, written by `bin/phone-adb exec push` | **chosen** | No listener anywhere. The Studio already holds the pinned wireless-adb identity, so no new service and no new port. A draft the phone missed stays in `~/.local/state/z0live/meal-outbox/` and goes over on `z0live_meal action=flush`. |
+| Tailscale endpoint on the phone | rejected | Needs an always-on listener inside the app and a tailnet. The owner does not want Tailscale. |
 | Android share intent | kept for later | One manual tap per meal by hand, and nothing a voice call can trigger. Good for the shared-YouTube-link part of t_8df81261, not for this. |
 
 Cost of the choice: delivery needs the phone reachable over adb at that moment.
@@ -27,7 +27,7 @@ claims the meal reached the phone.
 
 `id` is `A-Za-z0-9._-`, at most 64, and equals the file name. `text` is at most
 2000 characters. `meal` is optional. There is **no kcal in the file**: the app reads
-the words itself, on the phone, when Kevin opens the draft. That keeps one
+the words itself, on the phone, when the owner opens the draft. That keeps one
 estimate (the app's, from the same model as its camera card) and means a wrong
 guess by the voice model cannot reach the diary. The app ignores any file whose
 version, status, id, or name does not match, so a confirmed or odd file never shows

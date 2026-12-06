@@ -105,7 +105,7 @@ def flush(run=subprocess.run) -> Dict[str, int]:
 
 
 def log_meal(text: str, meal: str = "", run=subprocess.run) -> Dict[str, Any]:
-    """Create a draft and try to deliver it. Always a draft; Kevin confirms in the app."""
+    """Create a draft and try to deliver it. Always a draft; the owner confirms in the app."""
     try:
         draft = make_draft(text, meal)
     except ValueError as exc:
