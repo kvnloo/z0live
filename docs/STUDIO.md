@@ -425,13 +425,15 @@ cap, allow at least 65 seconds before the follow-up ask. Look for `call.renewed`
 
 ```sh
 bin/z0live engine            # show
-bin/z0live engine grok       # Grok Voice (grok-voice-latest) via Hermes's xAI login
+bin/z0live engine grok       # Grok Voice (grok-voice-latest) via the server's xAI API key
 bin/z0live engine gpt-live   # GPT-Live over the ChatGPT subscription (default)
 ```
 
 It sets `lanes.voice.actor` in the lanes config (validated write, hot-reloaded); the next call uses it.
-Grok needs `hermes auth add xai-oauth --type oauth` once. `voice-adapter/xai_secret.py` runs under the
-Hermes runtime and hands the adapter a client secret that expires in minutes; the login never leaves Hermes.
+Set `XAI_API_KEY` in the service's vault-managed `voice.env` for both the Grok engine and the Grok guest.
+Use a key from an xAI API team with Realtime Voice access. Hermes's Grok subscription login does not
+substitute for this key. `voice-adapter/xai_secret.py` sends it only to xAI's mint endpoint and uses the
+short-lived client secret for the Realtime WebSocket.
 `HERMES_VOICE_ENGINE` in the adapter's environment overrides the config.
 
 ### The local engine (opt-in, off by default)
