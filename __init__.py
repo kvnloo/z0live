@@ -353,7 +353,7 @@ def make_ask(cfg):
     def handle(args: Dict[str, Any], **_kw: Any) -> str:
         try:
             if _profile_name() == "guest":  # never: also gated by check_fn, this is the second lock
-                return json.dumps({"ok": False, "error": "the guest profile cannot message other bots"})
+                return json.dumps({"ok": False, "error": "the <private:profile-name> profile cannot message other bots"})
             ask = _ask_module(_path(cfg("z0live_repo") or ROOT))
             return json.dumps(ask.ask(args.get("profile") or "", args.get("message") or "", call=args.get("call") or "",
                                       item=args.get("item") or "", by="agent", via="chat"))
@@ -548,6 +548,45 @@ ASK_SCHEMA = {
 }
 
 
+def _meal_module(root):
+    """voice-adapter/meal_draft.py loaded by path (stdlib only)."""
+    key = "_z0live_plugin_meal_draft"
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, Path(root) / "voice-adapter/meal_draft.py")
+        if spec is None or spec.loader is None:
+            raise ImportError("z0live meal draft module is missing")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
+def make_meal(cfg):
+    def handle(args: Dict[str, Any], **_kw: Any) -> str:
+        try:
+            meal = _meal_module(_path(cfg("z0live_repo") or ROOT))
+            if (args.get("action") or "draft") == "flush":
+                return json.dumps({"ok": True, **meal.flush()})
+            return json.dumps(meal.log_meal(args.get("text") or "", args.get("meal") or ""))
+        except Exception as exc:  # a tool handler never raises
+            return json.dumps({"ok": False, "error": f"z0live_meal failed: {type(exc).__name__}"})
+    return handle
+
+
+MEAL_SCHEMA = {
+    "name": "z0live_meal",
+    "description": ("When the owner says \"log lunch: two eggs and toast\" or \"I had ...\", send his words to his meal app "
+                    "as a DRAFT. Nothing is logged: the app parses the words on the phone and he confirms with one tap. "
+                    "Pass his words as `text` unchanged (no kcal, no guesses) and `meal` only if he named it. "
+                    "Say the returned `say`; only say it reached the phone if `delivered` is true."),
+    "parameters": {"type": "object", "additionalProperties": False, "properties": {
+        "text": {"type": "string", "description": "what he ate, in his own words"},
+        "meal": {"type": "string", "enum": ["breakfast", "lunch", "dinner", "snack"]},
+        "action": {"type": "string", "enum": ["draft", "flush"], "description": "flush re-sends drafts the phone missed"},
+    }},
+}
+
+
 def register(ctx) -> None:
     """Register tools and the helper-board command with Hermes."""
     def cfg(key: str) -> str:
@@ -586,6 +625,10 @@ def register(ctx) -> None:
     ctx.register_tool(name="z0live_globe", toolset=TOOLSET, schema=GLOBE_SCHEMA, handler=make_globe(cfg),
                       check_fn=lambda: installed() and bool(_globe_token(cfg)),
                       description="Move the owner's God's Eye View globe display", emoji="🌐")
+    ctx.register_tool(name="z0live_meal", toolset=TOOLSET, schema=MEAL_SCHEMA, handler=make_meal(cfg),
+                      check_fn=lambda: installed() and not_worker()
+                      and (_path(cfg("z0live_repo") or ROOT) / "voice-adapter/meal_draft.py").is_file(),
+                      description="Send a spoken meal to the meal app as a draft for one-tap confirm", emoji="🍽️")
     lines = _read_json(ROOT / "voice-adapter/progress_lines.json") or []
     ctx.register_tool(name="z0live_say", toolset=TOOLSET, handler=make_say(lines),
                       check_fn=lambda: bool(lines and _secret(PROGRESS_TOKEN_ENV)),
