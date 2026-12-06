@@ -524,6 +524,11 @@ class Store:
             attached = validate_target(context.get("hermes_target"))
             from .attached_lanes import conversation
             context = {**context, "hermes_conversation": conversation(attached)}
+        elif body["client"] == "t3code" and "t3_target" in context:
+            from .attached_voice import validate_t3_target
+            attached = validate_t3_target(context.get("t3_target"))
+            from .attached_lanes import conversation
+            context = {**context, "t3_conversation": conversation(attached)}
         tools = body.get("tools", [])
         if not isinstance(tools, list) or len(tools) > 32 or len(dumps(tools)) > 48000:
             raise ValueError("at most 32 app tools / 48000 characters")
