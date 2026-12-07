@@ -485,7 +485,11 @@ class LiveCalls:
         access = self.access()
         scoped, realtime = str(uuid.uuid4()), str(uuid.uuid4())
         started = time.monotonic()
-        answer, call_id = self.signaler(offer, persona(tools, "\n".join(x for x in (grounding(), handoff_context()) if x)), voice(), access,
+        # Follow Me: what is focused on Ripple / Elements right now grounds an unnamed "this".
+        from .surface_sync import focus_line
+        focus = focus_line(self.store)
+        context = "\n".join(x for x in (grounding(), focus, handoff_context()) if x)
+        answer, call_id = self.signaler(offer, persona(tools, context), voice(), access,
                                         scoped, realtime)
         call = LiveCall(self.store, sid, device, call_id, access, scoped, realtime,
                         self.delegator, connector=self.connector)
