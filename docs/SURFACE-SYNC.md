@@ -1,6 +1,6 @@
 # Surface sync: Cast / Follow Me
 
-z0live keeps one in-memory record of what Kevin is looking at on each surface:
+z0live keeps one in-memory record of what the owner is looking at on each surface:
 
 - Elements on the phone
 - the Ripple Desk on the big screen
