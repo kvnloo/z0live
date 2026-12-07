@@ -40,10 +40,21 @@ class PasswordGateTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertFalse(report["touchid_sudo"]["pam_tid_enabled"])
         self.assertEqual(report["keychains"], ["login.keychain-db"])
-        whats = [b["what"] for b in report["kevin_batch"]]
-        self.assertTrue(whats[0].startswith("Touch ID for sudo"))
+        whats = [b["what"] for b in report["owner_batch"]]
+        self.assertTrue(whats[0].startswith("Touch ID for admin commands"))
         self.assertIn("No Touch ID fingerprint", whats[1])
-        self.assertTrue(all(b["undo"] for b in report["kevin_batch"]))
+        # Root recipes (exact command + undo) live in the doc, never as runnable strings in code.
+        doc = (Path(__file__).resolve().parents[2] / "docs/biometric-approvals.md").read_text()
+        for item in report["owner_batch"]:
+            anchor = item["how"].split("#", 1)[1]
+            self.assertIn(f'<a id="{anchor}"></a>', doc)
+
+    def test_finds_the_including_service_without_naming_it(self):
+        (self.pam / "sudo_local").write_text(TEMPLATE.replace("#auth", "auth"))
+        (self.pam / "login").write_text("auth       required       pam_opendirectory.so\n")
+        self.assertTrue(pg.touchid_sudo(self.pam)["pam_tid_enabled"])
+        os.remove(self.pam / "sudo")
+        self.assertFalse(pg.touchid_sudo(self.pam)["pam_tid_enabled"], "sudo_local alone is inert if nothing includes it")
 
     def test_commented_template_is_not_enabled(self):
         (self.pam / "sudo_local").write_text(TEMPLATE)
@@ -53,7 +64,7 @@ class PasswordGateTests(unittest.TestCase):
         (self.pam / "sudo_local").write_text(TEMPLATE.replace("#auth", "auth"))
         report = pg.audit(self.pam, fake(enrolled=2))
         self.assertTrue(report["ok"])
-        self.assertEqual([b["what"].split(" (")[0] for b in report["kevin_batch"]], ["Touch ID inside tmux/screen"])
+        self.assertEqual([b["what"].split(" (")[0] for b in report["owner_batch"]], ["Touch ID inside tmux/screen"])
 
     def test_only_ui_free_commands_may_run(self):
         for argv in (("security", "find-generic-password"), ("security", "unlock-keychain"), ("bioutil", "-p")):

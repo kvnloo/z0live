@@ -56,5 +56,27 @@ Exit 0 only when approved.
 ## Mac password gates
 
 `z0live approvals audit` is UI-free (`bioutil -r/-c`, `security list-keychains`, `/etc/pam.d`) and
-never opens a Keychain or Touch ID dialog. Root-only fixes come back as one batched list with
-undo commands (Touch ID for sudo via `/etc/pam.d/sudo_local`, `pam_reattach` for tmux).
+never opens a Keychain or Touch ID dialog. Root-only fixes come back as one batched `owner_batch`
+list; each item links to its recipe below. The audit never runs them. Run them yourself, once.
+
+<a id="touch-id-admin"></a>
+**Touch ID for sudo** (`sudo_local` survives macOS updates):
+
+```
+sudo sh -c "sed 's/^#auth/auth/' /etc/pam.d/sudo_local.template > /etc/pam.d/sudo_local"
+# undo: sudo rm /etc/pam.d/sudo_local
+```
+
+<a id="touch-id-tmux"></a>
+**Touch ID inside tmux/screen** (`pam_reattach` must come before `pam_tid.so`):
+
+```
+brew install pam-reattach
+sudo sh -c "printf 'auth       optional       /opt/homebrew/lib/pam/pam_reattach.so ignore_ssh\n' | cat - /etc/pam.d/sudo_local > /tmp/sl && mv /tmp/sl /etc/pam.d/sudo_local"
+# undo: sudo sed -i '' '/pam_reattach/d' /etc/pam.d/sudo_local
+```
+
+<a id="touch-id-enrol"></a>
+**No Mac fingerprint enrolled:** System Settings → Touch ID & Password → Add Fingerprint. A Mac
+Studio needs a Magic Keyboard with Touch ID. Until then, agent approvals use the phone
+fingerprint (`z0live approvals request`). Undo: `bioutil -p` (deletes your templates).
