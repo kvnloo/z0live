@@ -13,8 +13,8 @@ Three entry points here:
   * `RippleState` maps broker events (floor, transcripts, delegations) to call phases and posts
     them on a background thread, newest-wins, so a slow desk never slows the call.
 
-Config (opt-in): Z0LIVE_RIPPLE=on or RIPPLE_URL (default https://studio.taila30dc.ts.net:43290),
-RIPPLE_TOKEN or RIPPLE_TOKEN_FILE (default the desk session's .token); Z0LIVE_RIPPLE=off wins.
+Config (opt-in): RIPPLE_URL (the desk's origin; Z0LIVE_RIPPLE=on alone means http://127.0.0.1:43290),
+RIPPLE_TOKEN or RIPPLE_TOKEN_FILE (the desk session's .token); Z0LIVE_RIPPLE=off wins.
 The token is never logged.
 """
 
@@ -37,8 +37,7 @@ VERBS = ("focus_card", "open_diff", "open_pr", "switch_board", "zoom", "pin_arti
          "dismiss_card", "spotlight_next_attention", "show_controls")
 LEVELS = ("overview", "focus", "detail")
 PHASES = ("idle", "listening", "hearing", "thinking", "speaking", "offline")
-DEFAULT_URL = "https://studio.taila30dc.ts.net:43290"
-DEFAULT_TOKEN_FILE = "/Volumes/sandbox/services/ripple-desk/session/.token"
+DEFAULT_URL = "http://127.0.0.1:43290"
 
 TOOLS = [
     {
@@ -89,7 +88,10 @@ def token() -> str:
     value = os.environ.get("RIPPLE_TOKEN", "").strip()
     if value:
         return value
-    path = Path(os.environ.get("RIPPLE_TOKEN_FILE", DEFAULT_TOKEN_FILE))
+    name = os.environ.get("RIPPLE_TOKEN_FILE", "").strip()
+    if not name:
+        return ""
+    path = Path(name).expanduser()
     try:
         return path.read_text().strip()
     except OSError:
