@@ -111,6 +111,8 @@ TOOLS += [
 # partial ("I couldn't find it") instead of delegating.
 from .ring_recording import TOOLS as RING_TOOLS
 TOOLS += RING_TOOLS
+from .biometric_approvals import TOOLS as APPROVAL_TOOLS
+TOOLS += APPROVAL_TOOLS  # voice is factor one; the fingerprint on the phone is factor two
 TOOLS.append({
     "type": "function", "name": "relay_status",
     "description": "Check whether messages to Hermes went through and read later assistant replies. Never use phone tools for this.",
@@ -379,6 +381,8 @@ class Store:
         self.gestures = Gestures(self)
         from .ring_recording import RingRecordings
         self.ring_recordings = RingRecordings(self)
+        from .biometric_approvals import BiometricApprovals
+        self.approvals = BiometricApprovals(self)
         from .displays import Displays
         self.displays = Displays()
         self.export_events()
@@ -977,6 +981,9 @@ class Store:
         from .ring_recording import NAMES as RING_NAMES
         if name in RING_NAMES:
             return self.ring_recordings.execute(device, sid, name, args, body.get("call_id"))
+        from .biometric_approvals import NAMES as APPROVAL_NAMES, execute as approval_tool
+        if name in APPROVAL_NAMES:
+            return approval_tool(self.approvals, name, args)
         from .displays import TOOL_NAMES as DISPLAY_TOOLS
         if name in DISPLAY_TOOLS:
             return self.displays.tool(name, args)
@@ -1092,7 +1099,8 @@ class Store:
             }
             for item, source_row in zip(items, rows):
                 note = source_row["source"] in note_sources
-                stale = (
+                # A biometric approval carries its own 60 s TTL; it must reach the phone with no call open.
+                stale = item["action"] != "biometric_approval" and (
                     not latest
                     or latest["ended"]
                     or time.time() - latest["updated"] > 120
