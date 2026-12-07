@@ -356,5 +356,19 @@ class T3AttachedVoiceTests(StoreCase):
         self.assertIn("wiring frameless bidi now", instr)
 
 
+class SidebandDependencyTests(unittest.TestCase):
+    def test_release_lock_pins_the_sideband_client(self):
+        # live.websocket_connect imports websockets lazily, so a lock without it ships a core whose
+        # bidi sideband fails every call (ModuleNotFoundError): no delegation, phone tools or results.
+        import inspect
+
+        from z0live_desktop import live
+
+        self.assertIn("from websockets.", inspect.getsource(live.websocket_connect))
+        lock = Path(__file__).resolve().parents[2] / "voice-adapter" / "requirements.lock"
+        pins = {line.split("==")[0].strip().lower() for line in lock.read_text().splitlines() if "==" in line}
+        self.assertIn("websockets", pins)
+
+
 if __name__ == "__main__":
     unittest.main()
