@@ -137,7 +137,7 @@ class Base(unittest.TestCase):
 
     def enroll(self, key=None, hardware=True, **attest):
         key = key or Key()
-        code = self.store.approvals.mint_enroll_code("S22+ canary", base="https://studio.example.ts.net")["code"]
+        code = self.store.approvals.mint_enroll_code("test phone", base="https://broker.invalid")["code"]
         body = {"code": code, "public_key": base64.b64encode(key.spki).decode()}
         if hardware:
             chain = [leaf_cert(key.spki, hashlib.sha256(code.encode()).digest(), **attest)]

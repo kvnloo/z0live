@@ -8,7 +8,7 @@ Flow (docs/biometric-approvals.md):
      and is burnt on first use. The reply carries a device bearer token for the decide calls.
   2. Hermes/z0live asks: `POST /v1/approvals/pending` {kind, title, detail}. The broker stores a
      random nonce, a 60 s expiry and a digest of what is being approved, then pushes it to the phone.
-  3. Kevin touches the sensor: the phone signs `challenge` (ES256) and posts
+  3. The owner touches the sensor: the phone signs `challenge` (ES256) and posts
      `POST /v1/approvals/<id>/decide` {decision: approve, key_id, signature}.
   4. The requester long-polls `GET /v1/approvals/<id>?wait=25` and acts only on `approved`.
 
@@ -273,7 +273,7 @@ def assess_attestation(chain: list[bytes], spki: bytes, code_digest: bytes) -> d
     (attestationChallenge = sha256(enroll code)), live in TEE/StrongBox and require a strong
     biometric on every use. Root pinning is optional (`Z0LIVE_ATTESTATION_ROOTS`: newline separated
     sha256 hex of trusted root SPKIs); without it the result is `attested-unpinned`, which still
-    binds the key to the one-time code Kevin minted.
+    binds the key to the one-time code the owner minted.
     """
     if not chain:
         raise ValueError("attestation chain required")

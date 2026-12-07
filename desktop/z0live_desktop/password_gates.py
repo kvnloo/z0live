@@ -3,7 +3,7 @@
 Reads files and runs only commands that never open UI: `bioutil -r/-c` (Touch ID config and
 template count) and `security list-keychains` (paths only). It never reads keychain items and
 never runs anything that could pop a Keychain or Touch ID dialog. Fixes that need root are returned
-as one batched list for Kevin (exact command + undo), never run.
+as one batched list for the owner (exact command + undo), never run.
 """
 from __future__ import annotations
 
