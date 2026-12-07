@@ -54,6 +54,16 @@ class SchemaTests(unittest.TestCase):
             with self.assertRaises(SurfaceError, msg=repr(bad)):
                 self.s.set_focus("d", bad)
 
+    def test_same_millisecond_writes_resolve_to_the_latest(self):
+        # updated_at is millisecond-rounded; two writes in one tick (a fast runner) must still pick the later one.
+        self.s.set_focus("phone", {"surface": "elements", "pr_url": PR, "thread_id": "t-7"})
+        self.s.cast("phone", {"target": "ripple", "from": "elements"})
+        self.assertEqual(self.s.current()["surface"], "ripple")
+        self.assertEqual(self.s.snapshot()["current"]["surface"], "ripple")
+        self.s.set_focus("phone", {"surface": "elements", "thread_id": "t-8"})
+        self.assertEqual(self.s.current()["surface"], "elements")
+        self.assertEqual(self.s.current(exclude="elements")["surface"], "ripple")
+
     def test_cast_moves_freshest_other_focus_and_from_overrides(self):
         self.s.set_focus("phone", {"surface": "elements", "pr_url": PR})
         self.clock.now += 1

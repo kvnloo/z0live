@@ -135,6 +135,7 @@ class SurfaceSync:
         self.cond = threading.Condition()
         self.version = 0
         self.focus: dict[str, dict] = {}
+        self.order: dict[str, int] = {}
         self.events: collections.deque = collections.deque(maxlen=HISTORY)
         self.on_change = on_change
 
@@ -175,6 +176,7 @@ class SurfaceSync:
             self.version += 1
             stamped = {**state, "updated_at": round(self.clock(), 3), "actor": str(actor)[:100]}
             self.focus[stamped["surface"]] = stamped
+            self.order[stamped["surface"]] = self.version  # ms-rounded updated_at can tie; write order breaks it
             event = {"id": self.version, "kind": kind, "target": stamped["surface"], "state": stamped,
                      **({"from": origin} if origin else {})}
             self.events.append(event)
@@ -199,18 +201,22 @@ class SurfaceSync:
         with self.cond:
             now = self.clock()
             live = [s for name, s in self.focus.items() if name != exclude and self._fresh(s, now)]
-        return max(live, key=lambda s: s["updated_at"]) if live else None
+            return max(live, key=self._recency) if live else None
+
+    def _recency(self, state):
+        """Sort key, newest last: broker stamp, then write order (caller holds self.cond)."""
+        return state["updated_at"], self.order.get(state["surface"], 0)
 
     def snapshot(self, surface=None):
         with self.cond:
             now = self.clock()
             focus = {k: v for k, v in self.focus.items() if self._fresh(v, now)}
             version = self.version
+            current = max(focus.values(), key=self._recency) if focus else None
         if surface is not None:
             if surface not in SURFACES:
                 raise SurfaceError("surface must be one of " + ", ".join(SURFACES))
             return {"version": version, "surface": surface, "focus": focus.get(surface)}
-        current = max(focus.values(), key=lambda s: s["updated_at"]) if focus else None
         return {"version": version, "focus": focus, "current": current}
 
     def wait(self, after, timeout=0.0, target=None):
