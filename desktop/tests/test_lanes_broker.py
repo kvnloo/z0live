@@ -379,6 +379,63 @@ class PresetDTests(Base):
             self.store.lane_turn("someone-else", {"session_id": sid, "text": "hey"})
 
 
+class TurboSwitchTests(Base):
+    """The app's Turbo switch: session context `lane_mode: "turbo"` adds the router lane for that call."""
+
+    SR = "vllm-sr/b/groq-gpt-oss-20b"
+    REPLIES = {SR: (0, '{"route":"answer","answer":"Paris."}'),
+               "claude-haiku-4-5": (0.3, '{"route":"answer","answer":"Paris, slowly."}'),
+               "qwen3-1.7b": (0, '{"route":"answer","intent":"capital","kind":"simple","complete":true}'),
+               "claude-opus-5-5": (0, '{"route":"answer","answer":"Paris."}')}
+
+    def mint(self, context):
+        return self.store.new_session(self.device, {"client": "t3code", "context": context, "tools": []})
+
+    def small(self, sid):
+        return [b["model"] for b in lanes.tier(self.store.lanes.cfg(sid), "small")]
+
+    def test_context_field_races_the_router_lane_for_that_call_only(self):
+        self.store.lanes.models = models = FakeModels(self.REPLIES)
+        with patch.object(lanes, "SR_BASE", "http://127.0.0.1:9/v1"):
+            on = self.mint({"app": "com.t3tools.t3code", "driving": True, "lane_mode": "turbo"})
+            off = self.mint({"app": "com.t3tools.t3code"})  # a later session without the field
+            self.assertEqual((on["lane_mode"], on["lanes"]["revision"]), ("turbo", "preset-D-2f-1s-1l-0c+turbo"))
+            self.assertEqual(self.small(on["session_id"]), ["smol", self.SR])
+            receipt = self.store.lanes.on_final(on["session_id"], "what is the capital of France")
+            self.assertEqual((receipt["revision"], receipt["model"], receipt["answer"]),
+                             ("preset-D-2f-1s-1l-0c+turbo", self.SR, "Paris."))
+            status = self.store.lane_status(self.device, on["session_id"])
+            self.assertIn(("small", self.SR, "vllm-sr"), [(x["role"], x["model"], x["route"]) for x in status["lanes"]])
+            # The router lane is a third-party free tier: a personal turn never reaches it, turbo or not.
+            personal = self.store.lanes.on_final(on["session_id"], "did my build pass")
+            self.assertEqual(personal["privacy_blocked"], ["small:" + self.SR])
+            # Absent field: the call follows the configured lanes, no router lane.
+            self.assertNotIn("lane_mode", off)
+            self.assertEqual((off["lanes"]["revision"], self.small(off["session_id"])), ("preset-D-2f-1s-1l-0c", ["smol"]))
+            models.calls.clear()
+            self.store.lanes.on_final(off["session_id"], "what is the capital of France")
+            self.assertNotIn(self.SR, [m for m, _ in models.calls])
+            # A mid-call lane edit keeps the switch; the router lane is added on top of the new layout.
+            self.assertTrue(self.store.lanes.configure(on["session_id"], "lanes: 2 small")["ok"])
+            self.assertIn(self.SR, self.small(on["session_id"]))
+
+    def test_switch_lapses_like_spoken_turbo_and_needs_a_router(self):
+        with patch.object(lanes, "SR_BASE", "http://127.0.0.1:9/v1"):
+            sid = self.mint({"lane_mode": "turbo"})["session_id"]
+            self.assertIn(self.SR, self.small(sid))
+            with patch("z0live_desktop.lane_fanout.time.monotonic", return_value=time.monotonic() + lanes.TURBO_TTL + 1):
+                self.assertEqual(self.small(sid), ["smol"])  # Z0LIVE_TURBO_TTL_S after the call started
+            self.assertEqual(self.small(sid), ["smol"])  # and it stays lapsed
+            for value in ("ultra", "TURBO", True, ["turbo"], None):  # only the documented value switches it on
+                other = self.mint({"lane_mode": value})
+                self.assertNotIn("lane_mode", other)
+                self.assertEqual(self.small(other["session_id"]), ["smol"])
+        with patch.object(lanes, "SR_BASE", ""):  # no router configured: the call still starts, without turbo
+            other = self.mint({"lane_mode": "turbo"})
+            self.assertNotIn("lane_mode", other)
+            self.assertEqual(self.small(other["session_id"]), ["smol"])
+
+
 class RouterRouteTests(unittest.TestCase):
     def test_vllm_sr_lane_calls_the_router_directly_and_reports_the_picked_backend(self):
         from http.server import BaseHTTPRequestHandler, HTTPServer

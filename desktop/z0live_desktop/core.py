@@ -587,9 +587,14 @@ class Store:
                 db.execute(
                     "INSERT INTO voice_plans(sid,plan) VALUES(?,?)", (sid, dumps(plan))
                 )
-        lanes = self.lanes.launch(sid, launch) if launch else {"ok": True, "revision": self.lanes.cfg(sid)["revision"]}
+        # The app's Turbo switch (elements turboLane.ts): this call races the router lane, as a spoken "turbo" does
+        # in the voice adapter. Any other value, or no field, follows the configured lanes.
+        turbo = context.get("lane_mode") == "turbo" and self.lanes.turbo_on(sid)
+        lanes = self.lanes.launch(sid, launch) if launch else {"ok": True}
+        lanes = {**lanes, "revision": self.lanes.cfg(sid)["revision"]}
         return {
             **result,
+            **({"lane_mode": "turbo"} if turbo else {}),
             "voice_plan": plan,
             "lanes": lanes,
             "session_id": sid,

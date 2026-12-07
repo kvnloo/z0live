@@ -56,6 +56,12 @@ use OpenAI Realtime function format (not Chat Completions' nested `function`). M
 48k characters in tools; unique names; builtins cannot be overridden. Context max 16k characters.
 The broker registers these schemas, but **the client executes app tools locally** with its own
 permission/approval and argument validation. This broker does not grant Android permissions.
+
+`context.lane_mode: "turbo"` (the app's Turbo switch) adds the semantic-router lane to this call's small
+lanes; the response then carries `lane_mode: "turbo"` and `lanes.revision` ends in `+turbo`. It needs
+`Z0LIVE_SR_URL`, lapses `Z0LIVE_TURBO_TTL_S` (default 1800) seconds after the session starts, and applies to
+that session only: a session minted without the field follows the configured lanes. Only public-class turns
+reach the router lane; any other `lane_mode` value is ignored.
 Persona `z0live.persona.v3` also injects the exact mint-time builtin + app tool catalog (names,
 descriptions and schemas) into instructions, so unavailable tools are not advertised. It identifies
 Realtime `gpt-realtime`/`marin`, direct phone/OpenAI WebRTC, the short-lived tailnet mint broker and
