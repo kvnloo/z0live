@@ -21,6 +21,7 @@ import urllib.error
 import urllib.request
 
 from . import bidi_protocol as bp
+from . import phone_actions_catalog as pac
 from . import phone_control as pc
 from . import phone_system as ps
 from . import relay as rl
@@ -161,7 +162,12 @@ class PhoneRouter:
 
     def route(self, delegation_id, text, tools):
         names = {t.get("name") for t in tools if isinstance(t, dict)}
-        if not names or not PHONE_HINT.search(text) or rl.wants_relay(text) or rs.wants_status(text):
+        if not names or rl.wants_relay(text) or rs.wants_status(text):
+            return None
+        fast = fast_route(text, names)
+        if fast:
+            return fast
+        if not PHONE_HINT.search(text):
             return None
         from .voice_runtime import Native, load_plan
 
@@ -185,6 +191,29 @@ class PhoneRouter:
         except (RuntimeError, OSError, ValueError):
             return None
         return parse_route(final.get("text", ""), names)
+
+
+# Control-plane actions whose voice phrasing is phone-only; the rest (open/switch/split/tap/type/
+# clipboard) also need a phone noun, so "open the pull request" still goes to the desktop agent.
+_PHONE_NOUN = re.compile(r"\b(?:app|apps|phone|screen|settings|android)\b", re.I)
+_PHONE_ONLY = frozenset({"go_home", "go_back", "recents", "scroll", "read_screen", "list_notifications",
+                         "toggle_sleep_mode", "set_volume", "set_brightness", "toggle_dnd", "media_control",
+                         "capture_screenshot_to_z0"})
+
+
+def fast_route(text, names):
+    """Zero-LLM route for obvious commands to the z0 Controls plane (phone_actions_catalog).
+
+    Only fires when the phone declared that exact tool (so the control plane is installed) and the
+    arguments pass the client-side mirror of the phone's validation. Voiced lines set
+    ``foreground: true``: the owner asked out loud, so the display-0 focus guard lets it through.
+    """
+    call = pac.match(text, voiced=True)
+    if call is None or call.name not in names or pac.validate(call.name, call.args):
+        return None
+    if call.name not in _PHONE_ONLY and not _PHONE_NOUN.search(text):
+        return None  # e.g. "open Spotify" still reaches the phone, just via the liaison below
+    return {"tool": call.name, "arguments": dict(call.args)}
 
 
 def parse_route(output, names):

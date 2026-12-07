@@ -76,6 +76,60 @@ class Match(unittest.TestCase):
         self.assertTrue(cat.validate("nope", {}))
         self.assertIn("missing text", cat.validate("reply_notification", {"key": "k"}))
 
+    def test_display_zero_never_agent_selectable(self):
+        self.assertTrue(cat.validate("open_app", {"name": "Maps", "display": 0}))
+        self.assertTrue(cat.validate("capture_screenshot_to_z0", {"display": 0}))
+        self.assertTrue(cat.validate("open_app", {"name": "Maps", "display": True}))
+        self.assertEqual(cat.validate("open_app", {"name": "Maps", "display": 2}), [])
+        self.assertEqual(cat.validate("capture_screenshot_to_z0", {}), [])
+
+    def test_drift_flags_display_minimum_zero(self):
+        data = json.loads(FIXTURE.read_text())
+        for tool in data["tools"]:
+            if "display" in tool["parameters"]["properties"]:
+                tool["parameters"]["properties"]["display"]["minimum"] = 0
+        problems = cat.check_device_catalog(data)
+        self.assertEqual(len([p for p in problems if "display minimum" in p]), 2, problems)
+
+
+class FastRouteTest(unittest.TestCase):
+    """PhoneRouter's zero-LLM path into the z0 Controls plane."""
+
+    names = {t["name"] for t in json.loads(FIXTURE.read_text())["tools"]}
+
+    def route(self, text, names=None):
+        from z0live_desktop.delegation import PhoneRouter
+
+        class NoLLM:
+            def __call__(self, *a, **k):
+                raise AssertionError("the LLM must not be called on the fast path")
+
+        return PhoneRouter(store=None, small=NoLLM()).route("d-1", text, [{"name": n} for n in (names or self.names)])
+
+    def test_obvious_commands_skip_the_llm(self):
+        self.assertEqual(self.route("go home"), {"tool": "go_home", "arguments": {"foreground": True}})
+        self.assertEqual(self.route("scroll down"), {"tool": "scroll", "arguments": {"direction": "down", "foreground": True}})
+        self.assertEqual(self.route("open the settings app"),
+                         {"tool": "open_app", "arguments": {"name": "settings", "foreground": True}})
+        self.assertEqual(self.route("take a screenshot"), {"tool": "capture_screenshot_to_z0", "arguments": {}})
+
+    def test_needs_declared_tool(self):
+        from z0live_desktop.delegation import fast_route
+        self.assertIsNone(fast_route("go home", {"phone_do"}))
+
+    def test_ambiguous_desktop_phrasing_not_fast_routed(self):
+        from z0live_desktop.delegation import fast_route
+        # open_app matches the grammar, but nothing says "phone/app/screen": leave it to the agent.
+        self.assertIsNone(fast_route("open the pull request", self.names))
+
+    def test_fast_route_args_pass_validation(self):
+        from z0live_desktop.delegation import fast_route
+        for line in ("go back", "recent apps", "volume to 30", "brightness 40", "dnd on", "pause the music",
+                     "sleep mode off", "read the screen", "list my notifications"):
+            r = fast_route(line, self.names)
+            self.assertIsNotNone(r, line)
+            self.assertEqual(cat.validate(r["tool"], r["arguments"]), [], line)
+
     def test_tool_call_shape(self):
         tc = cat.match("volume to 5").as_tool_call()
         self.assertEqual(tc, {"name": "set_volume", "arguments": '{"level":5}'})

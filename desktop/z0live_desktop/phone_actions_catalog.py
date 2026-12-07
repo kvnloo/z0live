@@ -66,7 +66,7 @@ ACTIONS: dict[str, PhoneAction] = {a.name: a for a in (
     _a("set_brightness", "background", ("level",), ("level",), summary="Brightness 0-100."),
     _a("toggle_dnd", "background", ("enabled",), summary="Do Not Disturb."),
     _a("clipboard_get_set", "background", ("op", "text"), ("op",), summary="Read or set the clipboard."),
-    _a("capture_screenshot_to_z0", "background", (), summary="Screenshot to z0."),
+    _a("capture_screenshot_to_z0", "background", ("display",), summary="Screenshot to z0."),
 )}
 
 _ON = r"(?P<on>on|enable|start)"
@@ -161,6 +161,10 @@ def validate(name: str, args: dict[str, Any]) -> list[str]:
     errs += [f"unexpected {k}" for k in args if k not in allowed]
     if "level" in args and not (isinstance(args["level"], int) and 0 <= args["level"] <= 100):
         errs.append("level must be 0-100")
+    # z0.zero-kb.v1: display 0 is never agent-selectable; omit `display` for the owner's screen lane.
+    if "display" in args and not (isinstance(args["display"], int) and not isinstance(args["display"], bool)
+                                  and 1 <= args["display"] <= 1000):
+        errs.append("display must be >= 1 (omit it for the main screen)")
     if name == "scroll" and args.get("direction") not in ("up", "down", "left", "right"):
         errs.append("direction must be up/down/left/right")
     if name == "media_control" and args.get("action") not in ("play", "pause", "play_pause", "next", "prev", "stop"):
@@ -185,6 +189,9 @@ def check_device_catalog(schemas_json: str | dict) -> list[str]:
         req = set(tool.get("parameters", {}).get("required", []))
         if req != set(action.required):
             problems.append(f"{name} required {sorted(req)} != {sorted(action.required)}")
+        display = tool.get("parameters", {}).get("properties", {}).get("display")
+        if display is not None and display.get("minimum") != 1:
+            problems.append(f"{name} display minimum {display.get('minimum')} != 1 (z0.zero-kb.v1)")
         lane = tool.get("x-z0-lane")
         if lane and lane.lower() != action.lane:
             problems.append(f"{name} lane {lane} != {action.lane}")
