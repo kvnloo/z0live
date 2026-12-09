@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 from .core import BASE, Store, VERSION, dumps
 from . import core as core_module
-from . import ripple_tools
+from . import ripple_room, ripple_tools
 from .worker import Worker
 
 LOG = logging.getLogger("z0live.http")
@@ -437,14 +437,16 @@ class Handler(BaseHTTPRequestHandler):
 def register_ripple(store):
     """Ripple desk: offer its tools to the live model and mirror every accepted event batch
     (phone, t3code, bidi live calls all go through Store.add_events) onto the desk's SSE bus."""
-    if not ripple_tools.enabled():
+    desk = ripple_tools.enabled()
+    if not (desk or ripple_room.configured()):
         return
     have = {t.get("name") for t in core_module.LIVE_TOOLS}
     for tool in ripple_tools.TOOLS:
-        if tool["name"] not in have:
+        # A shared room alone offers drop_to_room only; the private desk stays opt-in.
+        if tool["name"] not in have and (desk or tool["name"] == "drop_to_room"):
             core_module.LIVE_TOOLS.append(tool)
             core_module.TOOLS.append(tool)
-    if not hasattr(store.add_events, "__wrapped__"):
+    if desk and not hasattr(store.add_events, "__wrapped__"):
         store.add_events = ripple_tools.tap(store.add_events)
 
 
@@ -457,6 +459,7 @@ def serve():
     register_ripple(store)
     lock = (store.directory / ".service.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    ripple_room.start_from_env()
     stop = threading.Event()
     server = Server(("127.0.0.1", int(os.environ.get("Z0LIVE_PORT", "8791"))), Handler)
     server.store = store
@@ -480,6 +483,7 @@ def serve():
         server.serve_forever(poll_interval=0.5)
     finally:
         stop.set()
+        ripple_room.leave()
         if store._live is not None:
             store._live.close_all()
         server.server_close()

@@ -21,7 +21,7 @@ import uuid
 
 from . import bidi_protocol as bp
 from . import openai_login
-from . import ripple_tools
+from . import ripple_room, ripple_tools
 
 LOG = logging.getLogger("z0live.live")
 PERSONA_VERSION = "z0live.bidi.v3"
@@ -162,6 +162,13 @@ RIPPLE_LINE = (
 )
 
 
+ROOM_LINE = (
+    "A shared meeting room board is available. \"Drop that to the room\", \"shared room status\" and "
+    "\"leave the shared room\" are delegations: pass the words through unchanged. "
+    "Say it was posted only after the result confirms it.\n"
+)
+
+
 def persona(tools: list[dict], context: str = "", ripple: bool | None = None) -> str:
     """One-assistant persona for gpt-live-1-codex, written for spoken use.
 
@@ -169,6 +176,8 @@ def persona(tools: list[dict], context: str = "", ripple: bool | None = None) ->
     delegation through ripple_tools.spoken_command). Defaults to ripple_tools.enabled().
     """
     ripple_text = RIPPLE_LINE if (ripple_tools.enabled() if ripple is None else ripple) else ""
+    if ripple_room.configured() or ripple_room.board():
+        ripple_text += ROOM_LINE
     phone = [
         f"{t['name']}: {str(t.get('description', ''))[:140]}"
         for t in tools
@@ -544,7 +553,7 @@ class LiveCalls:
         from .surface_sync import focus_line
         extra_context = "\n".join(
             x for x in (grounding(), focus_line(self.store), handoff_context(),
-                        session_context_block(session_ctx)) if x
+                        session_context_block(session_ctx), ripple_room.context_block()) if x
         )
         answer, call_id = self.signaler(offer, persona(tools, extra_context), voice(), access,
                                         scoped, realtime)

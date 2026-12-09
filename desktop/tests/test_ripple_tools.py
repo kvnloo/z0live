@@ -105,7 +105,7 @@ class SpokenTests(unittest.TestCase):
     def test_tool_schemas_are_strict(self):
         for tool in rt.TOOLS:
             self.assertFalse(tool["parameters"]["additionalProperties"])
-        self.assertEqual(rt.NAMES, ("control_ripple", "show_on_ripple"))
+        self.assertEqual(rt.NAMES, ("control_ripple", "show_on_ripple", "drop_to_room"))
 
 
 class ClientTests(Env):

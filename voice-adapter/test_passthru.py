@@ -1,4 +1,8 @@
+import os
+import sys
 import unittest
+from unittest.mock import MagicMock, patch
+
 import av
 import numpy as np
 
@@ -33,6 +37,19 @@ class Commands(unittest.TestCase):
         self.assertEqual(passthru.command("you can talk freely", active=True), ("floor", "open"))
         self.assertEqual(passthru.command("just listen for now", active=True), ("floor", "listen"))
         self.assertIsNone(passthru.command("the canvas looks great", active=True))
+
+    def test_bring_z0_into_the_call(self):
+        for text in ("bring z0 into the call", "bring zero into the call", "Bring Hermes into the call",
+                     "bring z0 in", "bring zero in"):
+            self.assertEqual(passthru.command(text, active=False), ("join", ""), text)
+        self.assertIsNone(passthru.command("bring Sam into the call", active=False))
+
+    def test_modes_only_in_passthru(self):
+        for text, arg in (("paired brainstorming mode", "paired"), ("paired brainstorming", "paired"),
+                          ("private ear mode", "private"), ("back to private ear", "private"),
+                          ("private ear", "private")):
+            self.assertEqual(passthru.command(text, active=True), ("mode", arg), text)
+            self.assertIsNone(passthru.command(text, active=False), text)
 
     def test_start_meeting(self):
         self.assertEqual(passthru.command("z0, start a meeting", active=False), ("start", ""))
@@ -90,6 +107,39 @@ class Audio(unittest.TestCase):
         m = passthru.to_mono_s16(frame(300))
         self.assertEqual((m.shape, int(m[0])), ((960,), 300))
         self.assertEqual(passthru.to_mono_s16(frame(7, layout="mono")).shape, (960,))
+
+
+class LocalSink(unittest.TestCase):
+    def test_inert_when_unset(self):
+        with patch.dict(os.environ), patch.dict(sys.modules, {"sounddevice": MagicMock()}) as modules:
+            os.environ.pop("Z0LIVE_PASSTHRU_AUDIO_DEVICE", None)
+            sink = passthru.LocalAudioSink()
+            sink.write(b"\0\0" * 960)
+            sink.close()
+            self.assertFalse(sink.enabled)
+            self.assertIsNone(sink.stream)
+            self.assertEqual(modules["sounddevice"].mock_calls, [])
+
+    def test_writes_to_the_named_device_and_drops_when_full(self):
+        sd = MagicMock()
+        stream = sd.RawOutputStream.return_value
+        stream.write_available = 960
+        with patch.dict(os.environ, {"Z0LIVE_PASSTHRU_AUDIO_DEVICE": "BlackHole 2ch"}), \
+                patch.dict(sys.modules, {"sounddevice": sd}):
+            sink = passthru.LocalAudioSink()
+            sink.write(b"\0\0" * 960)
+            stream.write_available = 0
+            sink.write(b"\0\0" * 960)
+        sd.RawOutputStream.assert_called_once_with(samplerate=48000, channels=1, dtype="int16", device="BlackHole 2ch")
+        stream.write.assert_called_once()
+
+    def test_missing_sounddevice_warns_once_and_turns_off(self):
+        with patch.dict(sys.modules, {"sounddevice": None}), self.assertLogs("passthru", "WARNING") as logs:
+            sink = passthru.LocalAudioSink("BlackHole 2ch")
+            sink.write(b"\0\0" * 960)
+            sink.write(b"\0\0" * 960)
+        self.assertFalse(sink.enabled)
+        self.assertEqual(len(logs.output), 1)
 
 
 class Links(unittest.TestCase):
