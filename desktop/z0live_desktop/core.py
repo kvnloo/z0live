@@ -387,6 +387,8 @@ class Store:
         self.displays = Displays()
         from .surface_sync import SurfaceSync, push_to_calls
         self.surfaces = SurfaceSync(on_change=lambda event: push_to_calls(self, event))
+        from .sparks import Sparks
+        self.sparks = Sparks(self.directory)
         self.export_events()
 
     @property
