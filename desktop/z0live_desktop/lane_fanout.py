@@ -193,6 +193,7 @@ class Fanout:
         self.lock = threading.Lock()
         self.splices: dict[str, Splice] = {}
         self.calls: dict[str, dict] = {}  # sid -> this call's lane config (launch/configure)
+        self.turbo: dict[str, float] = {}  # sid -> monotonic time the app's Turbo switch lapses (turbo_on)
         self.specs: dict[str, dict] = {}  # sid -> speculative state for the current epoch
         self.gated: dict[int, bool] = {}  # entry id -> held by the pre-speak gate (True) / released
 
@@ -204,7 +205,25 @@ class Fanout:
     def cfg(self, sid):
         with self.lock:
             mine = self.calls.get(sid)
-        return mine or self.config.get()
+            until = self.turbo.get(sid)
+            if until is not None and time.monotonic() >= until:
+                del self.turbo[sid]
+                until = None
+                LOG.info("lanes turbo lapsed sid=%s", sid)
+        base = mine or self.config.get()
+        return lanes_mod.turbo(base) if until is not None else base
+
+    def turbo_on(self, sid) -> bool:
+        """The app's Turbo switch for this call (session context `lane_mode: "turbo"`): the router lane races
+        beside the small lanes of whatever layout the call has, until TURBO_TTL passes. In memory and keyed by
+        session like the call's layout, so it ends with the call and a later session starts without it."""
+        if not lanes_mod.turbo_available():
+            LOG.info("lanes turbo refused sid=%s: no router (Z0LIVE_SR_URL unset or Z0LIVE_SR_FAST=off)", sid)
+            return False
+        with self.lock:
+            self.turbo[sid] = time.monotonic() + lanes_mod.TURBO_TTL
+        LOG.info("lanes turbo on sid=%s model=%s ttl_s=%d", sid, lanes_mod.TURBO_LANE["model"], lanes_mod.TURBO_TTL)
+        return True
 
     def splice(self, sid, cfg):
         with self.lock:

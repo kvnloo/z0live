@@ -11,6 +11,8 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 from .core import BASE, Store, VERSION, dumps
+from . import core as core_module
+from . import ripple_tools
 from .worker import Worker
 
 LOG = logging.getLogger("z0live.http")
@@ -195,6 +197,26 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/v1/stream":
                     return self.stream(device, after)
                 result = store.inbox(device, after)
+            elif path.startswith("/v1/surface/"):
+                # Cross-surface attention sync (surface_sync.py, docs/SURFACE-SYNC.md).
+                surfaces = store.surfaces
+                surface = query.get("surface", [None])[0]
+                if method == "GET" and path == "/v1/surface/focus":
+                    after = query.get("after", [None])[0]
+                    result = surfaces.long_poll(
+                        surface, None if after is None else int(after),
+                        float(query.get("wait", ["0"])[0]))
+                elif method == "POST" and path == "/v1/surface/focus":
+                    result = surfaces.set_focus(device, body)
+                elif method == "POST" and path == "/v1/surface/cast":
+                    result = surfaces.cast(device, body)
+                elif method == "GET" and path == "/v1/surface/stream":
+                    after = query.get("after", [self.headers.get("Last-Event-ID") or None])[0]
+                    if surface is not None:
+                        surfaces.snapshot(surface)  # 400 on an unknown surface before streaming
+                    return self.surface_stream(surface, None if after is None else int(after))
+                else:
+                    return self.reply(404, {"error": "unknown endpoint"})
             elif path.startswith("/v1/displays/"):
                 parts = path.split("/")[3:]
                 displays = store.displays
@@ -218,6 +240,13 @@ class Handler(BaseHTTPRequestHandler):
                     result = displays.command(parts[0], body.get("action"), body.get("args") or {})
                 else:
                     return self.reply(404, {"error": "unknown endpoint"})
+            elif method == "POST" and path.rsplit("/", 1)[-1] in ripple_tools.NAMES and path.startswith("/v1/tools/"):
+                # Ripple desk control: owned-session check, then strict args (ripple_tools.execute).
+                if not isinstance(body, dict) or not isinstance(body.get("arguments", {}), dict):
+                    raise ValueError("expected object with arguments")
+                with store.connect() as db:
+                    store.owned(db, body.get("session_id"), device)
+                result = ripple_tools.execute(path.rsplit("/", 1)[-1], body.get("arguments", {}))
             elif path.startswith("/v1/approvals/"):
                 parts = path.split("/")[3:]
                 if parts == ["pending"] and method == "POST":
@@ -303,6 +332,60 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.sse_clients -= 1
 
 
+    def surface_stream(self, surface, after):
+        """SSE of attention changes: a `focus` snapshot first (unless resuming with Last-Event-ID),
+        then one `focus` or `cast` frame per change, woken by a condition (not polled) so a cast
+        lands on the other surface in milliseconds. `?surface=ripple` keeps only events whose
+        target is that surface."""
+        with self.server.sse_lock:
+            if self.server.sse_clients >= 16:
+                return self.reply(429, {"error": "too many SSE streams"})
+            self.server.sse_clients += 1
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            origin = self.headers.get("Origin")
+            if origin and origin in self.server.origins:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+            self.end_headers()
+            surfaces = self.server.store.surfaces
+            snapshot = surfaces.snapshot(surface)
+            if after is None or after > snapshot["version"]:
+                after = snapshot["version"]
+                self.wfile.write(f"id: {after}\nevent: focus\ndata: {dumps(snapshot)}\n\n".encode())
+            self.wfile.write(b": z0live surface connected\n\n")
+            self.wfile.flush()
+            last = time.monotonic()
+            while not self.server.stop.is_set():
+                events, version, gap = surfaces.wait(after, 1.0, surface)
+                if gap:
+                    snapshot = surfaces.snapshot(surface)
+                    self.wfile.write(f"id: {version}\nevent: focus\ndata: {dumps(snapshot)}\n\n".encode())
+                    after = version
+                for event in events:
+                    self.wfile.write(f"id: {event['id']}\nevent: {event['kind']}\ndata: {dumps(event)}\n\n".encode())
+                    after = event["id"]
+                if surface is not None and version > after and not events:
+                    after = version  # filtered-out events still advance the cursor
+                if events or gap:
+                    self.wfile.flush()
+                if time.monotonic() - last > 10:
+                    self.wfile.write(b": heartbeat\n\n")
+                    self.wfile.flush()
+                    last = time.monotonic()
+                    if not self.server.store.authenticate(self.headers.get("Authorization", "")[7:]):
+                        break
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+        finally:
+            self.close_connection = True
+            with self.server.sse_lock:
+                self.server.sse_clients -= 1
+
     def display_stream(self, device, name):
         """SSE inbox for one display: `event: command` frames of {id, action, args}."""
         with self.server.sse_lock:
@@ -347,12 +430,27 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.sse_clients -= 1
 
 
+def register_ripple(store):
+    """Ripple desk: offer its tools to the live model and mirror every accepted event batch
+    (phone, t3code, bidi live calls all go through Store.add_events) onto the desk's SSE bus."""
+    if not ripple_tools.enabled():
+        return
+    have = {t.get("name") for t in core_module.LIVE_TOOLS}
+    for tool in ripple_tools.TOOLS:
+        if tool["name"] not in have:
+            core_module.LIVE_TOOLS.append(tool)
+            core_module.TOOLS.append(tool)
+    if not hasattr(store.add_events, "__wrapped__"):
+        store.add_events = ripple_tools.tap(store.add_events)
+
+
 def serve():
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
     )
     os.umask(0o077)
     store = Store()
+    register_ripple(store)
     lock = (store.directory / ".service.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     stop = threading.Event()

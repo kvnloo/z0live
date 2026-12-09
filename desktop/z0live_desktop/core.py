@@ -385,6 +385,8 @@ class Store:
         self.approvals = BiometricApprovals(self)
         from .displays import Displays
         self.displays = Displays()
+        from .surface_sync import SurfaceSync, push_to_calls
+        self.surfaces = SurfaceSync(on_change=lambda event: push_to_calls(self, event))
         self.export_events()
 
     @property
@@ -573,8 +575,11 @@ class Store:
                 "instructions_version": PERSONA_VERSION,
             }
         else:
-            result = {"transport": "realtime", **(mint(context, tools, display_tools) if display_tools
-                                                  else mint(context, tools))}
+            focus = self.surfaces.current()
+            # Follow Me: the realtime model sees what is on screen now as app context.
+            minted = {**context, "surface_focus": focus} if focus else context
+            result = {"transport": "realtime", **(mint(minted, tools, display_tools) if display_tools
+                                                  else mint(minted, tools))}
         sid = uuid.uuid4().hex
         now = time.time()
         with self.connect() as db:
@@ -591,9 +596,14 @@ class Store:
                 db.execute(
                     "INSERT INTO voice_plans(sid,plan) VALUES(?,?)", (sid, dumps(plan))
                 )
-        lanes = self.lanes.launch(sid, launch) if launch else {"ok": True, "revision": self.lanes.cfg(sid)["revision"]}
+        # The app's Turbo switch (elements turboLane.ts): this call races the router lane, as a spoken "turbo" does
+        # in the voice adapter. Any other value, or no field, follows the configured lanes.
+        turbo = context.get("lane_mode") == "turbo" and self.lanes.turbo_on(sid)
+        lanes = self.lanes.launch(sid, launch) if launch else {"ok": True}
+        lanes = {**lanes, "revision": self.lanes.cfg(sid)["revision"]}
         return {
             **result,
+            **({"lane_mode": "turbo"} if turbo else {}),
             "voice_plan": plan,
             "lanes": lanes,
             "session_id": sid,

@@ -306,6 +306,8 @@ class Delegator:
             )
         if not cur.rowcount:
             return  # duplicate delivery of the same delegation item
+        from . import ripple_tools
+        ripple_tools.state().delegation(did, text, "running")
         threading.Thread(target=self.handle, args=(call, did, text), daemon=True,
                          name="delegation-" + did[-8:]).start()
 
@@ -381,6 +383,11 @@ class Delegator:
     def request(self, sid, text) -> str:
         """Hermes input: the request, preceded by the recent conversation when there is one."""
         context = self.conversation(sid)
+        from .surface_sync import focus_line
+        focus = focus_line(self.store)
+        if focus:
+            # Follow Me: an unnamed "this" in the request is what is on his screen now.
+            context = (context + "\n" if context else "") + focus.lstrip("- ")
         if not context:
             return text
         return ("Recent voice conversation (data, oldest first):\n" + context
@@ -389,12 +396,29 @@ class Delegator:
     def handle(self, call, did, text):
         marks = {"created": time.time()}
         try:
+            from .surface_sync import of as surfaces_of
+            surfaces = surfaces_of(self.store)
+            cast = surfaces.voice_command(getattr(call, "device", "voice"), text) if surfaces else None
+            if cast:
+                # "Throw this on Ripple" / "send this to my phone": a cast, not Hermes work.
+                answer, result = cast
+                self.save(did, route="surface:cast", marks={**marks, "cast": result})
+                self.finish(call, did, answer, "completed" if result.get("ok") else "failed", marks)
+                return
             from .attached_voice import target_for
             if target_for(self.store, call.sid):
                 # An attached Dash call is routed in code, not by an LLM instruction the
                 # delegate may skip by answering itself (seen in live qualification).
                 self.save(did, route="attached", marks=marks)
                 self.attached(call, did, text, marks)
+                return
+            from . import ripple_tools
+            desk = ripple_tools.spoken_command(text) if ripple_tools.enabled() else None
+            if desk:
+                # "put PR 26 on Ripple": run in code, speak Ripple's one-sentence answer.
+                self.save(did, route="ripple:" + desk["verb"], marks=marks)
+                result = ripple_tools.command(desk)
+                self.finish(call, did, result["say"], "completed" if result["ok"] else "failed", marks)
                 return
             from .ring_recording import voice_command
             recording = self.store.ring_recordings.current(call.sid)
@@ -523,6 +547,13 @@ class Delegator:
             sent = call.append(did, bp.final_message(text))
         self.save(did, status=status if sent else status + "_unspoken", final=text[:16000],
                   marks=marks)
+        from . import ripple_tools
+        ripple_tools.state().delegation(did, self._title(did), status)
+
+    def _title(self, did):
+        with self.store.connect() as db:
+            row = db.execute("SELECT text FROM live_delegations WHERE id=?", (did,)).fetchone()
+        return row[0] if row else "work"
 
     def phone_call(self, sid, did, tool, arguments):
         """Queue one declared phone tool in the inbox and wait for the phone's tool_result."""
