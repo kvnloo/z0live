@@ -11,6 +11,8 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 from .core import BASE, Store, VERSION, dumps
+from . import core as core_module
+from . import ripple_tools
 from .worker import Worker
 
 LOG = logging.getLogger("z0live.http")
@@ -234,6 +236,13 @@ class Handler(BaseHTTPRequestHandler):
                     result = displays.command(parts[0], body.get("action"), body.get("args") or {})
                 else:
                     return self.reply(404, {"error": "unknown endpoint"})
+            elif method == "POST" and path.rsplit("/", 1)[-1] in ripple_tools.NAMES and path.startswith("/v1/tools/"):
+                # Ripple desk control: owned-session check, then strict args (ripple_tools.execute).
+                if not isinstance(body, dict) or not isinstance(body.get("arguments", {}), dict):
+                    raise ValueError("expected object with arguments")
+                with store.connect() as db:
+                    store.owned(db, body.get("session_id"), device)
+                result = ripple_tools.execute(path.rsplit("/", 1)[-1], body.get("arguments", {}))
             elif method == "POST" and path.startswith("/v1/tools/"):
                 result = store.tool(device, path.rsplit("/", 1)[-1], body)
             elif (
@@ -396,12 +405,27 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.sse_clients -= 1
 
 
+def register_ripple(store):
+    """Ripple desk: offer its tools to the live model and mirror every accepted event batch
+    (phone, t3code, bidi live calls all go through Store.add_events) onto the desk's SSE bus."""
+    if not ripple_tools.enabled():
+        return
+    have = {t.get("name") for t in core_module.LIVE_TOOLS}
+    for tool in ripple_tools.TOOLS:
+        if tool["name"] not in have:
+            core_module.LIVE_TOOLS.append(tool)
+            core_module.TOOLS.append(tool)
+    if not hasattr(store.add_events, "__wrapped__"):
+        store.add_events = ripple_tools.tap(store.add_events)
+
+
 def serve():
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
     )
     os.umask(0o077)
     store = Store()
+    register_ripple(store)
     lock = (store.directory / ".service.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     stop = threading.Event()

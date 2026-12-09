@@ -306,6 +306,8 @@ class Delegator:
             )
         if not cur.rowcount:
             return  # duplicate delivery of the same delegation item
+        from . import ripple_tools
+        ripple_tools.state().delegation(did, text, "running")
         threading.Thread(target=self.handle, args=(call, did, text), daemon=True,
                          name="delegation-" + did[-8:]).start()
 
@@ -409,6 +411,14 @@ class Delegator:
                 # delegate may skip by answering itself (seen in live qualification).
                 self.save(did, route="attached", marks=marks)
                 self.attached(call, did, text, marks)
+                return
+            from . import ripple_tools
+            desk = ripple_tools.spoken_command(text) if ripple_tools.enabled() else None
+            if desk:
+                # "put PR 26 on Ripple": run in code, speak Ripple's one-sentence answer.
+                self.save(did, route="ripple:" + desk["verb"], marks=marks)
+                result = ripple_tools.command(desk)
+                self.finish(call, did, result["say"], "completed" if result["ok"] else "failed", marks)
                 return
             from .ring_recording import voice_command
             recording = self.store.ring_recordings.current(call.sid)
@@ -537,6 +547,13 @@ class Delegator:
             sent = call.append(did, bp.final_message(text))
         self.save(did, status=status if sent else status + "_unspoken", final=text[:16000],
                   marks=marks)
+        from . import ripple_tools
+        ripple_tools.state().delegation(did, self._title(did), status)
+
+    def _title(self, did):
+        with self.store.connect() as db:
+            row = db.execute("SELECT text FROM live_delegations WHERE id=?", (did,)).fetchone()
+        return row[0] if row else "work"
 
     def phone_call(self, sid, did, tool, arguments):
         """Queue one declared phone tool in the inbox and wait for the phone's tool_result."""
