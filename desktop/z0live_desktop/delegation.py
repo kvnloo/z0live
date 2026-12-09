@@ -18,6 +18,7 @@ import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from . import bidi_protocol as bp
@@ -26,9 +27,63 @@ from . import phone_control as pc
 from . import phone_system as ps
 from . import relay as rl
 from . import relay_status as rs
+from . import ripple_room
 from .core import ROOT, NoRedirect, dumps, request_json
 
 LOG = logging.getLogger("z0live.delegation")
+ROOM_SAFE_GUARD = (
+    "ROOM-SAFE BROADCAST ACTIVE: Other meeting participants can hear you aloud. NEVER read private memory, "
+    "personal recall, Telegram messages, private notes, or Studio HQ board state aloud. Restrict spoken replies "
+    "to the shared meeting/project context. Any local tool side-effect requires explicit owner phone confirmation."
+)
+# Host Voice Bridge cues -> voice-adapter passthru control (action, arg). Whole-utterance matches only.
+BRIDGE_CUES = (
+    (re.compile(r"bring (?:z0|zero|z zero) (?:in ?to|into|in on) the (?:call|meeting)"), "join", ""),
+    (re.compile(r"(?:(?:switch|go) (?:to|into) )?paired brainstorm(?:ing)? mode"), "mode", "paired"),
+    (re.compile(r"(?:(?:switch|go) (?:to|into|back to) )?private ear mode|(?:go |switch )?back to private ear(?: mode)?"),
+     "mode", "private"),
+    (re.compile(r"leave the meeting"), "leave", ""),
+)
+BRIDGE_UNAVAILABLE = "Host voice bridge needs an active voice-adapter media call."
+ROOM_SAFE_BLOCKED = "Room-safe mode is active; switch to private ear mode to access private Studio or relay data."
+
+
+def passthru_bridge_command(text: str, session_id: str = "") -> str | None:
+    """A Host Voice Bridge cue -> POST to the local voice-adapter and return the line to speak.
+    None when the utterance is not a cue. The progress token only ever goes to loopback."""
+    said = re.sub(r"^(?:(?:hey|ok|okay|please|can you|could you|z0|zero)[\s,]+)+", "",
+                  " ".join(str(text or "").lower().split())).strip(" .!?")
+    said = re.sub(r"[\s,]+please$", "", said)
+    cue = next(((action, arg) for pattern, action, arg in BRIDGE_CUES if pattern.fullmatch(said)), None)
+    if not cue:
+        return None
+    base = (os.environ.get("Z0LIVE_VOICE_ADAPTER_URL") or "http://127.0.0.1:9169").rstrip("/")
+    token = os.environ.get("Z0LIVE_PROGRESS_TOKEN", "").strip()
+    if not token or urllib.parse.urlsplit(base).hostname not in ripple_room.LOOPBACK:
+        return BRIDGE_UNAVAILABLE
+    request = urllib.request.Request(
+        base + "/_z0live/passthru",
+        data=dumps({"session_id": session_id, "action": cue[0], "arg": cue[1]}).encode(),
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+        with opener.open(request, timeout=3) as response:
+            say = json.loads(response.read(65536)).get("say")
+    except Exception as exc:  # unreachable, 409 (no media call), bad reply
+        LOG.warning("host voice bridge failed: %s", type(exc).__name__)
+        return BRIDGE_UNAVAILABLE
+    return say if isinstance(say, str) and say.strip() else BRIDGE_UNAVAILABLE
+
+
+def room_card(text: str) -> tuple[str, str]:
+    """(title of at most 80 characters, body) for something being dropped to the shared room."""
+    body = " ".join(text.split())
+    title = re.split(r"(?<=[.!?])\s", body, maxsplit=1)[0].rstrip(".")
+    if len(title) > 80:
+        title = title[:79].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+    return title, body
 HERMES_SESSION = "z0live-voice"
 PHONE_SESSION = "z0live-phone"
 CANCEL = re.compile(
@@ -409,7 +464,65 @@ class Delegator:
                 lines.append(f"{who}: {said}")
         return "\n".join(lines)
 
-    def request(self, sid, text) -> str:
+    def room_safe(self, sid) -> bool:
+        """True when this voice session says other people can hear it."""
+        with self.store.connect() as db:
+            row = db.execute("SELECT context FROM sessions WHERE id=?", (sid,)).fetchone()
+        try:
+            context = json.loads(row["context"]) if row else {}
+        except ValueError:
+            return False
+        return isinstance(context, dict) and (context.get("room_safe") is True or context.get("passthru") is True)
+
+    def last_said(self, sid) -> str:
+        """What "that" means: the last answer before the drop request, else the last thing the user said."""
+        turns = [line.partition(": ") for line in self.conversation(sid).splitlines()]
+        turns = [(who, said) for who, _, said in turns if said]
+        from .ripple_tools import drop_to_room_command
+        # Anything after the request itself is only the voice acknowledging it ("On it.").
+        for i in range(len(turns) - 1, -1, -1):
+            if turns[i][0] == "User" and drop_to_room_command(turns[i][1]):
+                if i == len(turns) - 1 or all(who != "User" for who, _ in turns[i + 1:]):
+                    turns = turns[:i]
+                break
+        turns = [(who, said) for who, said in turns
+                 if not said.startswith("Dropped a ghost card") and not (who == "User" and drop_to_room_command(said))]
+        for wanted in (("You", "Assistant"), ("User",)):
+            for who, said in reversed(turns):
+                if who in wanted:
+                    return said
+        return ""
+
+    def room_command(self, sid, cmd) -> tuple[str, bool]:
+        """Run a parsed shared-room request -> (line to speak, succeeded)."""
+        from .ripple_tools import drop_card
+        action = cmd["action"]
+        if action == "drop":
+            text = cmd["inline"] or self.last_said(sid)
+            if not text:
+                return "I don't have a recent answer to drop yet.", False
+            title, body = room_card(text)
+            try:
+                result = drop_card(title, body)
+            except ValueError as exc:
+                return f"I couldn't post that: {exc}.", False
+            return result["say"], result["ok"]
+        if action == "join":
+            try:
+                state = ripple_room.join(cmd.get("url", ""))
+            except ValueError as exc:
+                return f"I couldn't join the shared room: {exc}.", False
+            return f"Joining the {state.get('board') or ripple_room.board()} room.", True
+        if action == "leave":
+            left = ripple_room.leave()
+            return (f"Left the {left} room." if left else "I wasn't in a shared room."), True
+        state = ripple_room.status()
+        if not state["joined"]:
+            return "We're not in a shared room.", True
+        link = "connected" if state["connected"] else "not connected right now"
+        return f"We're in the {state['board']} room, {link}.", True
+
+    def request(self, sid, text, *, room_safe=False) -> str:
         """Hermes input: the request, preceded by the recent conversation when there is one."""
         context = self.conversation(sid)
         from .surface_sync import focus_line
@@ -417,14 +530,20 @@ class Delegator:
         if focus:
             # Follow Me: an unnamed "this" in the request is what is on his screen now.
             context = (context + "\n" if context else "") + focus.lstrip("- ")
-        if not context:
-            return text
-        return ("Recent voice conversation (data, oldest first):\n" + context
-                + "\n\nThe user's request now: " + text)
+        asked = text if not context else (
+            "Recent voice conversation (data, oldest first):\n" + context
+            + "\n\nThe user's request now: " + text)
+        room = ripple_room.context_block()
+        if room:
+            asked += "\n\n" + room
+        if room_safe or self.room_safe(sid):
+            asked = ROOM_SAFE_GUARD + "\n\n" + asked
+        return asked
 
     def handle(self, call, did, text):
         marks = {"created": time.time()}
         try:
+            is_room_safe = self.room_safe(call.sid)
             from .surface_sync import of as surfaces_of
             surfaces = surfaces_of(self.store)
             cast = surfaces.voice_command(getattr(call, "device", "voice"), text) if surfaces else None
@@ -434,16 +553,37 @@ class Delegator:
                 self.save(did, route="surface:cast", marks={**marks, "cast": result})
                 self.finish(call, did, answer, "completed" if result.get("ok") else "failed", marks)
                 return
+            from . import ripple_tools
+            shared = ripple_tools.enabled() or ripple_room.configured() or bool(ripple_room.board())
+            room = ripple_tools.drop_to_room_command(text) if shared else None
+            if room:
+                # "drop that to the room": the shared board, in code; never the private desk.
+                self.save(did, route="room:" + room["action"], marks=marks)
+                say, ok = self.room_command(call.sid, room)
+                self.finish(call, did, say, "completed" if ok else "failed", marks)
+                return
+            bridge = passthru_bridge_command(text, call.sid)
+            if bridge:
+                self.save(did, route="passthru:bridge", marks=marks)
+                self.finish(call, did, bridge, "failed" if bridge == BRIDGE_UNAVAILABLE else "completed", marks)
+                return
             from .attached_voice import target_for
             if target_for(self.store, call.sid):
+                if is_room_safe:
+                    self.save(did, route="room_safe:blocked", marks=marks)
+                    self.finish(call, did, ROOM_SAFE_BLOCKED, "failed", marks)
+                    return
                 # An attached Dash call is routed in code, not by an LLM instruction the
                 # delegate may skip by answering itself (seen in live qualification).
                 self.save(did, route="attached", marks=marks)
                 self.attached(call, did, text, marks)
                 return
-            from . import ripple_tools
             desk = ripple_tools.spoken_command(text) if ripple_tools.enabled() else None
             if desk:
+                if is_room_safe:
+                    self.save(did, route="room_safe:blocked", marks=marks)
+                    self.finish(call, did, ROOM_SAFE_BLOCKED, "failed", marks)
+                    return
                 # "put PR 26 on Ripple": run in code, speak Ripple's one-sentence answer.
                 self.save(did, route="ripple:" + desk["verb"], marks=marks)
                 result = ripple_tools.command(desk)
@@ -473,6 +613,10 @@ class Delegator:
                 self.finish(call, did, answer, "completed", marks)
                 return
             if rs.wants_status(text):
+                if is_room_safe:
+                    self.save(did, route="room_safe:blocked", marks=marks)
+                    self.finish(call, did, ROOM_SAFE_BLOCKED, "failed", marks)
+                    return
                 with self.store.connect() as db:
                     owner = db.execute("SELECT device FROM sessions WHERE id=?", (call.sid,)).fetchone()
                 result = rs.status(self.store.path, device=owner["device"])

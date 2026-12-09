@@ -31,6 +31,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from . import ripple_room
+
 LOG = logging.getLogger("z0live.ripple")
 
 VERBS = ("focus_card", "open_diff", "open_pr", "switch_board", "zoom", "pin_artifact",
@@ -73,6 +75,25 @@ TOOLS = [
         },
     },
 ]
+TOOLS.append({
+    "type": "function",
+    "name": "drop_to_room",
+    "description": (
+        "Drop a ghost card on the SHARED meeting room board, where other participants can see it. Use only when "
+        "the user asks to drop, share, post or send something to the room. Never include private memory or messages."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "description": "Short card title"},
+            "body": {"type": "string", "description": "Card text"},
+            "kind": {"type": "string", "enum": list(ripple_room.KINDS)},
+            "url": {"type": "string", "description": "Optional https link"},
+        },
+        "required": ["title"],
+        "additionalProperties": False,
+    },
+})
 NAMES = tuple(t["name"] for t in TOOLS)
 
 
@@ -256,9 +277,15 @@ def command(cmd: dict, **kw) -> dict:
 
 
 def execute(name: str, args: dict, **kw) -> dict:
-    """POST /v1/tools/control_ripple | show_on_ripple. Strict args, like the other broker tools."""
+    """POST /v1/tools/control_ripple | show_on_ripple | drop_to_room. Strict args, like the other broker tools."""
     if not isinstance(args, dict):
         raise ValueError("arguments must be object")
+    if name == "drop_to_room":
+        if set(args) - {"title", "body", "kind", "url"} or not isinstance(args.get("title"), str) or not args["title"].strip():
+            raise ValueError("drop_to_room requires title (and optional body, kind, url)")
+        if any(not isinstance(v, str) for v in args.values()):
+            raise ValueError("drop_to_room arguments are strings")
+        return drop_card(**args)
     if name == "control_ripple":
         allowed = {"verb", "target", "level", "board", "url", "title"}
         if set(args) - allowed:
@@ -275,6 +302,50 @@ def execute(name: str, args: dict, **kw) -> dict:
             raise ValueError("show_on_ripple requires what (and optional title)")
         return command(from_show(args["what"], args.get("title")), **kw)
     raise LookupError("not a ripple tool")
+
+
+# -- shared meeting room --------------------------------------------------------------
+# A different board from the private desk above: it never uses RIPPLE_URL or its token.
+
+def drop_card(title: str, body: str = "", kind: str = "note", url: str | None = None) -> dict:
+    try:
+        card = ripple_room.drop_ghost(title, body=body, kind=kind, url=url)
+    except ripple_room.RoomError as e:
+        return {"ok": False, "say": str(e)}
+    return {"ok": True, "say": f"Dropped a ghost card to the {card['board']} room.",
+            "id": card["id"], "board": card["board"]}
+
+
+_PRONOUN = r"(?:that|this|it)(?:\s+(?:one|answer|reply|idea|summary))?"
+# "the room", "our shared room", "the physics room" (a board name), never "the living room" style talk
+_ROOM = r"(?:(?:the|our)\s+(?:shared\s+|meeting\s+|team\s+)?room|(?:the|our)\s+(?!(?:living|dining|bed|bath|chat|show|guest)\b)[\w-]+\s+room|shared\s+room)"
+_SEND = r"(?:drop|share|post|send)"
+DROP_COLON = re.compile(rf"^{_SEND}\s+(?:(?:this|a\s+note)\s+)?(?:to|in|into|on)\s+{_ROOM}\s*[:,\-–—]\s*(?P<note>.+)$", re.I)
+DROP_TO = re.compile(rf"^{_SEND}\s+(?P<note>.+?)\s+(?:to|in|into|on|with)\s+{_ROOM}$", re.I)
+LEAVE_ROOM = re.compile(r"^(?:leave|disconnect from|exit|drop out of)\s+(?:the\s+|our\s+)?shared\s+room$", re.I)
+ROOM_STATUS = re.compile(
+    r"^(?:(?:what(?:'s| is) the )?shared room status|(?:are|am) (?:we|i|you) (?:still )?in (?:the|a) shared room)$", re.I)
+JOIN_ROOM = re.compile(r"^(?:join|connect to)\s+(?:the\s+|our\s+|a\s+)?shared\s+room(?:\s+(?:at\s+)?(?P<url>https?://\S+))?$", re.I)
+
+
+def drop_to_room_command(text: str) -> dict | None:
+    """One utterance -> a shared-room action, or None. Code only: no model decides what gets posted."""
+    if not isinstance(text, str) or not text.strip() or len(text) > 2000:
+        return None
+    t = _clean(text)
+    if LEAVE_ROOM.match(t):
+        return {"action": "leave"}
+    if ROOM_STATUS.match(t):
+        return {"action": "status"}
+    if m := JOIN_ROOM.match(t):
+        return {"action": "join", "url": m.group("url") or ""}
+    m = DROP_COLON.match(t) or DROP_TO.match(t)
+    if not m:
+        return None
+    note = m.group("note").strip(" ,:")
+    if re.fullmatch(_PRONOUN, note, re.I):
+        note = ""
+    return {"action": "drop", "inline": note}
 
 
 # -- live call state -> Ripple ------------------------------------------------------------

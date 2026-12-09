@@ -3122,7 +3122,8 @@ class Call:
             return
         # passthru=True marks a delegation made while z0 sat in a meeting (this leg still hears the phone alone).
         self.trace("delegation.start", did=did, request=(request or "")[:4000],
-                   **({"passthru": True} if self.passthru and self.passthru.active else {}))
+                   **({"passthru": True, "room_safe": self.passthru.room_safe}
+                      if self.passthru and self.passthru.active else {}))
         self.ledger_open(did, request)
         if asks_for_commits(request):
             self.__dict__.setdefault("commit_dids", set()).add(did)
