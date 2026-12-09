@@ -21,6 +21,7 @@ import uuid
 
 from . import bidi_protocol as bp
 from . import openai_login
+from . import ripple_tools
 
 LOG = logging.getLogger("z0live.live")
 PERSONA_VERSION = "z0live.bidi.v3"
@@ -153,8 +154,21 @@ def session_context_block(context: object) -> str:
     return "\n".join(lines)
 
 
-def persona(tools: list[dict], context: str = "") -> str:
-    """One-assistant persona for gpt-live-1-codex, written for spoken use."""
+RIPPLE_LINE = (
+    "The Ripple desk (the user's big-screen review canvas) is live. \"Show this on Ripple\", \"open PR 42 on Ripple\", "
+    "\"focus the <card>\", \"zoom out\", \"switch to the <board> board\", \"what needs me\" and \"dismiss that\" "
+    "are delegations: pass the words through unchanged and the desk updates in under a second. "
+    "Say it is on the desk only after the result confirms it.\n"
+)
+
+
+def persona(tools: list[dict], context: str = "", ripple: bool | None = None) -> str:
+    """One-assistant persona for gpt-live-1-codex, written for spoken use.
+
+    ripple: advertise the Ripple desk (bidi has no function tools; desk commands ride
+    delegation through ripple_tools.spoken_command). Defaults to ripple_tools.enabled().
+    """
+    ripple_text = RIPPLE_LINE if (ripple_tools.enabled() if ripple is None else ripple) else ""
     phone = [
         f"{t['name']}: {str(t.get('description', ''))[:140]}"
         for t in tools
@@ -208,7 +222,7 @@ def persona(tools: list[dict], context: str = "") -> str:
 Ring diagnostics during a call: delegate "start ring recording", "record baseline", "double", "doing triples", "nothing", "walking now", "still now", "that was a miss", "undo", "stop recording", or "recording status" exactly. Labels apply from speech until the next label, not per repetition. Confirm in 1–3 words only after results.
 Through delegation you can: work on the user's computer (repositories, code, files, terminal, tests, web search, notes, memory, what his agents are doing and have done), and run these phone actions on his phone:
 {phone_text}
-Anything else is not wired up yet; say exactly that. Never invent a privacy or safety reason for a missing ability. Sending messages or placing calls only opens a composer for the user to confirm.
+{ripple_text}Anything else is not wired up yet; say exactly that. Never invent a privacy or safety reason for a missing ability. Sending messages or placing calls only opens a composer for the user to confirm.
 </capabilities>"""
 
 
