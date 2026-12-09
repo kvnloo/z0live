@@ -197,6 +197,10 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/v1/stream":
                     return self.stream(device, after)
                 result = store.inbox(device, after)
+            elif method == "GET" and path == "/v1/sparks/recent":
+                result = store.sparks.recent(device, query)
+            elif method == "POST" and path == "/v1/sparks/interact":
+                result = store.sparks.interact(device, body)
             elif path.startswith("/v1/surface/"):
                 # Cross-surface attention sync (surface_sync.py, docs/SURFACE-SYNC.md).
                 surfaces = store.surfaces

@@ -373,3 +373,7 @@ retain Garden Room's mic/audio gesture and turn-continuation handling. Allowlist
 in `data/z0live/service.env` as `Z0LIVE_CORS_ORIGINS=https://<your-host>:8790` before testing.
 Do not embed a permanent token in public JS; obtain it via pairing and keep it in an authenticated client
 store. This is a separate adapter, not a change to the portable v0 WebSocket/VoicePlan protocol in PRs #6/#7.
+
+## Sparks recent-content feed
+
+`GET /v1/sparks/recent` and `POST /v1/sparks/interact` feed Elements' spark burst from Zer0 producers. See [SPARKS.md](SPARKS.md).
