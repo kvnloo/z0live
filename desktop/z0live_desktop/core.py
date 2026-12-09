@@ -381,6 +381,8 @@ class Store:
         self.ring_recordings = RingRecordings(self)
         from .displays import Displays
         self.displays = Displays()
+        from .surface_sync import SurfaceSync, push_to_calls
+        self.surfaces = SurfaceSync(on_change=lambda event: push_to_calls(self, event))
         self.export_events()
 
     @property
@@ -569,8 +571,11 @@ class Store:
                 "instructions_version": PERSONA_VERSION,
             }
         else:
-            result = {"transport": "realtime", **(mint(context, tools, display_tools) if display_tools
-                                                  else mint(context, tools))}
+            focus = self.surfaces.current()
+            # Follow Me: the realtime model sees what is on screen now as app context.
+            minted = {**context, "surface_focus": focus} if focus else context
+            result = {"transport": "realtime", **(mint(minted, tools, display_tools) if display_tools
+                                                  else mint(minted, tools))}
         sid = uuid.uuid4().hex
         now = time.time()
         with self.connect() as db:
