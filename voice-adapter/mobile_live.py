@@ -352,6 +352,8 @@ PROGRESS = "Still on that in Hermes, {seconds} seconds so far."
 PROGRESS_MANY = "Still on {count} requests in Hermes, the oldest {seconds} seconds so far."
 CAP = ("No answer on that after {seconds} seconds. It keeps running in Hermes; if it finishes while we're still on, "
        "you'll hear it here, and it lands {where} and on the TV.")
+CAP_MANY = ("No answer on {count} requests after {seconds} seconds. They keep running in Hermes; if they finish while "
+            "we're still on, you'll hear them here.")
 WHERE = {"chat": "in your chat", "background": "in Hermes as a background result", "host": "in Hermes",
          "topic": "in its project chat in Hermes"}
 # Task K (11-27 15:14 call): the owner said three times that after a kickoff the voice need not say anything. A request
@@ -362,6 +364,7 @@ UNPROVEN_SECONDS = request_ledger.NOT_STARTED_SECONDS
 UNPROVEN = "I still have no proof that one started, so treat it as not started."
 STATUS = re.compile(r"Still working on that in Hermes|Still on that in Hermes, \d+ seconds so far"
                     r"|Still on \d+ requests in Hermes, the oldest \d+ seconds so far|No answer on that after \d+ seconds"
+                    r"|No answer on \d+ requests after \d+ seconds"
                     r"|I still have no proof that one started")
 ACTION_WORDS = re.compile(r"\b(start|kick\s*(?:it\s*)?off|run|set\s*up|approve|reject|eject|install|fix|deploy|launch|"
                           r"restart|begin|build|schedule|spin\s*up|encrypt|ask\s+(?:him|her|them))\b", re.I)
@@ -468,7 +471,7 @@ def status_line(text: str, part: bool = False) -> bool:
         return bool(STATUS.search(text))
     frag = re.sub(r"\d+", "N", " ".join(text.split()))
     lines = ([RECEIPT, PROGRESS.format(seconds="N"), PROGRESS_MANY.format(count="N", seconds="N")]
-             + [CAP.format(seconds="N", where=w) for w in WHERE.values()])
+             + [CAP.format(seconds="N", where=w) for w in WHERE.values()] + [CAP_MANY.format(count="N", seconds="N")])
     return bool(frag) and any(frag in line for line in lines)
 # The background a Hermes run gets when it does not run in the call's own chat (Tek's Hermes, the oneshot path).
 CALL_CONTEXT = ("This request comes from a live voice call; answer in a few short spoken sentences. Below is the call's "
@@ -5001,13 +5004,23 @@ class Call:
         if not await self.until(job, began + CAP_SECONDS):
             return
         while not job.done() and not self.closed:
-            if did in self.__dict__.get("first_said", {}) or did in self.__dict__.get("findings", {}):
+            if (did in self.__dict__.get("first_said", {}) or did in self.__dict__.get("findings", {})
+                    or "cap" in self.status_covered.get(did, ())):
                 return
             now = time.monotonic()
             if not self.floor_busy() and self.status_gap_open(now, acks=False):
                 elapsed = round(now - began)
                 path = self.hermes_path.get(did)
-                if "running" in (self.host_slots.state(did), self.chat_slots.state(did)) and path in WHERE:
+                # One line covers every request still running: N asks past the cap said it N times, a gap apart.
+                others = [d for d in self.status_running if d != did and "cap" not in self.status_covered.get(d, ())
+                          and d not in self.__dict__.get("first_said", {})
+                          and "running" in (self.host_slots.state(d), self.chat_slots.state(d))]
+                if others and "running" in (self.host_slots.state(did), self.chat_slots.state(did)):
+                    text = CAP_MANY.format(count=len(others) + 1, seconds=elapsed)
+                    for d in others:
+                        self.status_covered.setdefault(d, set()).add("cap")
+                        self.__dict__.setdefault("capped_dids", set()).add(d)
+                elif "running" in (self.host_slots.state(did), self.chat_slots.state(did)) and path in WHERE:
                     text = CAP.format(seconds=elapsed, where=WHERE[path])
                 else:
                     text = f"No answer on that after {elapsed} seconds. It may still be waiting to start."
