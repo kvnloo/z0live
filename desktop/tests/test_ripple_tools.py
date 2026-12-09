@@ -285,3 +285,31 @@ class BrokerTests(Env):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BidiPersonaRippleTests(unittest.TestCase):
+    """Bidi calls have no function tools: the persona itself must say the desk is reachable."""
+
+    def test_persona_advertises_ripple_only_when_enabled(self):
+        from z0live_desktop import live
+
+        on = live.persona([], ripple=True)
+        off = live.persona([], ripple=False)
+        self.assertIn("Ripple desk", on)
+        self.assertIn("open PR 42 on Ripple", on)
+        self.assertNotIn("Ripple", off)
+        self.assertLess(on.index("Ripple desk"), on.index("Anything else is not wired up yet"))
+
+    def test_persona_default_follows_env(self):
+        from z0live_desktop import live
+
+        with patch.dict(os.environ, {"Z0LIVE_RIPPLE": "on"}, clear=False):
+            self.assertIn("Ripple desk", live.persona([]))
+        with patch.dict(os.environ, {"Z0LIVE_RIPPLE": "off", "RIPPLE_URL": ""}, clear=False):
+            self.assertNotIn("Ripple desk", live.persona([]))
+
+    def test_advertised_phrases_hit_the_fast_path(self):
+        for said in ("show this on Ripple", "open PR 42 on Ripple", "zoom out on ripple",
+                     "switch to the review board on ripple", "what needs me on ripple",
+                     "dismiss that on ripple"):
+            self.assertIsNotNone(rt.spoken_command(said), said)
