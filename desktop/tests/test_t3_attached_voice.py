@@ -297,6 +297,78 @@ class T3AttachedVoiceTests(StoreCase):
             delegator.handle(Call(), "did-t3", "What changed?")
         self.assertIn("Real T3 reply", json.dumps(Call.spoken))
 
+    def test_bidi_open_includes_attached_t3_context_and_driving_mode(self):
+        captured = {}
+
+        def fake_signaler(offer, instructions, voice_name, access, scoped, realtime):
+            captured["instructions"] = instructions
+            return "v=0 answer", "rtc_test_123"
+
+        def fake_run(cmd, **kwargs):
+            return FakeProc(stdout=show_payload(
+                title="Fix z0live inside Elements",
+                messages=[
+                    {"role": "user", "runId": "r1", "text": "get z0live working inside elements"},
+                    {"role": "assistant", "runId": "r2", "text": "wiring frameless bidi now"},
+                ],
+            ))
+
+        with patch.object(subprocess, "run", side_effect=fake_run):
+            res = self.store.new_session(
+                self.device,
+                {
+                    "client": "t3code",
+                    "transports": ["bidi", "realtime"],
+                    "tools": [],
+                    "context": {
+                        "app": "com.t3tools.t3code",
+                        "project": "elements",
+                        "thread_title": "Fix z0live inside Elements",
+                        "branch": "staging",
+                        "driving": True,
+                        "t3_target": {"thread_id": THREAD_ID, "environment_id": "env-local"},
+                    },
+                },
+            )
+        self.assertEqual(res["transport"], "bidi")
+        sid = res["session_id"]
+
+        class DummyWs:
+            def __iter__(self):
+                return iter(())
+            def send(self, msg):
+                pass
+            def close(self):
+                pass
+
+        with (
+            patch.object(self.store.live, "signaler", side_effect=fake_signaler),
+            patch.object(self.store.live, "access", return_value="tok"),
+            patch.object(self.store.live, "connector", return_value=DummyWs()),
+        ):
+            opened = self.store.live.open(self.device, {"session_id": sid, "sdp": "v=0 offer"})
+            self.store.live.close(sid)
+
+        self.assertEqual(opened["sdp"], "v=0 answer")
+        instr = captured["instructions"]
+        self.assertIn("Fix z0live inside Elements", instr)
+        self.assertIn("Driving mode is active", instr)
+        self.assertIn("wiring frameless bidi now", instr)
+
+
+class SidebandDependencyTests(unittest.TestCase):
+    def test_release_lock_pins_the_sideband_client(self):
+        # live.websocket_connect imports websockets lazily, so a lock without it ships a core whose
+        # bidi sideband fails every call (ModuleNotFoundError): no delegation, phone tools or results.
+        import inspect
+
+        from z0live_desktop import live
+
+        self.assertIn("from websockets.", inspect.getsource(live.websocket_connect))
+        lock = Path(__file__).resolve().parents[2] / "voice-adapter" / "requirements.lock"
+        pins = {line.split("==")[0].strip().lower() for line in lock.read_text().splitlines() if "==" in line}
+        self.assertIn("websockets", pins)
+
 
 if __name__ == "__main__":
     unittest.main()
