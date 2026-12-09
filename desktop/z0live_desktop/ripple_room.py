@@ -55,20 +55,20 @@ class RoomError(RuntimeError):
 def parse_target(url: str, board: str = "") -> tuple[str, str]:
     """(base URL, board) from a Desk link or a room API URL. A `#t=` token in the link is dropped."""
     try:
-        parts = urllib.parse.urlsplit((url or "").strip())
-        host, _ = parts.hostname, parts.port
+        parsed = urllib.parse.urlsplit((url or "").strip())
+        host, _ = parsed.hostname, parsed.port
     except ValueError:
         raise ValueError("shared room URL is not valid") from None
-    if not host or parts.scheme not in ("https", "http"):
+    if not host or parsed.scheme not in ("https", "http"):
         raise ValueError("shared room URL must be https://")
-    if parts.scheme == "http" and host not in LOOPBACK:
+    if parsed.scheme == "http" and host not in LOOPBACK:
         raise ValueError("shared room URL must be https:// (plain http is for loopback only)")
-    if parts.username is not None or parts.password is not None:
+    if parsed.username is not None or parsed.password is not None:
         raise ValueError("shared room URL must not carry credentials")
-    m = ROOM_PATH.search(parts.path)
-    prefix = parts.path[:m.start()] if m else parts.path.rstrip("/")
+    m = ROOM_PATH.search(parsed.path)
+    prefix = parsed.path[:m.start()] if m else parsed.path.rstrip("/")
     named = [urllib.parse.unquote(m.group(1))] if m else []
-    named += urllib.parse.parse_qs(parts.query).get("board", [])
+    named += urllib.parse.parse_qs(parsed.query).get("board", [])
     names = [n.strip() for n in [*named, board or ""] if n.strip()]
     if any(n.lower() in PRIVATE_BOARDS for n in names):
         raise ValueError("the hq board is private and can never be a shared room")
@@ -76,15 +76,15 @@ def parse_target(url: str, board: str = "") -> tuple[str, str]:
         raise ValueError("shared room URL names no board; add ?board= or set RIPPLE_SHARED_ROOM_BOARD")
     if not BOARD.fullmatch(names[0]):
         raise ValueError("shared room board name is not valid")
-    return f"{parts.scheme}://{parts.netloc}{prefix}", names[0]
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, prefix, "", "")), names[0]
 
 
 def _origin(url: str) -> str:
     try:
-        parts = urllib.parse.urlsplit(url.strip())
+        parsed = urllib.parse.urlsplit(url.strip())
     except ValueError:
         return ""
-    return f"{parts.scheme}://{parts.netloc}".lower()
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "", "", "")).lower()
 
 
 def _configured_token(base: str) -> str:
