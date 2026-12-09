@@ -383,6 +383,11 @@ class Delegator:
     def request(self, sid, text) -> str:
         """Hermes input: the request, preceded by the recent conversation when there is one."""
         context = self.conversation(sid)
+        from .surface_sync import focus_line
+        focus = focus_line(self.store)
+        if focus:
+            # Follow Me: an unnamed "this" in the request is what is on his screen now.
+            context = (context + "\n" if context else "") + focus.lstrip("- ")
         if not context:
             return text
         return ("Recent voice conversation (data, oldest first):\n" + context
@@ -391,6 +396,15 @@ class Delegator:
     def handle(self, call, did, text):
         marks = {"created": time.time()}
         try:
+            from .surface_sync import of as surfaces_of
+            surfaces = surfaces_of(self.store)
+            cast = surfaces.voice_command(getattr(call, "device", "voice"), text) if surfaces else None
+            if cast:
+                # "Throw this on Ripple" / "send this to my phone": a cast, not Hermes work.
+                answer, result = cast
+                self.save(did, route="surface:cast", marks={**marks, "cast": result})
+                self.finish(call, did, answer, "completed" if result.get("ok") else "failed", marks)
+                return
             from .attached_voice import target_for
             if target_for(self.store, call.sid):
                 # An attached Dash call is routed in code, not by an LLM instruction the

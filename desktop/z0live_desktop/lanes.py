@@ -148,6 +148,28 @@ def validate(cfg) -> list[str]:
 
 # vLLM Semantic Router (k3s NodePort on the desktop host since 11-15); free models only, public-class turns only.
 SR_BASE = os.environ.get("Z0LIVE_SR_URL", "").strip().rstrip("/")
+# Turbo: the app's lane switch (session context `lane_mode: "turbo"`) races the router lane beside this call's small
+# lanes, the broker's counterpart of the spoken "turbo" in voice-adapter/tiers.py. Same knobs as there: the model
+# (the bare vllm-sr/turbo alias cascades onto slow reasoning backends, so Groq gpt-oss is pinned), the off switch and
+# the lapse time. The privacy filter above still applies: only public-class turns reach the router.
+TURBO_LANE = {"provider": "free", "model": os.environ.get("Z0LIVE_SR_FAST_MODEL", "vllm-sr/b/groq-gpt-oss-20b"),
+              "route": "vllm-sr", "billing": "free", "tier": "small"}
+TURBO_TTL = float(os.environ.get("Z0LIVE_TURBO_TTL_S", "1800"))
+
+
+def turbo_available() -> bool:
+    return bool(SR_BASE) and os.environ.get("Z0LIVE_SR_FAST", "auto") != "off"
+
+
+def turbo(cfg) -> dict:
+    """`cfg` with the router lane added to the small tier (revision + "+turbo"); `cfg` itself when it already
+    races a router lane there or no router is configured. Never mutates `cfg`."""
+    if not turbo_available() or any(b["route"] == "vllm-sr" for b in tier(cfg, "small")):
+        return cfg
+    out = copy.deepcopy(cfg)
+    out["revision"] += "+turbo"
+    out["lanes"]["smol"]["models"].append(dict(TURBO_LANE))
+    return out
 
 
 # ------------------------------------------------------------------ privacy (owner decision 3, 11-05)

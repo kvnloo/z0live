@@ -193,6 +193,26 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/v1/stream":
                     return self.stream(device, after)
                 result = store.inbox(device, after)
+            elif path.startswith("/v1/surface/"):
+                # Cross-surface attention sync (surface_sync.py, docs/SURFACE-SYNC.md).
+                surfaces = store.surfaces
+                surface = query.get("surface", [None])[0]
+                if method == "GET" and path == "/v1/surface/focus":
+                    after = query.get("after", [None])[0]
+                    result = surfaces.long_poll(
+                        surface, None if after is None else int(after),
+                        float(query.get("wait", ["0"])[0]))
+                elif method == "POST" and path == "/v1/surface/focus":
+                    result = surfaces.set_focus(device, body)
+                elif method == "POST" and path == "/v1/surface/cast":
+                    result = surfaces.cast(device, body)
+                elif method == "GET" and path == "/v1/surface/stream":
+                    after = query.get("after", [self.headers.get("Last-Event-ID") or None])[0]
+                    if surface is not None:
+                        surfaces.snapshot(surface)  # 400 on an unknown surface before streaming
+                    return self.surface_stream(surface, None if after is None else int(after))
+                else:
+                    return self.reply(404, {"error": "unknown endpoint"})
             elif path.startswith("/v1/displays/"):
                 parts = path.split("/")[3:]
                 displays = store.displays
@@ -286,6 +306,60 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.sse_lock:
                 self.server.sse_clients -= 1
 
+
+    def surface_stream(self, surface, after):
+        """SSE of attention changes: a `focus` snapshot first (unless resuming with Last-Event-ID),
+        then one `focus` or `cast` frame per change, woken by a condition (not polled) so a cast
+        lands on the other surface in milliseconds. `?surface=ripple` keeps only events whose
+        target is that surface."""
+        with self.server.sse_lock:
+            if self.server.sse_clients >= 16:
+                return self.reply(429, {"error": "too many SSE streams"})
+            self.server.sse_clients += 1
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            origin = self.headers.get("Origin")
+            if origin and origin in self.server.origins:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+            self.end_headers()
+            surfaces = self.server.store.surfaces
+            snapshot = surfaces.snapshot(surface)
+            if after is None or after > snapshot["version"]:
+                after = snapshot["version"]
+                self.wfile.write(f"id: {after}\nevent: focus\ndata: {dumps(snapshot)}\n\n".encode())
+            self.wfile.write(b": z0live surface connected\n\n")
+            self.wfile.flush()
+            last = time.monotonic()
+            while not self.server.stop.is_set():
+                events, version, gap = surfaces.wait(after, 1.0, surface)
+                if gap:
+                    snapshot = surfaces.snapshot(surface)
+                    self.wfile.write(f"id: {version}\nevent: focus\ndata: {dumps(snapshot)}\n\n".encode())
+                    after = version
+                for event in events:
+                    self.wfile.write(f"id: {event['id']}\nevent: {event['kind']}\ndata: {dumps(event)}\n\n".encode())
+                    after = event["id"]
+                if surface is not None and version > after and not events:
+                    after = version  # filtered-out events still advance the cursor
+                if events or gap:
+                    self.wfile.flush()
+                if time.monotonic() - last > 10:
+                    self.wfile.write(b": heartbeat\n\n")
+                    self.wfile.flush()
+                    last = time.monotonic()
+                    if not self.server.store.authenticate(self.headers.get("Authorization", "")[7:]):
+                        break
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+        finally:
+            self.close_connection = True
+            with self.server.sse_lock:
+                self.server.sse_clients -= 1
 
     def display_stream(self, device, name):
         """SSE inbox for one display: `event: command` frames of {id, action, args}."""
