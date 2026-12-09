@@ -77,6 +77,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.handle_api("POST")
 
+    def read_json(self):
+        if self.headers.get("Transfer-Encoding"):
+            raise ValueError("chunked requests unsupported")
+        length = int(self.headers.get("Content-Length", "0"))
+        if not 1 <= length <= 1_000_000:
+            raise ValueError("body length must be 1..1000000 bytes")
+        if self.headers.get_content_type() != "application/json":
+            raise ValueError("Content-Type must be application/json")
+        return json.loads(self.rfile.read(length))
+
     def handle_api(self, method):
         parsed = urlsplit(self.path)
         path = parsed.path
@@ -84,6 +94,9 @@ class Handler(BaseHTTPRequestHandler):
             origin = self.headers.get("Origin")
             if origin and origin not in self.server.origins:
                 return self.reply(403, {"error": "origin not allowed"})
+            if method == "POST" and path == "/v1/approvals/enroll":
+                # Zero-typing enrolment: the one-time code minted on the desktop is the credential.
+                return self.approvals(lambda a: a.enroll(self.read_json()))
             authorization = self.headers.get("Authorization", "")
             device = self.server.store.authenticate(
                 authorization[7:] if authorization.startswith("Bearer ") else ""
@@ -94,16 +107,7 @@ class Handler(BaseHTTPRequestHandler):
                 from .identity_voice import voice_route
                 if not voice_route(method, path):
                     return self.reply(403, {"error": "voice scope does not authorize this route"})
-            body = None
-            if method == "POST":
-                if self.headers.get("Transfer-Encoding"):
-                    raise ValueError("chunked requests unsupported")
-                length = int(self.headers.get("Content-Length", "0"))
-                if not 1 <= length <= 1_000_000:
-                    raise ValueError("body length must be 1..1000000 bytes")
-                if self.headers.get_content_type() != "application/json":
-                    raise ValueError("Content-Type must be application/json")
-                body = json.loads(self.rfile.read(length))
+            body = self.read_json() if method == "POST" else None
             query = parse_qs(parsed.query)
             store = self.server.store
             if method == "GET" and path == "/v1/devices/self":
@@ -243,6 +247,18 @@ class Handler(BaseHTTPRequestHandler):
                 with store.connect() as db:
                     store.owned(db, body.get("session_id"), device)
                 result = ripple_tools.execute(path.rsplit("/", 1)[-1], body.get("arguments", {}))
+            elif path.startswith("/v1/approvals/"):
+                parts = path.split("/")[3:]
+                if parts == ["pending"] and method == "POST":
+                    return self.approvals(lambda a: a.create(device, body))
+                if parts == ["pending"] and method == "GET":
+                    return self.approvals(lambda a: a.pending(device))
+                if len(parts) == 1 and method == "GET":
+                    wait = float(query.get("wait", ["0"])[0])
+                    return self.approvals(lambda a: a.get(device, parts[0], wait))
+                if len(parts) == 2 and parts[1] == "decide" and method == "POST":
+                    return self.approvals(lambda a: a.decide(device, parts[0], body))
+                return self.reply(404, {"error": "unknown endpoint"})
             elif method == "POST" and path.startswith("/v1/tools/"):
                 result = store.tool(device, path.rsplit("/", 1)[-1], body)
             elif (
@@ -265,6 +281,15 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             LOG.exception("request failed")
             self.reply(500, {"error": "internal error; inspect desktop journal"})
+
+    def approvals(self, call):
+        from .biometric_approvals import ApprovalError
+
+        try:
+            result = call(self.server.store.approvals)
+        except ApprovalError as exc:
+            return self.reply(exc.status, {"error": str(exc)[:200]})
+        return self.reply(200, result)
 
     def stream(self, device, after):
         with self.server.sse_lock:
