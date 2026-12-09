@@ -34,6 +34,7 @@ class LaunchAgents:
 
 
 ACTIVE_WAIT = 30  # s the serving slot gets to answer /health before a roll gives up
+READY_WAIT = 60  # s a freshly started slot gets to report ready; cold startup is not the serving slot's /health
 
 
 def wait_for(condition, timeout, error):
@@ -94,7 +95,11 @@ def retire(slots, jobs, port):
     wait_for(lambda: jobs.pid(port) is None, 30, f"Slot {port} is still draining; rerun to finish")
 
 
-def roll(slots, jobs, release, proxy_port=9165):
+def roll(slots, jobs, release, proxy_port=9165, *, ready_wait=READY_WAIT, trace=None):
+    def note(event):
+        if trace:
+            trace(f"{time.time():.3f} {event}")
+
     with (slots.directory / "deploy.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         route = slots.read()
@@ -126,9 +131,11 @@ def roll(slots, jobs, release, proxy_port=9165):
             pin_release(slots, other, release)
             slots.write(Route(active, "staging"))
         if pid is None:
+            note(f"slot {other} start")
             jobs.start(other)
         # The Hermes launcher and login helper can take up to 5s + 40s.
-        wait_for(lambda: ready(jobs, other), 60, f"Slot {other} is not ready; route unchanged")
+        wait_for(lambda: ready(jobs, other), ready_wait, f"Slot {other} is not ready; route unchanged")
+        note(f"slot {other} ready; promoting")
         slots.write(Route(other, "draining"))
         print(f"New calls: slot {other}. Draining slot {active}.", flush=True)
         proxy_routes_to(proxy_port, other)
