@@ -4334,7 +4334,10 @@ class Call:
                     self.cards_seen.add(ln["id"])
                     self.card_ledger(did, ln)
                     if ln.get("state") != "done" or not (ln.get("card") or {}).get("summary"):
-                        self.card_skipped("failed", did, [ln], ask=ask.get("id"))
+                        # R35: the conductor records why a lane ended without a card (lane["err"]); keep it on the skip
+                        # and call a SIGINT-ended lane (exit 130) "cancelled", not a failure.
+                        self.card_skipped(lane_cards.ended_reason(ln), did, [ln], ask=ask.get("id"),
+                                          lane_state=ln.get("state"), err=str(ln.get("err") or "")[:120])
                     elif not did:
                         self.card_skipped("unmapped", None, [ln], ask=ask.get("id"))
                     elif self.background_owns(did, ask.get("text")):

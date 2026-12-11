@@ -127,18 +127,24 @@ def score_call(path):
     earlier_skipped = sum(nl(e) for e in ev if e.get("ev") == "lanes.card_skipped" and e.get("reason") == "earlier")
     earlier_spoken = sum(len(e.get("lanes") or []) for e in ev if e.get("ev") == "lanes.card_earlier_spoken")
     # reason=background_owns is the one-voice-per-ask rule (mobile_live.background_owns): the ask's delegation speaks the
-    # answer and the lane card is not read a second time. It is covered, not stale, only when that delegation's answer
-    # reached the voice (delegation.spoken, mobile_live.hermes_answer) at or before the skip. A bare delegation.done is
-    # not enough (it can be closed, dropped or silenced), so traces without delegation.spoken stay stale.
+    # answer and the lane card is not read a second time. mobile_live.background_owns is already true while the
+    # delegation is still "active" (background_asks), so a lane card finishing mid-flight is skipped seconds BEFORE
+    # delegation.spoken (R35: 12 of the 72 skips on the 4 scored calls came before their delegation.done). It is
+    # covered, not stale, when that did's answer reaches the voice (delegation.spoken, mobile_live.hermes_answer) at ANY
+    # point in the call and the delegation was not dropped, failed or refused. A bare delegation.done is not enough (it
+    # can be closed, dropped or silenced), so traces without delegation.spoken stay stale.
     spoken_at = {}
     for e in ev:
         if e.get("ev") == "delegation.spoken" and e.get("did") is not None:
             spoken_at.setdefault(e["did"], e.get("wall", 0))
     gone = {e.get("did") for e in ev if e.get("ev") in ("delegation.dropped_after_close", "delegation.failed", "delegation.refused")}
-    is_cover = lambda e: (e.get("reason") == "background_owns" and e.get("did") in spoken_at and e.get("did") not in gone
-                          and spoken_at[e["did"]] <= e.get("wall", 0))
+    is_cover = lambda e: (e.get("reason") == "background_owns" and e.get("did") in spoken_at and e.get("did") not in gone)
+    # reason=cancelled: the lane's process was interrupted (SIGINT, exit 130) so it never produced a card; nothing was
+    # left unspoken. Reported as cards_cancelled, outside the stale share. Every other lane that ended without a card
+    # is reason=failed and stays stale.
+    cancelled = sum(nl(e) for e in ev if e.get("ev") == "lanes.card_skipped" and e.get("reason") == "cancelled")
     covered = sum(nl(e) for e in ev if e.get("ev") == "lanes.card_skipped" and is_cover(e))
-    stale = sum(nl(e) for e in ev if e.get("ev") == "lanes.card_skipped" and e.get("reason") != "earlier" and not is_cover(e)) + max(0, earlier_skipped - earlier_spoken)
+    stale = sum(nl(e) for e in ev if e.get("ev") == "lanes.card_skipped" and e.get("reason") not in ("earlier", "cancelled") and not is_cover(e)) + max(0, earlier_skipped - earlier_spoken)
     spoken_cards = count("lanes.card_spoken") + min(earlier_skipped, earlier_spoken)
     status = count("delegation.receipt") + count("delegation.progress") + count("delegation.cap") + count("delegation.status_deferred")
     dropped = count("floor.delegation_dropped") + count("delegation.refused") + count("delegation.failed")
@@ -171,7 +177,7 @@ def score_call(path):
         "ttfw_s": ttfw, "turns_no_audio": silent, "ttfw_carryover": carry, "ttfw_own_s": ttfw_own,
         "deleg": len(starts), "deleg_answer_s": dsecs, "deleg_unanswered": len(unanswered),
         "lane_tiers": len(tiers), "lane_skip": skip, "lane_review_agree": agree, "lane_died": died,
-        "cards_spoken": spoken_cards, "cards_covered": covered, "cards_stale": stale,
+        "cards_spoken": spoken_cards, "cards_covered": covered, "cards_cancelled": cancelled, "cards_stale": stale,
         "status_lines": status, "status_per_min": round(status / mins, 2),
         "dropped": dropped, "claims": claims, "unproven_claims": unproven,
         "repeats": repeats, "complaints": complaints, "react_repeat": flag("repeat"),
@@ -199,7 +205,7 @@ def aggregate(calls):
         "lane_review_agree": n("lane_review_agree"),
         "lane_died_pct": round(100 * n("lane_died") / (n("lane_tiers") or 1), 1),
         "cards_stale_pct": round(100 * n("cards_stale") / ((n("cards_stale") + n("cards_spoken") + n("cards_covered")) or 1), 1),
-        "cards_covered": n("cards_covered"),
+        "cards_covered": n("cards_covered"), "cards_cancelled": n("cards_cancelled"),
         "status_lines_per_min": round(n("status_lines") / mins, 2),
         "dropped_per_10_deleg": round(10 * n("dropped") / (n("deleg") or 1), 1),
         "unproven_claims_per_10_claims": round(10 * n("unproven_claims") / (n("claims") or 1), 1),
