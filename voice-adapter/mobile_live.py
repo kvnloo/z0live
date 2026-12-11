@@ -4008,11 +4008,18 @@ class Call:
                 and await self.read_lanes(did, request, lanes, cfg, context, chosen.sha, began)):
             return
 
+        gate_held = False  # the proof gate (not a live-status topic or action claim) left nothing to say
+
         def current():
             return (not self.closed and getattr(self, "latest_did", did) == did
                     and did not in self.__dict__.get("hermes_done", ()))
 
         async def one(name, extra=""):
+            if name == "fast" and prior_ask.deferred(request, slow):
+                # "Thought I asked you that earlier today": the tools-free fast lane has no history and would deny the
+                # earlier ask (111420 t=1331), so it sits out and the context-bearing tiers speak first (tier_rescue).
+                self.trace("lanes.fast_deferred", did=did, reason="prior_ask")
+                return name, ""
             text, model, first_s, errors = await lanes.race(self.manager.http, name, cfg[name], context + extra, request)
             self.trace("lanes.tier", did=did, tier=name, model=model, first_s=first_s, text=text[:500], errors=errors,
                        release_sha=chosen.sha, s=round(time.monotonic() - began, 3))
@@ -4021,14 +4028,8 @@ class Call:
         slow = [name for name in lanes.DEADLINE if name != "fast" and cfg.get(name)]
         if slow:
             self.recall_start(did, request)
-        # "Thought I asked you that earlier today": the tools-free fast lane has no history and would deny the earlier
-        # ask (111420 t=1331), so it sits out and the context-bearing tiers speak first (tier_rescue).
-        deferred = bool(slow) and prior_ask.is_prior_ask(request)
-        if deferred:
-            self.trace("lanes.fast_deferred", did=did, reason="prior_ask")
-        _, text = await one("fast") if cfg.get("fast") and not deferred else ("fast", "")
+        _, text = await one("fast") if cfg.get("fast") else ("fast", "")
         fast = None
-        gate_held = False  # the proof gate (not a live-status topic or action claim) left nothing to say
         if text and current():
             held = bool(live_status.topics(request) or self.claims_work(text) or tiers.HANDOFF.search(text))
             if not held:
@@ -4047,7 +4048,7 @@ class Call:
                 self.speak_for(did, text, lane=True)
                 self.trace("lanes.spoken", did=did, tier="fast", first=True, text=text)
 
-        if not fast and (gate_held or deferred) and current():
+        if not fast and (gate_held or prior_ask.deferred(request, slow)) and current():
             # Nothing was said for this ask: a slower tier speaks if its line is proven, else one honest line (200328 t=469).
             await Call.tier_rescue(self, did, request, slow, one, current, began, fallback=gate_held)
             return

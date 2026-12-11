@@ -172,18 +172,6 @@ class CallTraceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(rows[5]["correction"] and rows[5]["frustration"])
         self.assertFalse(rows[-1]["correction"] or rows[-1]["frustration"])
 
-    async def test_paraphrased_repeat_cue_counts_as_repeat_after_a_prior_turn(self):
-        # 111420 t=1379: "I swear I asked you ..." is the owner repeating an ask the Jaccard window cannot match.
-        call = await self.make_call()
-        for text in ("Change the worker cap to four", "I swear I asked you to change the worker cap and also restart",
-                     "Is the build green", "Did I ask you to restart it"):
-            self.user(call, text)
-        self.assertEqual([row["repeat"] for row in self.rows("user.reaction")], [False, True, False, False])
-        # The first turn of a call has nothing to repeat.
-        fresh = await self.make_call()
-        self.user(fresh, "I swear I asked you to change the worker cap")
-        self.assertFalse(self.rows("user.reaction")[-1]["repeat"])
-
     async def test_reaction_markers_in_tamil_and_mixed_turns(self):
         call = await self.make_call()
         cases = (
@@ -259,3 +247,15 @@ class CallTraceTests(unittest.IsolatedAsyncioTestCase):
         await live.AudioBridge(Frames(2000), call, "input").recv()
         await call.close("test")
         self.assertEqual(list(self.directory.iterdir()), [])
+
+    async def test_paraphrased_repeat_cue_counts_as_repeat_after_a_prior_turn(self):
+        # 111420 t=1379: "I swear I asked you ..." is the owner repeating an ask the Jaccard window cannot match.
+        call = await self.make_call()
+        for text in ("Change the worker cap to four", "I swear I asked you to change the worker cap and also restart",
+                     "Is the build green", "Did I ask you to restart it"):
+            self.user(call, text)
+        self.assertEqual([row["repeat"] for row in self.rows("user.reaction")], [False, True, False, False])
+        # The first turn of a call has nothing to repeat.
+        fresh = await self.make_call()
+        self.user(fresh, "I swear I asked you to change the worker cap")
+        self.assertFalse(self.rows("user.reaction")[-1]["repeat"])

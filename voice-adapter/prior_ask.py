@@ -28,5 +28,10 @@ def is_prior_ask(request) -> bool:
     return bool(PRIOR_ASK.search(_norm(request)))
 
 
+def deferred(request, slow) -> bool:
+    """The fast lane sits out: the ask points back at an earlier one and a slower tier exists to answer first."""
+    return bool(slow) and is_prior_ask(request)
+
+
 def is_repeat_cue(text) -> bool:
     return bool(REPEAT_CUE.search(_norm(text)))
