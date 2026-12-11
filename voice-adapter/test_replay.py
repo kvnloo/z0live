@@ -727,6 +727,13 @@ class LaneCardsOnTheCall(unittest.TestCase):
         self.assertEqual(spoken, [], r.cards)
         self.assertEqual([(kw["reason"], kw["lanes"]) for _, kw in skipped],
                          [("background_owns", ["a1-1"]), ("background_owns", ["a1-2"])])
+        # R34: d1's Hermes answer reached the voice (delegation.spoken) before either card was skipped, so the rubric
+        # can credit both cards to it; d2's answer is a different ask.
+        said = [(t, kw["did"]) for t, ev, kw in r.cards if ev == "delegation.spoken"]
+        self.assertIn("d1", [d for _, d in said], r.cards)
+        first = min(t for t, d in said if d == "d1")
+        self.assertTrue(all(t >= first for t, _ in skipped), (first, skipped))
+        self.assertEqual([kw.get("did") for _, kw in skipped], ["d1", "d1"], skipped)  # the rubric joins on this did
         earlier = [(t, kw) for t, ev, kw in r.cards if ev == "lanes.card_earlier_spoken"]
         self.assertEqual(earlier, [], r.cards)
         self.assertTrue(any(res["by"].startswith("lane:") for i in r.ledger_items for res in i["results"]),

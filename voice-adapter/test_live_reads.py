@@ -30,6 +30,28 @@ class LiveReads(unittest.IsolatedAsyncioTestCase):
         self.assertIn("2 voice answer lanes attached", choices["voice_inventory"].text)
         self.assertIn("counted separately", choices["voice_inventory"].text)
 
+    async def test_router_lane_is_not_asked_in_choice_mode(self):
+        """R34: a router lane never sees the options and its answer is always "not a reply key": do not call it."""
+        entries = [{"provider": "custom", "model": "router", "base_url": "http://router.invalid/v1"},
+                   {"provider": "provider", "model": "own"}]
+        choices = lane_replies.choices({"fast": entries}, {}, None, tv={"page": "cards"}, card="ready")
+        asked = []
+
+        async def ask(http, binding, system, user, timeout):
+            asked.append(binding["model"])
+            return {"text": "card_status", "first_s": 0.01}
+
+        with patch.object(tiers, "ask", side_effect=ask):
+            key, model, _, errors = await tiers.race(None, "fast", entries, "", "What is the card status?", choices=choices)
+            self.assertEqual((key, model, asked, errors), ("card_status", "own", ["own"], {}))
+            asked.clear()
+            text, model, _, _ = await tiers.race(None, "fast", entries, "", "What is 2 plus 2?")  # plain mode still asks it
+            self.assertEqual(sorted(asked), ["own", "router"])
+            asked.clear()  # every binding a router: nothing is asked, and the tier returns empty (no crash, no wait)
+            only = [entries[0]]
+            self.assertEqual(await tiers.race(None, "fast", only, "", "What is the card status?", choices=choices), ("", None, None, {}))
+            self.assertEqual(asked, [])
+
     async def test_game_posts_only_get_state_and_ignores_unrecognized_fields(self):
         async def unavailable(request):
             self.assertEqual(await request.json(), {"command": "get_state"})
