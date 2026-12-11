@@ -180,3 +180,4 @@ class CallWorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(side), want_side, (action, side))
             if action:
                 self.assertEqual(len(spoken), 1, spoken)
+                self.assertIn("You want the TV switched", spoken[0])  # the lane's own ACK, not the fixed fallback
