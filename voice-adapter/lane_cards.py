@@ -83,6 +83,16 @@ def read(path: Path) -> dict | None:
     return state if isinstance(state, dict) else None
 
 
+def ended_reason(lane: dict) -> str:
+    """Why a finished lane has no card to speak. The conductor (reap) marks every lane that ends without a card
+    "failed" with err "exit <rc>: <tail>" / "timed out"; rc 130 is SIGINT: the lane was interrupted, nothing broke.
+    A lane marked "done" without a summary stays "failed" (its answer is missing)."""
+    err = str(lane.get("err") or "")
+    if lane.get("state") == "failed" and (err == "exit 130" or err.startswith("exit 130:")):
+        return "cancelled"
+    return "failed"
+
+
 def lanes_of(state: dict, call: str):
     """(ask, lane) for every lane of this call's asks."""
     for ask in state.get("asks") or []:

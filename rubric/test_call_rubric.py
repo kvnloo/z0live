@@ -88,12 +88,27 @@ assert c["cards_covered"] == 1, c
 # ... never on a bare delegation.done, an unanswered ask, a later answer, another did, or a failed/dropped delegation.
 for evs in ([ev_at("delegation.start", 1, did="d1"), skipped(9, "d1", "background_owns")],
             [ev_at("delegation.done", 5, did="d1"), skipped(9, "d1", "background_owns")],
-            [spk(12), skipped(9, "d1", "background_owns")],
             [spk(5, "d2"), skipped(9, "d1", "background_owns")],
             [spk(5), ev_at("delegation.dropped_after_close", 6, did="d1"), skipped(9, "d1", "background_owns")],
             [spk(5), skipped(9, "d1", "background_owns"), ev_at("delegation.failed", 10, did="d1")]):
     c = score(evs)
     assert c["cards_covered"] == 0 and c["cards_stale"] == 1, (evs, c)
+# R35: mobile_live.background_owns is true while the delegation is still active, so the skip routinely comes BEFORE
+# the answer's delegation.spoken (12 of 72 live skips preceded delegation.done). Covered whenever the same did is
+# spoken later in the call; still stale if it is then dropped/failed/refused, or never spoken, or another did's answer.
+c = score([ev_at("delegation.start", 1, did="d1"), skipped(9, "d1", "background_owns"), spk(12)])
+assert c["cards_covered"] == 1 and c["cards_stale"] == 0, c
+for evs in ([skipped(9, "d1", "background_owns"), spk(12), ev_at("delegation.dropped_after_close", 13, did="d1")],
+            [skipped(9, "d1", "background_owns"), ev_at("delegation.done", 12, did="d1")],
+            [skipped(9, "d1", "background_owns"), spk(12, "d2")]):
+    c = score(evs)
+    assert c["cards_covered"] == 0 and c["cards_stale"] == 1, (evs, c)
+# R35: a lane interrupted by SIGINT (reason=cancelled) left no card unspoken: reported, outside the stale share.
+# reason=failed (any other exit, timeout, done-without-summary) stays stale even when the ask was spoken.
+c = score([spk(5), skipped(9, "d1", "cancelled", lanes=("a", "b")), skipped(10, "d1", "failed")])
+assert (c["cards_cancelled"], c["cards_stale"], c["cards_covered"]) == (2, 1, 0), c
+assert call_rubric.aggregate([score([skipped(9, "d1", "cancelled")])])["cards_stale_pct"] == 0.0
+assert call_rubric.aggregate([score([skipped(9, "d1", "cancelled"), skipped(10, "d1", "failed")])])["cards_stale_pct"] == 100.0
 # Only background_owns is covered: other reasons stay stale even when the ask was spoken.
 for reason in ("failed", "floor_busy", "unverified", "unmapped", "superseded", "already_said"):
     c = score([spk(5), skipped(9, "d1", reason)])

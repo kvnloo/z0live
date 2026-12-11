@@ -740,6 +740,60 @@ class LaneCardsOnTheCall(unittest.TestCase):
                         "every finished card is a result on its request's item")
 
 
+    def _run_conductor(self, rows):
+        import asyncio
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d) / "state.json"
+            state.write_text(json.dumps({"v": 1, "asks": []}))
+            r = replay.Replay([{"t": 0.5, "src": "provider", "rx": {"type": "session.started"}}] + rows, conductor=state)
+            asyncio.run(r.run())
+        return r
+
+    def test_r35_background_owns_skip_comes_before_the_slow_answers_delegation_spoken(self):
+        # R35: background_owns is true while the delegation is "active", so a lane card that finishes during a slow
+        # Hermes answer is skipped BEFORE delegation.spoken (live: 12 of 72). The rubric must still credit it.
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "rubric"))
+        import call_rubric
+        ask = {"id": "a1", "call": "{call}", "text": BOATS, "state": "running", "lanes": []}
+        sol = card_lane("a1-1", "sol 6.2", "9 boat sandboxes live, all idle.")
+        rows = (turn(5, 9, "user", BOATS, "u1") + delegation(8.8, "d1", "boat sandboxes")
+                + turn(9, 10, "assistant", "Let me check.", "a1") + hermes("d1", 60, "The boat sandboxes are on the TV.")
+                + conductor(20, {**ask, "lanes": [sol]}))
+        r = self._run_conductor(rows)
+        skipped = [(t, kw) for t, ev, kw in r.cards if ev == "lanes.card_skipped"]
+        said = [t for t, ev, kw in r.cards if ev == "delegation.spoken" and kw["did"] == "d1"]
+        self.assertEqual([(kw["reason"], kw["did"]) for _, kw in skipped], [("background_owns", "d1")], r.cards)
+        self.assertTrue(said and skipped[0][0] < said[0], (skipped, said))  # skip FIRST, answer later
+        # score the emitter's own events through the real rubric scorer
+        W = 1_800_000_000.0
+        rows = ([{"ev": "call.created", "profile": "fixture", "rev": "r", "t": 0, "wall": W},
+                 {"ev": "call.start", "t": 0.01, "wall": W + 0.01}]
+                + [{"ev": e, "t": t, "wall": W + t, **kw} for t, e, kw in r.cards])
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "2026-01-01" / "call.jsonl"
+            p.parent.mkdir()
+            p.write_text("\n".join(json.dumps(x) for x in rows) + "\n")
+            c = call_rubric.score_call(str(p))
+        self.assertEqual((c["cards_covered"], c["cards_stale"]), (1, 0), c)
+
+    def test_r35_a_lane_that_died_on_sigint_is_cancelled_not_failed(self):
+        ask = {"id": "a1", "call": "{call}", "text": BOATS, "state": "running", "lanes": []}
+        dead = {**card_lane("a1-1", "sol 6.2", ""), "state": "failed", "err": "exit 130", "card": {}}
+        broke = {**card_lane("a1-2", "haiku 5.5", ""), "state": "failed", "err": "exit 1: boom", "card": {}}
+        tmo = {**card_lane("a1-3", "haiku 5.5", ""), "state": "failed", "err": "timed out", "card": {}}
+        nosum = card_lane("a1-4", "haiku 5.5", "")
+        killed = {**card_lane("a1-5", "haiku 5.5", ""), "state": "failed", "err": "exit 137: Killed", "card": {}}
+        tail = {**card_lane("a1-6", "sol 6.2", ""), "state": "failed", "err": "exit 130: interrupted", "card": {}}
+        rows = (turn(5, 9, "user", BOATS, "u1") + delegation(8.8, "d1", "boat sandboxes")
+                + hermes("d1", 4, "The boat sandboxes are on the TV.")
+                + conductor(30, {**ask, "lanes": [dead, broke, tmo, nosum, killed, tail]}))
+        r = self._run_conductor(rows)
+        got = {kw["lanes"][0]: kw["reason"] for _, ev, kw in r.cards if ev == "lanes.card_skipped"}
+        self.assertEqual(got, {"a1-1": "cancelled", "a1-2": "failed", "a1-3": "failed", "a1-4": "failed",
+                               "a1-5": "failed", "a1-6": "cancelled"}, r.cards)
+
+
 def said_to(r, did):
     """(t, words) of every line handed to the voice for one request, in order."""
     return [(t, "".join(c.get("text", "") for c in e.get("content", []))[len(replay.FINAL):].strip())
