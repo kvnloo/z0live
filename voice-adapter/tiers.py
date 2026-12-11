@@ -99,7 +99,8 @@ HANDOFF = re.compile(r"\b(?:you(?:'ll| will)? (?:need|have) to|(?:I|we|Hermes) (
 
 # A held fast answer with nothing else said (200328 t=469): slower tiers may speak for it this long, then this line.
 RESCUE_WAIT = 6.0
-NO_RECORD = "I don't have that on record right now, checking."
+# Contains live_status.UNVERIFIED_ANSWER: test_n216_replay's refusal marker (asserted in test_tier_rescue).
+NO_RECORD = "I couldn't verify the answer from the records. Checking."
 
 
 def words(text):

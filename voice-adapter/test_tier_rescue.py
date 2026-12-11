@@ -150,6 +150,10 @@ class RescueTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("lanes.fast_deferred", events)
         self.assertNotIn("lanes.rescue_fallback", events)
 
+    def test_fallback_line_carries_the_refusal_marker(self):
+        import live_status
+        self.assertIn(live_status.UNVERIFIED_ANSWER.rstrip("."), tiers.NO_RECORD)
+
 
 if __name__ == "__main__":
     unittest.main()
