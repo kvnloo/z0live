@@ -16,6 +16,9 @@ COMPLAIN = re.compile(r"\b(i\s+(already|just)\s+(said|told|asked)|i\s+said|again
                       r"still\s+(not|no|nothing))", re.I)
 
 
+CARRY_S = 6.0  # reply audio this long before a user turn.done still belongs to that turn (provider finalizes late)
+
+
 def pct(xs, p):
     xs = sorted(xs)
     if not xs:
@@ -73,14 +76,25 @@ def score_call(path):
     assist = [e for e in ev if e.get("ev") == "rx" and e.get("type") == "turn.done"
               and (e.get("event", {}).get("turn", {}).get("role") == "assistant")]
     audible = [e["wall"] for e in ev if e.get("ev") == "audio.on" and e.get("dir") == "output"]
-    ttfw, silent = [], 0
+    heard = [e["wall"] for e in ev if e.get("ev") == "audio.on" and e.get("dir") == "input"]
+    ttfw, silent, carry, ttfw_own = [], 0, 0, []
     for i, u in enumerate(users):
         w0 = u["wall"]
         w1 = users[i + 1]["wall"] if i + 1 < len(users) else 1e18
         nxt = [a for a in audible if w0 <= a < w1]
         if nxt:
             ttfw.append(nxt[0] - w0)
-        elif any(w0 - 6.0 <= a < w1 for a in audible):
+            # Diagnostic only (ttfw_s keeps the rubric contract): this turn's reply was already audible before its
+            # turn.done arrived (it began after the caller's last onset since the previous user turn, so it is not
+            # the previous reply) and the caller spoke again before nxt[0], so nxt[0] answers a later utterance.
+            w_prev = users[i - 1]["wall"] if i else float("-inf")
+            last_in = max((x for x in heard if w_prev < x <= w0), default=None)
+            early = last_in is not None and any(last_in < a < w0 and a >= w0 - CARRY_S for a in audible)
+            if early and any(w0 + 0.3 < x < nxt[0] for x in heard):
+                carry += 1
+            else:
+                ttfw_own.append(nxt[0] - w0)
+        elif any(w0 - CARRY_S <= a < w1 for a in audible):
             pass  # reply audio began just before the user turn.done wall (carry-over), not silence
         else:
             silent += 1
@@ -131,7 +145,7 @@ def score_call(path):
         "file": os.path.basename(path), "day": path.split("/")[-2], "profile": prof, "rev": ev[0].get("rev"),
         **start_metrics(ev),
         "minutes": round(secs / 60, 1), "user_turns": len(users),
-        "ttfw_s": ttfw, "turns_no_audio": silent,
+        "ttfw_s": ttfw, "turns_no_audio": silent, "ttfw_carryover": carry, "ttfw_own_s": ttfw_own,
         "deleg": len(starts), "deleg_answer_s": dsecs, "deleg_unanswered": len(unanswered),
         "lane_tiers": len(tiers), "lane_skip": skip, "lane_died": died,
         "cards_spoken": spoken_cards, "cards_stale": stale,
@@ -152,6 +166,10 @@ def aggregate(calls):
     return {
         "calls": len(calls), "minutes": round(mins, 1), "user_turns": n("user_turns"),
         "ttfw_p50_s": pct(tt, 50), "ttfw_p90_s": pct(tt, 90), "turns_no_audible_reply_pct": round(100 * n("turns_no_audio") / turns, 1),
+        # diagnostics, not targets: ttfw samples whose reply was already audible before the user turn.done and whose
+        # measured audio answers a later utterance, and the ttfw percentiles without them
+        "ttfw_carryover_turns": n("ttfw_carryover"),
+        "ttfw_p90_excl_carryover_s": pct([x for c in calls for x in c["ttfw_own_s"]], 90),
         "delegations": n("deleg"), "deleg_first_answer_p50_s": pct(da, 50), "deleg_first_answer_p90_s": pct(da, 90),
         "deleg_unanswered_pct": round(100 * n("deleg_unanswered") / (n("deleg") or 1), 1),
         "lane_skip_pct": round(100 * n("lane_skip") / (n("lane_tiers") or 1), 1),
@@ -240,7 +258,7 @@ def main(argv=None):
     out = {"profile": a.profile, "range": [a.since, a.until], "aggregate": agg, "verdict": verdict(agg) if agg else [],
            "passes": sum(r["pass"] for r in verdict(agg)) if agg else 0, "of": len(TARGETS)}
     if a.per_call:
-        out["calls"] = [{k: v for k, v in c.items() if k not in ("ttfw_s", "deleg_answer_s")} | {
+        out["calls"] = [{k: v for k, v in c.items() if k not in ("ttfw_s", "ttfw_own_s", "ttfw_carryover", "deleg_answer_s")} | {
             "ttfw_p50_s": pct(c["ttfw_s"], 50), "deleg_p50_s": pct(c["deleg_answer_s"], 50)}
             for c in scored]
     if a.json:

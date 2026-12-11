@@ -111,6 +111,8 @@ TOOLS += [
 # partial ("I couldn't find it") instead of delegating.
 from .ring_recording import TOOLS as RING_TOOLS
 TOOLS += RING_TOOLS
+from .biometric_approvals import TOOLS as APPROVAL_TOOLS
+TOOLS += APPROVAL_TOOLS  # voice is factor one; the fingerprint on the phone is factor two
 TOOLS.append({
     "type": "function", "name": "relay_status",
     "description": "Check whether messages to Hermes went through and read later assistant replies. Never use phone tools for this.",
@@ -379,8 +381,14 @@ class Store:
         self.gestures = Gestures(self)
         from .ring_recording import RingRecordings
         self.ring_recordings = RingRecordings(self)
+        from .biometric_approvals import BiometricApprovals
+        self.approvals = BiometricApprovals(self)
         from .displays import Displays
         self.displays = Displays()
+        from .surface_sync import SurfaceSync, push_to_calls
+        self.surfaces = SurfaceSync(on_change=lambda event: push_to_calls(self, event))
+        from .sparks import Sparks
+        self.sparks = Sparks(self.directory)
         self.export_events()
 
     @property
@@ -524,6 +532,11 @@ class Store:
             attached = validate_target(context.get("hermes_target"))
             from .attached_lanes import conversation
             context = {**context, "hermes_conversation": conversation(attached)}
+        elif body["client"] == "t3code" and "t3_target" in context:
+            from .attached_voice import validate_t3_target
+            attached = validate_t3_target(context.get("t3_target"))
+            from .attached_lanes import conversation
+            context = {**context, "t3_conversation": conversation(attached)}
         tools = body.get("tools", [])
         if not isinstance(tools, list) or len(tools) > 32 or len(dumps(tools)) > 48000:
             raise ValueError("at most 32 app tools / 48000 characters")
@@ -564,8 +577,11 @@ class Store:
                 "instructions_version": PERSONA_VERSION,
             }
         else:
-            result = {"transport": "realtime", **(mint(context, tools, display_tools) if display_tools
-                                                  else mint(context, tools))}
+            focus = self.surfaces.current()
+            # Follow Me: the realtime model sees what is on screen now as app context.
+            minted = {**context, "surface_focus": focus} if focus else context
+            result = {"transport": "realtime", **(mint(minted, tools, display_tools) if display_tools
+                                                  else mint(minted, tools))}
         sid = uuid.uuid4().hex
         now = time.time()
         with self.connect() as db:
@@ -582,9 +598,14 @@ class Store:
                 db.execute(
                     "INSERT INTO voice_plans(sid,plan) VALUES(?,?)", (sid, dumps(plan))
                 )
-        lanes = self.lanes.launch(sid, launch) if launch else {"ok": True, "revision": self.lanes.cfg(sid)["revision"]}
+        # The app's Turbo switch (elements turboLane.ts): this call races the router lane, as a spoken "turbo" does
+        # in the voice adapter. Any other value, or no field, follows the configured lanes.
+        turbo = context.get("lane_mode") == "turbo" and self.lanes.turbo_on(sid)
+        lanes = self.lanes.launch(sid, launch) if launch else {"ok": True}
+        lanes = {**lanes, "revision": self.lanes.cfg(sid)["revision"]}
         return {
             **result,
+            **({"lane_mode": "turbo"} if turbo else {}),
             "voice_plan": plan,
             "lanes": lanes,
             "session_id": sid,
@@ -972,6 +993,9 @@ class Store:
         from .ring_recording import NAMES as RING_NAMES
         if name in RING_NAMES:
             return self.ring_recordings.execute(device, sid, name, args, body.get("call_id"))
+        from .biometric_approvals import NAMES as APPROVAL_NAMES, execute as approval_tool
+        if name in APPROVAL_NAMES:
+            return approval_tool(self.approvals, name, args)
         from .displays import TOOL_NAMES as DISPLAY_TOOLS
         if name in DISPLAY_TOOLS:
             return self.displays.tool(name, args)
@@ -1087,7 +1111,8 @@ class Store:
             }
             for item, source_row in zip(items, rows):
                 note = source_row["source"] in note_sources
-                stale = (
+                # A biometric approval carries its own 60 s TTL; it must reach the phone with no call open.
+                stale = item["action"] != "biometric_approval" and (
                     not latest
                     or latest["ended"]
                     or time.time() - latest["updated"] > 120

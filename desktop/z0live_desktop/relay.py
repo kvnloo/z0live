@@ -195,22 +195,54 @@ def deliver(session_id: str, message: str, sub_id: str, home=None, runner=None, 
     return json.loads(lines[-1])
 
 
+def deliver_t3(thread_id: str, message: str, runner=None, wait=0) -> dict:
+    """Deliver one message to an attached T3 Code thread via `t3 thread send`; return unified receipt."""
+    from .attached_voice import t3_bin
+
+    run = runner or subprocess.run
+    wait_s = min(300, max(0, int(wait or 0)))
+    cmd = [t3_bin(), "thread", "send"]
+    if wait_s:
+        cmd.append("--wait")
+    cmd.extend(["--json", thread_id, "-"])
+    done = run(cmd, input=message, capture_output=True, text=True, timeout=60 + wait_s)
+    lines = [ln for ln in (done.stdout or "").splitlines() if ln.strip().startswith("{")]
+    if not lines:
+        return {"ok": False, "error": "relay_helper_failed", "detail": (done.stderr or "")[-300:]}
+    data = json.loads(lines[-1])
+    rc = getattr(done, "returncode", 0)
+    status = str(data.get("status") or "").lower()
+    if data.get("error") or status == "failed" or (rc == 1 and not str(data.get("reply") or "").strip()):
+        return {"ok": False, "error": str(data.get("error") or "t3_run_failed"), "run_id": data.get("runId")}
+    if wait_s:
+        reply = str(data.get("reply") or "").strip()
+        if rc == 2 or status in ("waiting", "running", "queued") or not reply:
+            return {"ok": True, "mode": "wait", "reply_state": status or "pending", "run_id": data.get("runId")}
+        return {"ok": True, "mode": "wait", "reply_state": "completed", "final_reply": reply, "run_id": data.get("runId")}
+    return {"ok": True, "mode": "next_turn", "run_id": data.get("runId"), "status": status or "queued"}
+
+
 def relay(text: str, to=None, key=None, home=None, runner=None, store=None, sid=None, wait=0) -> dict:
-    """Send `text` into the resolved session. `say` is the exact read-back for the voice."""
+    """Send `text` into the resolved session or pinned T3 thread. `say` is the exact read-back for the voice."""
     text = " ".join(str(text or "").split())
     if not text or len(text) > 4000:
         return {"ok": False, "error": "text must be 1-4000 characters"}
     from .attached_voice import target_for, target_home
     pinned = target_for(store, sid) if store is not None and sid else None
+    is_t3 = False
     if pinned:
         if to:
             return {"ok": False, "error": "attached_target_is_immutable", "say": "This call is attached to one conversation."}
-        home = target_home(pinned["profile"])
-        with _db(home) as db:
-            row = db.execute("SELECT id, title FROM sessions WHERE id=?", (pinned["session"],)).fetchone()
-        if not row:
-            return {"ok": False, "error": "attached_target_missing", "say": "The attached conversation is unavailable; nothing was sent."}
-        target = {"id": row["id"], "title": row["title"] or "attached conversation"}
+        if pinned.get("kind") == "t3":
+            is_t3 = True
+            target = {"id": pinned["thread_id"], "title": pinned.get("title") or pinned["thread_id"]}
+        else:
+            home = target_home(pinned["profile"])
+            with _db(home) as db:
+                row = db.execute("SELECT id, title FROM sessions WHERE id=?", (pinned["session"],)).fetchone()
+            if not row:
+                return {"ok": False, "error": "attached_target_missing", "say": "The attached conversation is unavailable; nothing was sent."}
+            target = {"id": row["id"], "title": row["title"] or "attached conversation"}
     else:
         target = resolve(to, home)
     if not target:
@@ -222,16 +254,19 @@ def relay(text: str, to=None, key=None, home=None, runner=None, store=None, sid=
         store.work  # initialize the existing jobs receipt columns on fresh stores
         if not sid:
             raise ValueError("relay recording requires the originating voice session")
+        req_meta = ({"target_thread_id": target["id"]} if is_t3 else {"target_session_id": target["id"]})
         with store.connect() as db:
             if not db.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone():
                 raise ValueError("unknown originating voice session")
             job_id = db.execute(
                 "INSERT INTO jobs(kind,session_id,text,created,status,request) VALUES(?,?,?,?,?,?)",
-                ("relay", sid, text, time.time(), "relay_pending",
-                 json.dumps({"target_session_id": target["id"]})),
+                ("relay", sid, text, time.time(), "relay_pending", json.dumps(req_meta)),
             ).lastrowid
     try:
-        receipt = deliver(target["id"], compose(text), submission_id(target["id"], text, key), home, runner, **({"wait": wait} if wait else {}))
+        if is_t3:
+            receipt = deliver_t3(target["id"], compose(text), runner=runner, wait=wait)
+        else:
+            receipt = deliver(target["id"], compose(text), submission_id(target["id"], text, key), home, runner, **({"wait": wait} if wait else {}))
     except (OSError, ValueError, subprocess.SubprocessError):
         receipt = {"ok": False, "error": "gateway_delivery_unconfirmed"}
     if not receipt.get("ok"):
@@ -247,10 +282,14 @@ def relay(text: str, to=None, key=None, home=None, runner=None, store=None, sid=
                         receipt.get("error"), job_id))
     title = receipt.get("title") or target["title"]
     if not receipt.get("ok"):
-        return {**receipt, "ok": False, "session_id": target["id"], "title": title,
-                "say": (f"I couldn't confirm delivery to {title}; don't resend until it is checked."
-                        if receipt.get("error") == "gateway_delivery_unconfirmed"
-                        else f"I couldn't deliver that to {title}; nothing was sent.")}
+        err = receipt.get("error")
+        if err == "gateway_delivery_unconfirmed":
+            say = f"I couldn't confirm delivery to {title}; don't resend until it is checked."
+        elif err == "t3_run_failed":
+            say = f"The attached thread ({title}) failed to finish that turn."
+        else:
+            say = f"I couldn't deliver that to {title}; nothing was sent."
+        return {**receipt, "ok": False, "session_id": target["id"], "title": title, "say": say}
     how = "into its running turn" if receipt.get("mode") == "steer" else "as its next message"
     if wait:
         return {**receipt, "session_id": target["id"], "title": title, "text": text,

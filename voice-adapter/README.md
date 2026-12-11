@@ -68,6 +68,23 @@ brainstorming) and `paired` (the same, while a meeting bridge feeds guest contex
   and one call-scoped brainstorm topic. Speculative lanes, workers and action acks are off, and
   banter is traced as `user.ambient`, not `user.reaction`. A reply that lands more than 60 s after
   its request (`LISTEN_STALE_TTL_S`) is not spoken. It becomes a `summary` note instead.
+- Ghost cards ("a raised hand"): a final answer that would speak while listening but may not (stale, or for a
+  request this mode never started) and an explicit owner ask become a silent candidate, never speech:
+  `{"type": "session.mode.candidate", "status": "shown"|"withheld"|"accepted"|"dismissed", "id", "kind":
+  "answer"|"ask", "preview" (scrubbed, <= 280 chars), "request" (bounded), "epoch", "ts"}`. A card is `withheld`
+  while the caller or the voice is talking and is sent again as `shown` once both are quiet. The owner's phone or
+  bot answers `{"type": "session.mode.candidate.act", "id", "action": "accept"|"dismiss", "epoch"?}`: accept
+  speaks the held answer once (or dispatches the held ask's whole clause once, with what was said around it as
+  context), dismiss drops it. `accepted` is sent only once the answer was handed to the voice. The optional
+  `epoch` is the card's own, echoed back: it guards against acting on a different card under a reused id, not
+  against a mode switch. The provider, a guest call and a guest-marked payload are refused with only a trace
+  (`listen.candidate_refused`). An unknown id, a mismatched epoch, a second act on the same card or an answer that
+  could not be spoken is refused and reported back to the owner's channel as the card's current status plus
+  `"refused": "unknown"|"epoch"|"final"|"unspoken"` (`"status": "unknown"` when the call has no such card). Guest
+  context can never make or act on a card, and failure lines are never carded. Each transition is traced
+  (`listen.candidate`, metadata and sizes only) and appended to the brainstorm file (`"kind": "candidate"`; the
+  card's words only on its first `shown` line). The adapter keeps the last 32 cards per call. Progress lines and
+  lane cards are still dropped, not carded.
 - Notes are the one thing this mode writes to disk: one JSONL file per call under
   `Z0LIVE_BRAINSTORM_DIR` (default `~/.local/share/z0live/brainstorms`, mode 0600). Nothing is
   sent to the voice provider before the caller's first turn (latency gate). Each switch adds one

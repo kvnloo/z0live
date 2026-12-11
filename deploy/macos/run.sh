@@ -1,6 +1,16 @@
 #!/bin/bash
 # launchd entry point: load optional secrets, then exec one voice-adapter script with the repo venv.
 set -euo pipefail
+# `run.sh live <script>`: run <script> from the active voice release through that release's own run.sh, so its code,
+# venv and cwd are releases/<sha>/voice-adapter (home ADR 3, amended 12-04: services run origin/live). release.sh
+# restarts these jobs after each roll (com.zer0.z0live.swarm).
+if [ "${1:-}" = live ]; then
+  SLOTS="$HOME/.local/share/z0live/voice-slots"
+  ACTIVE=$(sed -n 's/.*"active": *\([0-9]*\).*/\1/p' "$SLOTS/route.json")
+  RELEASE=$(cd "$SLOTS/release-$ACTIVE" && pwd -P)
+  shift
+  exec "$RELEASE/deploy/macos/run.sh" "$@"
+fi
 cd "$(dirname "$0")/../../voice-adapter"
 if [ -f "$HOME/.config/z0live/voice.env" ]; then
   set -a; . "$HOME/.config/z0live/voice.env"; set +a

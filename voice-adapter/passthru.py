@@ -20,7 +20,11 @@ unless ``Z0LIVE_PASSTHRU_PHONE`` is ``mute``.
 
 Voice control is parsed from the owner's own transcript (``command()``), so it works with any engine and
 needs no model tool; each command waits for "confirm": "z0 merge the calls", "join my meeting", "share my screen", "share the canvas",
-"stop sharing", "leave the meeting".
+"stop sharing", "leave the meeting", "bring z0 into the call", "paired brainstorming mode", "private ear mode".
+
+Room-safe: while z0 is in a meeting and the floor lets it speak, the provider leg is told (``ROOM_SAFE_DIRECTIVE``)
+to keep private data out of its replies. ``Z0LIVE_PASSTHRU_AUDIO_DEVICE`` (opt-in, needs ``sounddevice``) also plays
+the meeting-bound voice on a local output device such as "BlackHole 2ch".
 """
 from __future__ import annotations
 
@@ -28,6 +32,7 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -48,6 +53,13 @@ FRAME = 960            # 20 ms at 48 kHz
 MAX_ROOM_FRAMES = 12   # 240 ms of room audio buffered at most; older frames are dropped, not delayed
 ROOM_GAIN = float(os.environ.get("Z0LIVE_PASSTHRU_ROOM_GAIN", "1.0"))
 REPLY_TAIL = 1.2       # seconds a released reply keeps flowing after turn.done (WebRTC audio drains late)
+log = logging.getLogger(__name__)
+
+ROOM_SAFE_DIRECTIVE = (
+    "ROOM-SAFE BROADCAST ACTIVE: Other meeting participants can hear you aloud. NEVER read private memory, personal "
+    "recall, Telegram messages, private notes, or Studio HQ board state aloud. Restrict spoken replies to the shared "
+    "meeting/project context. Any local tool side-effect requires explicit owner phone confirmation.")
+ROOM_SAFE_LIFTED = "Private ear mode restored: only the owner hears you now; room-safe broadcast restrictions are lifted."
 
 MEETING_URL = re.compile(
     r"https?://(?:[\w-]+\.)*(?:meet\.google\.com|zoom\.us|teams\.microsoft\.com|teams\.live\.com|meet\.jit\.si|"
@@ -58,12 +70,13 @@ SERVICE = os.environ.get("Z0LIVE_PASSTHRU_SERVICE", "element-call")  # recipe us
 
 _NAME = r"(?:z0|z zero|zero|zed zero|zee zero|z-zero|hermes)"
 _VOCATIVE = re.compile(rf"(?:^|[.!?,;]\s*|\b(?:hey|hi|ok|okay|yo)\s*,?\s*){_NAME}\b", re.I)
+_BRING_Z0 = r"bring (?:(?:z0|zero|hermes) into the call|(?:z0|zero) in)"  # names z0, so it counts outside passthru
 _COMMANDS = (
     ("start", re.compile(r"\b(?:start|open|spin up|make|create|set up) (?:a |an |our |my )?(?:new )?(?:z0 |private |encrypted |video )?"
                          r"(?:meeting|room|video call|call)\b", re.I)),
     ("join", re.compile(r"\b(?:merge (?:the |my |our |both )?calls?|merge (?:us|me) in|passthr(?:u|ough)(?: mode)?(?: on)?|"
                         r"(?:join|hop into|come (?:in|into)|get on) (?:my|the|this) (?:meeting|call|meet|zoom|video call)|"
-                        r"bring (?:you|yourself) (?:in|into))\b", re.I)),
+                        rf"bring (?:you|yourself) (?:in|into)|{_BRING_Z0})\b", re.I)),
     ("leave", re.compile(r"\b(?:leave (?:the |my )?(?:meeting|call)|(?:end|stop|turn off) passthr(?:u|ough)|unmerge|"
                          r"drop (?:out of|off) (?:the )?(?:meeting|call))\b", re.I)),
     ("unshare", re.compile(r"\b(?:stop (?:sharing|presenting|the share|screen ?share)|unshare)\b", re.I)),
@@ -71,6 +84,8 @@ _COMMANDS = (
                          r"(?P<what>phone|screen|canvas|atlas|whiteboard|board|tv|this|that)\b", re.I)),
     ("floor", re.compile(r"\b(?:(?P<open>talk freely|speak freely|open floor)|(?P<listen>just listen|listen only|stay quiet|"
                          r"be quiet)|(?P<addressed>only (?:speak|talk) when (?:i |someone )?(?:say|call|address)))\b", re.I)),
+    ("mode", re.compile(r"\b(?:(?P<paired>paired brainstorming(?: mode)?)|(?P<private>(?:back to )?private ear(?: mode)?))\b",
+                        re.I)),
 )
 
 
@@ -79,7 +94,7 @@ def addressed(text: str) -> bool:
 
 
 def command(text: str, *, active: bool) -> tuple[str, str] | None:
-    """Parse a passthru command from the owner's transcript. Outside passthru only "join" counts, and
+    """Parse a passthru command from the owner's transcript. Outside passthru only "start" and "join" count, and
     only when the owner names z0 or says "passthru"/"merge", so ordinary talk about meetings stays talk."""
     text = (text or "").strip()
     if not text:
@@ -93,7 +108,7 @@ def command(text: str, *, active: bool) -> tuple[str, str] | None:
                 continue
             return "start", ""
         if name == "join":
-            if not active and not (addressed(text) or re.search(r"merge|passthr", text, re.I)):
+            if not active and not (addressed(text) or re.search(rf"merge|passthr|\b{_BRING_Z0}\b", text, re.I)):
                 continue
             url = MEETING_URL.search(text) or ANY_URL.search(text)
             return "join", url.group(0) if url else ""
@@ -103,6 +118,8 @@ def command(text: str, *, active: bool) -> tuple[str, str] | None:
             return "share", m.group("what").lower()
         if name == "floor":
             return "floor", next(k for k in ("open", "listen", "addressed") if m.group(k))
+        if name == "mode":
+            return "mode", "paired" if m.group("paired") else "private"
         return name, ""
     return None
 
@@ -228,6 +245,46 @@ class Floor:
         return self.policy == "open" or self.reply_open or now < self.tail_until
 
 
+class LocalAudioSink:
+    """Opt-in copy of the meeting-bound voice (int16 mono 48 kHz) to a local output device.
+
+    Inert unless ``Z0LIVE_PASSTHRU_AUDIO_DEVICE`` names a device. ``sounddevice`` is imported only then; if it or
+    the device is unavailable, one warning is logged and the sink stays off. Writes never block the audio loop."""
+
+    def __init__(self, device: str | None = None):
+        self.device = (os.environ.get("Z0LIVE_PASSTHRU_AUDIO_DEVICE", "") if device is None else device).strip()
+        self.stream = None
+        self.failed = False
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.device) and not self.failed
+
+    def write(self, pcm: bytes):
+        if not self.enabled:
+            return
+        try:
+            if self.stream is None:
+                import sounddevice
+                self.stream = sounddevice.RawOutputStream(samplerate=48000, channels=1, dtype="int16", device=self.device)
+                self.stream.start()
+            if self.stream.write_available >= len(pcm) // 2:  # a full device drops the frame instead of stalling
+                self.stream.write(pcm)
+        except Exception as exc:  # noqa: BLE001 - a missing library or device must never break the call
+            log.warning("passthru local audio sink %r disabled: %s", self.device, exc)
+            self.failed = True
+            self.close()
+
+    def close(self):
+        stream, self.stream = self.stream, None
+        if stream is None:
+            return
+        try:
+            stream.close()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("passthru local audio sink close failed: %s", exc)
+
+
 # ---------------------------------------------------------------------------- the leg
 class Passthru:
     """One call's meeting leg: the browser process, its loopback socket and the audio both ways."""
@@ -251,10 +308,17 @@ class Passthru:
         self.base = ""        # http://127.0.0.1:PORT of this leg's loopback app
         self.mirror = None    # PhoneMirror while the phone screen is shared
         self.pending: Pending | None = None  # one command waiting for the owner's spoken "confirm"
+        self.sink = LocalAudioSink()
+        self._room_safe_announced = False    # whether the provider was last told room-safe is on
 
     @property
     def active(self) -> bool:
         return self.proc is not None and self.proc.returncode is None
+
+    @property
+    def room_safe(self) -> bool:
+        """Others can hear z0: it is in a meeting and the floor lets it speak."""
+        return self.active and self.floor.policy != "listen"
 
     def trace(self, ev, **data):
         # Room keys/passwords live in URL fragments (Element Call, Excalidraw...); traces never hold one.
@@ -278,6 +342,7 @@ class Passthru:
             self.node, str(self.script), json.dumps(cfg), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL)
         self.trace("start", url=url, share=share, floor=self.floor.policy, pid=self.proc.pid)
+        sync_room_safe_notice(self.call)
         self.call.spawn(self._read())
 
     async def _read(self):
@@ -301,6 +366,8 @@ class Passthru:
         if proc:
             await proc.wait()
             self.trace("exit", code=proc.returncode)
+            if self.proc is proc:  # the browser left on its own; stop() handles the other case
+                sync_room_safe_notice(self.call)
 
     async def wait_link(self, timeout: float) -> str:
         try:
@@ -382,25 +449,35 @@ class Passthru:
             await self.runner.cleanup()
             self.runner, self.base = None, ""
         self.sharing = ""
+        self.sink.close()
         self.trace("stop", reason=reason, secs=round(time.monotonic() - (self.started_at or time.monotonic()), 1),
                    room_frames=self.room.received, room_dropped=self.room.dropped, **self.counts)
+        sync_room_safe_notice(self.call)
 
     # -- audio
     def voice(self, out_frame):
         """Called on every z0 output frame: forwards it to the meeting when the floor allows."""
-        if not self.active or self.ws is None or self.ws.closed:
+        if not self.active:
             return
-        self.counts["voice_frames"] += 1
+        connected = self.ws is not None and not self.ws.closed
+        if not connected and not self.sink.enabled:
+            return
+        if connected:
+            self.counts["voice_frames"] += 1
         if not self.floor.may_speak(time.monotonic()):
             return
-        self.voice_out += to_mono_s16(out_frame).tobytes()
+        pcm = to_mono_s16(out_frame).tobytes()
+        self.sink.write(pcm)
+        if not connected:
+            return
+        self.voice_out += pcm
         if len(self.voice_out) >= FRAME * 2 * 2:  # ship 40 ms at a time
             data, self.voice_out = bytes(self.voice_out), bytearray()
             self.counts["voice_sent"] += 1
             self.call.spawn(self.ws.send_bytes(data))
 
     def phone_muted(self) -> bool:
-        return self.active and self.phone_output == "mute"
+        return self.active and self.phone_output == "mute" and self.floor.policy != "listen"
 
     # -- the browser's socket (served by the adapter's aiohttp app)
     async def socket(self, ws):
@@ -521,11 +598,12 @@ def shlex_quote(s: str) -> str:
 # ---------------------------------------------------------------------------- control
 CONFIRM_TTL = 20.0          # seconds a command waits for the owner's "confirm"
 ROOM_QUIET = 4.0            # the room must be quiet this long before a confirm counts (no bleed from the meeting)
-NO_CONFIRM = {"floor:listen", "floor:addressed"}  # quieter floors: the owner's phone leg alone is enough
+NO_CONFIRM = {"floor:listen", "floor:addressed", "mode:private"}  # quieter: the owner's phone leg alone is enough
 CONFIRM = re.compile(rf"^\W*(?:(?:hey\W+)?{_NAME}\W+)?(?:(?:yes|yeah|yep|ok(?:ay)?|sure)\W+)?(?:i\W+)?(?:confirm(?:ed)?|do it|go ahead)\b"
                      r"(?:\W+(?:please|now|thanks|thank you|it|that))*\W*$", re.I)
 WHAT = {"start": "start a new meeting", "join": "join the meeting", "leave": "leave the meeting",
-        "unshare": "stop sharing", "floor:open": "speak freely in the meeting"}
+        "unshare": "stop sharing", "floor:open": "speak freely in the meeting",
+        "mode:paired": "turn on paired brainstorming mode"}
 
 
 @dataclass
@@ -556,18 +634,45 @@ def say(call, text: str):
         call.speak_for(None, line)
 
 
+def sync_room_safe_notice(call, *, force: bool = False):
+    """Tell the provider, without making it speak, when ``room_safe`` flips (``force``: restate the current state)."""
+    p = call.passthru
+    safe = p.room_safe
+    if safe == p._room_safe_announced and not force:
+        return
+    p._room_safe_announced = safe
+    if getattr(call, "closed", False):
+        return
+    text = ROOM_SAFE_DIRECTIVE if safe else ROOM_SAFE_LIFTED
+    try:
+        leg_note = getattr(getattr(call, "leg", None), "note", None)
+        if leg_note:  # Grok / local engines
+            call.spawn(leg_note(text, getattr(call.trace, "turn_id", 0)))
+        elif getattr(call, "note", None):  # GPT-Live has no leg object; Call.note appends silent context
+            call.note(text)
+        else:
+            return
+        call.trace("passthru.room_safe", on=safe)
+    except Exception as exc:  # noqa: BLE001 - a failed context note must never break the call
+        call.trace("passthru.failed", action="room_safe", detail=str(exc)[:300])
+
+
 def describe(action: str, arg: str) -> str:
     if action == "share":
         return "share your phone screen" if arg in ("phone", "screen") else (
             "share that page" if arg.startswith("http") else "share the canvas")
-    return WHAT.get(action if action != "floor" else "floor:" + arg, action)
+    return WHAT.get(_key(action, arg), action)
+
+
+def _key(action: str, arg: str) -> str:
+    return f"{action}:{arg}" if action in ("floor", "mode") else action
 
 
 async def handle(call, action: str, arg: str = "", *, from_owner: bool) -> str:
     """Ask for one passthru command. ``from_owner``: the owner's phone leg was loud for this turn (or his chat's
     loopback control). Nothing runs yet: the command waits for ``confirm`` (quieter floors run at once)."""
     p = call.passthru
-    key = action if action != "floor" else "floor:" + arg
+    key = _key(action, arg)
     if not from_owner:
         call.trace("passthru.refused", action=action, arg=arg[:80], why="not_phone_leg")
         return owner.fill("Only the owner, speaking on his phone, can run meeting commands.")
@@ -641,8 +746,14 @@ async def execute(call, action: str, arg: str = "") -> str:
         return "Stopped sharing."
     if action == "floor":
         p.floor.policy = arg
+        sync_room_safe_notice(call)
         return {"open": "I'll speak freely in the meeting.", "listen": "I'll just listen.",
                 "addressed": "I'll only speak when someone says my name."}[arg]
+    if action == "mode":
+        p.floor.policy = "open" if arg == "paired" else "listen"
+        sync_room_safe_notice(call, force=True)
+        return ("Paired brainstorming mode on; room-safe guard is active." if arg == "paired"
+                else "Back in private ear mode; only you can hear me.")
     if action == "share":
         what = arg
         if what in ("phone", "screen"):
@@ -714,7 +825,9 @@ async def control(request):
     try:
         data = await request.json()
         sid, action, arg = data["session_id"], data["action"], str(data.get("arg") or "")
-        if action not in ("start", "join", "leave", "share", "unshare", "floor", "status"):
+        if action not in ("start", "join", "leave", "share", "unshare", "floor", "mode", "status"):
+            raise ValueError()
+        if action == "mode" and arg not in ("paired", "private"):
             raise ValueError()
     except (ValueError, TypeError, KeyError):
         raise web.HTTPBadRequest() from None
@@ -726,7 +839,8 @@ async def control(request):
     p = call.passthru
     if action == "status":
         return web.json_response({"active": p.active, "url_host": re.sub(r"^https?://([^/]+).*", r"\1", p.url) if p.url else "",
-                                  "sharing": p.sharing, "floor": p.floor.policy, "room_frames": p.room.received,
+                                  "sharing": p.sharing, "floor": p.floor.policy, "room_safe": p.room_safe,
+                                  "room_frames": p.room.received,
                                   **p.counts})
     # The owner's chat may ask; the command still waits for his spoken "confirm" on the phone leg.
     line = await handle(call, action, arg, from_owner=True)

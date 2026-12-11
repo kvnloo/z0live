@@ -89,7 +89,8 @@ plist com.zer0.z0live.lanes lane_server.py "    <key>Z0LIVE_PY</key><string>$PY<
     <key>Z0LIVE_HERMES_SOURCE</key><string>$HOME/.hermes/hermes-agent</string>"
 
 # Always-on burst swarm (voice-adapter/swarm.py): warm read-only Haiku workers on the Claude seats, 127.0.0.1:8648.
-plist com.zer0.z0live.swarm swarm.py "    <key>Z0LIVE_SWARM_WORKERS</key><string>${Z0LIVE_SWARM_WORKERS:-6}</string>"
+# `live` runs it from the active voice release (releases/<sha>, ADR 3: services run live); release.sh restarts it.
+plist com.zer0.z0live.swarm 'live swarm.py' "    <key>Z0LIVE_SWARM_WORKERS</key><string>${Z0LIVE_SWARM_WORKERS:-6}</string>"
 
 plist com.zer0.z0live.proxy dashboard_proxy.py "    <key>Z0LIVE_VOICE_SLOTS</key><string>$SLOTS</string>
     <key>HERMES_PROXY_HOSTS</key><string>127.0.0.1</string>

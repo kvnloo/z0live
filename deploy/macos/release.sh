@@ -146,6 +146,26 @@ with (slots.directory / "deploy.lock").open("a") as lock:
 PYTHON
 echo "$(date '+%F %T') released $SHA via rolling restart (latency gate passed vs $LIVE_SHA)" | tee -a "$Z0/deploy.log"
 
+# Stateless jobs that run from the active release (`run.sh live`) pick it up on a restart. The voice falls back to the
+# tier lanes while the swarm is down, so no call waits on it. A job that is not installed is skipped; a failed restart
+# is reported, never a reason to undo the voice release above.
+RELEASE_REAL=$(readlink -f "$DIR")
+for label in com.zer0.z0live.swarm; do
+  target="gui/$(id -u)/$label"
+  launchctl print "$target" >/dev/null 2>&1 || continue
+  old=$(launchctl print "$target" 2>/dev/null | sed -n 's/^[[:space:]]*pid = \([0-9]*\)$/\1/p' || true)
+  launchctl kickstart -k "$target" || { echo "release.sh: could not restart $label" >&2; continue; }
+  pid= cwd=
+  for _ in $(seq 60); do
+    pid=$(launchctl print "$target" 2>/dev/null | sed -n 's/^[[:space:]]*pid = \([0-9]*\)$/\1/p' || true)
+    cwd=$( [ -n "$pid" ] && lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' || true)
+    case "$cwd" in "$RELEASE_REAL"/*) [ "$pid" != "$old" ] && break ;; esac
+    sleep 0.5
+  done
+  echo "$(date '+%F %T') restarted $label on $SHA: pid ${old:-none} -> ${pid:-none}, cwd ${cwd:-unknown}" |
+    tee -a "$Z0/deploy.log"
+done
+
 # --- post-roll: the first real call on this release decides keep or roll back (one-shot, exits after it) ---
 if [ "$LIVE" != "$(readlink -f "$DIR")" ]; then
   mkdir -p "$HOME/Library/Logs/z0live"

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import Counter, defaultdict, deque
+from contextlib import aclosing
 from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
@@ -79,6 +80,7 @@ from aiortc.contrib.media import MediaRelay  # noqa: E402
 # Z0LIVE_TIERS=on: a delegated request runs the tiers.py lanes (via lane_server.py) beside Hermes, instead of
 # the warm-Haiku/Groq instant lane, the Fable lanes and the core lanes relay.
 TIERS_ON = os.environ.get("Z0LIVE_TIERS", "off") == "on"
+TURBO_TTL = float(os.environ.get("Z0LIVE_TURBO_TTL_S", "1800"))  # a call's spoken turbo/ultra lapses after this long
 import needs_voice  # noqa: E402 - sibling module (blockers spoken when the TV is away)
 import finding_voice  # noqa: E402 - narrates and highlights the current TV finding
 import handoff  # noqa: E402 - sibling module (call continues on z0live when the owner leaves the screen)
@@ -350,6 +352,8 @@ PROGRESS = "Still on that in Hermes, {seconds} seconds so far."
 PROGRESS_MANY = "Still on {count} requests in Hermes, the oldest {seconds} seconds so far."
 CAP = ("No answer on that after {seconds} seconds. It keeps running in Hermes; if it finishes while we're still on, "
        "you'll hear it here, and it lands {where} and on the TV.")
+CAP_MANY = ("No answer on {count} requests after {seconds} seconds. They keep running in Hermes; if they finish while "
+            "we're still on, you'll hear them here.")
 WHERE = {"chat": "in your chat", "background": "in Hermes as a background result", "host": "in Hermes",
          "topic": "in its project chat in Hermes"}
 # Task K (11-27 15:14 call): the owner said three times that after a kickoff the voice need not say anything. A request
@@ -360,6 +364,7 @@ UNPROVEN_SECONDS = request_ledger.NOT_STARTED_SECONDS
 UNPROVEN = "I still have no proof that one started, so treat it as not started."
 STATUS = re.compile(r"Still working on that in Hermes|Still on that in Hermes, \d+ seconds so far"
                     r"|Still on \d+ requests in Hermes, the oldest \d+ seconds so far|No answer on that after \d+ seconds"
+                    r"|No answer on \d+ requests after \d+ seconds"
                     r"|I still have no proof that one started")
 ACTION_WORDS = re.compile(r"\b(start|kick\s*(?:it\s*)?off|run|set\s*up|approve|reject|eject|install|fix|deploy|launch|"
                           r"restart|begin|build|schedule|spin\s*up|encrypt|ask\s+(?:him|her|them))\b", re.I)
@@ -467,7 +472,7 @@ def status_line(text: str, part: bool = False) -> bool:
         return bool(STATUS.search(text))
     frag = re.sub(r"\d+", "N", " ".join(text.split()))
     lines = ([RECEIPT, PROGRESS.format(seconds="N"), PROGRESS_MANY.format(count="N", seconds="N")]
-             + [CAP.format(seconds="N", where=w) for w in WHERE.values()])
+             + [CAP.format(seconds="N", where=w) for w in WHERE.values()] + [CAP_MANY.format(count="N", seconds="N")])
     return bool(frag) and any(frag in line for line in lines)
 # The background a Hermes run gets when it does not run in the call's own chat (Tek's Hermes, the oneshot path).
 CALL_CONTEXT = ("This request comes from a live voice call; answer in a few short spoken sentences. Below is the call's "
@@ -486,6 +491,7 @@ AFTER_CLOSE = ("This request was asked on a voice call that ended before a run w
                "do the work and leave the answer in this chat.")
 QUEUED = ("That one hasn't started yet: I'm still on {running} earlier requests, so it's queued as number {position}. "
           "It starts as soon as one of them finishes.")
+FAILED_LINES = ("I couldn't finish", "I can't take")  # host_delegate's failure lines (never a ghost card)
 FULL = ("I can't take that one right now: {running} requests are running and {waiting} more are waiting, so I "
         "haven't started it. Ask me again once one of them finishes.")
 
@@ -1925,6 +1931,17 @@ class TierSpeech:
     corrected: bool = False
 
 
+def groq_body(model, system, user, max_tokens):
+    """One Groq chat body. A gpt-oss model (VOICE_TTFT_MODEL) spends max_tokens on hidden reasoning before the first word,
+    so 120-200 tokens at its default effort came back blank; those get reasoning_effort low and room for the answer.
+    The default Qwen model answers directly and is sent exactly what it was probed with."""
+    body = {"model": model, "max_tokens": max_tokens,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+    if "gpt-oss" in model:
+        body.update(reasoning_effort="low", max_tokens=max(max_tokens, 450))
+    return body
+
+
 class Call:
     def __init__(self, manager, profile: str = "", *, handoff_identity=None):
         self.manager = manager
@@ -1974,6 +1991,10 @@ class Call:
         self.lane_said = {}  # delegation id -> (lane answer, entry id)
         self.spoken_for: dict = {}  # delegation id -> every line handed to a voice for it (lane cards never repeat)
         self.tier_speech: dict[str, TierSpeech] = {}
+        # The owner's spoken lane mode for THIS call ("turbo", "ultra"), None = follow the TV conductor. Only the owner's
+        # own transcript sets it (turbo_command); it lapses after TURBO_TTL and ends with the call.
+        self.turbo_mode: str | None = None
+        self.turbo_until = 0.0
         self.ask_dids: dict[str, str] = {}  # conductor ask text (lane_cards.request_key) -> delegation id
         self.item_of: dict[str, str] = {}  # delegation id -> request ledger item id
         self.earlier_cards: list[tuple[str, dict]] = []
@@ -2153,7 +2174,9 @@ class Call:
         context_sent(self.trace, event, turn_id)
 
     def send(self, event, to_provider=False, *, turn_id=None):
-        self.trace("tx", to="provider" if to_provider else "mobile", type=event.get("type"), event=slim(event))
+        self.trace("tx", to="provider" if to_provider else "mobile", type=event.get("type"),
+                   event=listen_mode.candidate_meta(event) if event.get("type") == "session.mode.candidate"
+                   else slim(event))
         if to_provider:
             if turn_id is None:
                 turn_id = self.trace.delegations.get(event.get("delegation_item_id"), self.trace.turn_id)
@@ -2203,6 +2226,9 @@ class Call:
         if not from_provider and kind == "session.mode.set":
             self.mode_set(event)
             return
+        if kind == "session.mode.candidate.act":  # never forwarded; only the owner's channel can act
+            self.candidate_act(event, from_provider)
+            return
         if not from_provider and kind == "session.thinking.append" and not event.get("delegation_id"):
             self.listen_guest(event)  # context only, and still forwarded as silent context below
         listen_turn = None
@@ -2246,6 +2272,8 @@ class Call:
                         self.earlier_this_turn = 0
                     if listen_turn and listen_turn.kind != "active":  # quiet modes: only addressed words act
                         final_action = listen_turn.request if listen_turn.kind == "addressed" else ""
+                    if said and listen_turn and listen_turn.kind == "command" and not self.muted:
+                        self.turbo_command(None, said, quiet=True)  # "normal mode" is listen's command and ends turbo too
                 elif turn.get("role") == "assistant" and self.ack_due:  # the voice acked a request: the gap starts
                     self.ack_due = False
                     self.status_at = time.monotonic()
@@ -2267,6 +2295,11 @@ class Call:
                 self.note_tier_speech(said)
             translated = self.protocol.from_provider(event, assistant_audible=audible)
         else:
+            # A client cannot ask for hashes to be said: keep_commits comes only from this call's own commit-ask flag
+            # for the delegation (host_delegate, asks_for_commits), never from the event.
+            event = {k: v for k, v in event.items() if k != "keep_commits"}
+            if kind == "session.commentary.append" and keeps_commits(self, event.get("delegation_id")):
+                event["keep_commits"] = True
             translated = self.protocol.from_mobile(event)
         if from_provider and kind == "delegation.created":
             did = (event.get("item") or {}).get("id")
@@ -2285,6 +2318,10 @@ class Call:
                 self.counts["output_gated_text"] += 1  # its audio is silenced (AudioBridge): keep its words off the app
                 continue
             self.send(msg, to_provider=not from_provider)
+        if listen_turn and listen_turn.notes:  # after the turn closed (protocol.user_open): an owner ask is a ghost card
+            for note in listen_turn.notes:
+                if note.kind == "ask":  # the whole clause runs on accept; the card shows it clipped
+                    self.listen_candidate("ask", note.full or note.text, request=note.full or note.text)
         handled = False
         if not room and final_action and not self.closed and not self.muted:
             did = f"turn-{final_id}"
@@ -2299,8 +2336,9 @@ class Call:
                 handled = self.controlled_final = True
                 self.protocol.asked.clear()
             if not handled and not duplex and self.profile != "guest":  # duplex keeps its addressed-utterance path
-                handled = self.tv_nav(action_did, final_action) or self.lane_command(
-                    action_did, final_action, final=True) or self.bot_ask(action_did, final_action, final=True)
+                handled = (self.tv_nav(action_did, final_action) or self.turbo_command(action_did, final_action)
+                           or self.lane_command(action_did, final_action, final=True)
+                           or self.bot_ask(action_did, final_action, final=True))
                 if handled:
                     self.controlled_final = True
                     self.protocol.asked.clear()
@@ -2771,14 +2809,17 @@ class Call:
             elif time.monotonic() - self.env_sent_at >= live_env.CLOCK_REFRESH:
                 self.deliver_environment("clock")
 
-    def speak_for(self, did, text, lane=False, final=False):
+    def speak_for(self, did, text, lane=False, final=False, accepted=False):
+        """True once the line is handed to the voice. accepted: the owner accepted this ghost card
+        (listen_mode.CandidateBook), so a quiet mode lets it speak."""
         if getattr(self, "speak_mode", False):
             text = lane_cards.voice_only(text)
         if self.closed or not text.strip():
             return
         listen = self.__dict__.get("listen")
-        if listen and listen.quiet and (verdict := listen.speech_verdict(did, final=final)) != "speak":
-            self.listen_silenced(did, text, verdict)
+        if (listen and listen.quiet and not accepted
+                and (verdict := listen.speech_verdict(did, final=final)) != "speak"):
+            self.listen_silenced(did, text, verdict, final=final)
             return
         self.__dict__.setdefault("spoken_for", {}).setdefault(did, []).append(text)
         # The text-to-speech boundary: the voice gets no internal id to read. spoken_for, traces and the request
@@ -2801,12 +2842,13 @@ class Call:
             config = self.duplex.config
             self.duplex.floor.enqueue(Answer("primary", did, text, lane), config.name if config else "")
             self.duplex.flush_answers()
-            return
+            return True
         # A session renewal clears the ids the new provider knows; an answer to an older delegation still speaks.
         did = did if did in self.protocol.seen else None
         for msg in self.protocol.from_mobile({"type": "session.commentary.append", "delegation_id": did, "content": text,
                                               **({"keep_commits": True} if keep else {})}):
             self.send(msg, to_provider=True)
+        return True
 
     # --- listening / brainstorming mode (listen_mode) ---------------------------------------------------------------
 
@@ -2891,12 +2933,92 @@ class Call:
         self.trace("listen.dispatch", did=did, fallback=True)
         await self.host_delegate(did, request)
 
-    def listen_silenced(self, did, text, verdict):
-        """A line the quiet modes keep off the air: a stale final answer becomes a summary note, the rest is dropped."""
+    def listen_silenced(self, did, text, verdict, final=False):
+        """A line the quiet modes keep off the air: a stale final answer becomes a summary note, the rest is dropped.
+        A final answer (stale, or for a request this mode never started) also becomes a ghost card."""
         self.counts["listen_speech_" + verdict] += 1
         self.trace("listen.speech_" + verdict, did=did, chars=len(text))
         if verdict == "note" and (note := self.listen.summary(speech_scrub.scrub_speech(text))):
             self.listen_emit([note])
+        if final and not text.startswith(FAILED_LINES):  # a failure is not an answer to offer: dropped as before
+            self.listen_candidate("answer", text, did=did)
+
+    # --- ghost cards: a silent candidate the owner accepts or dismisses (listen_mode.CandidateBook) ---------------
+
+    CANDIDATE_POLL_S = 0.5  # how often a withheld candidate checks whether the talking stopped
+
+    def candidate_floor_busy(self) -> bool:
+        """Someone is talking now: the caller's turn or the voice's reply is open, or either audio leg is loud."""
+        p = getattr(self, "protocol", None)
+        return bool(p and (p.user_open or p.assistant_open)) or self.audio_loud(time.monotonic())
+
+    def listen_candidate(self, kind, text, *, request="", did=None):
+        """Hold an answer or an owner ask as a ghost card: shown now, or withheld while someone talks."""
+        if not self.listen_owner() or self.closed:
+            return None
+        preview = speech_scrub.scrub_speech(text)
+        if not preview.strip():
+            return None
+        if did is not None and not request:
+            request = self.listen.requests.get(str(did), "")
+        request = speech_scrub.scrub_speech(request) if request else ""
+        cand = self.listen.candidate(kind, text, preview=preview, request=request, did=did,
+                                     busy=self.candidate_floor_busy())
+        if cand:
+            self.candidate_emit(cand)
+            if cand.status == listen_mode.WITHHELD and not self.__dict__.get("candidate_waiter"):
+                self.candidate_waiter = True
+                self.spawn(self.candidate_reveal_later())
+        return cand
+
+    def candidate_emit(self, cand, reason=""):
+        self.counts["listen_candidate_" + cand.status] += 1
+        self.trace("listen.candidate", id=cand.id, status=cand.status, kind=cand.kind, epoch=cand.epoch,
+                   chars=len(cand.preview), **({"reason": reason} if reason else {}))
+        self.send(cand.event())
+
+    async def candidate_reveal_later(self):
+        """Withheld ghost cards are shown once nobody is talking."""
+        try:
+            while not self.closed and self.listen.candidates.withheld():
+                await self.sleep(self.CANDIDATE_POLL_S)
+                if not self.closed and not self.candidate_floor_busy():
+                    for cand in self.listen.reveal_candidates():
+                        self.candidate_emit(cand, "speech_ended")
+        finally:
+            self.candidate_waiter = False
+
+    def candidate_act(self, event, from_provider=False):
+        """Inbound session.mode.candidate.act: the owner accepts (speak the held answer once, or dispatch the held ask
+        once) or dismisses a ghost card. The provider, a guest call or a guest-marked payload is refused with only a
+        trace. An unknown id, a mismatched epoch, an already final card or an answer that could not be spoken is
+        refused and reported back on the owner's channel (session.mode.candidate with "refused")."""
+        cid = str(event.get("id") or "")[:40]
+        if from_provider or not self.listen_owner() or self.guest_marked(event) or any(
+                isinstance(v, str) and v.lstrip().startswith("[Meeting guest") for v in event.values()):
+            self.candidate_refused(cid, "provider" if from_provider else "guest", event, report=False)
+            return
+        action = event.get("action")
+        cand, why = self.listen.check_candidate(event.get("id"), action, epoch=event.get("epoch"),
+                                                has_epoch=event.get("epoch") is not None)
+        if not cand:
+            self.candidate_refused(cid, why, event, self.listen.candidates.get(event.get("id")))
+            return
+        if action == "accept" and cand.kind == "answer":
+            if not self.speak_for(cand.did, cand.text, final=True, accepted=True):
+                self.candidate_refused(cid, "unspoken", event, cand)  # still pending: the owner may try again
+                return
+        elif action == "accept":
+            self.trace("listen.dispatch", did=cand.dispatch_id, candidate=cand.id)
+            self.spawn(self.host_delegate(cand.dispatch_id, cand.text))
+        self.listen.settle_candidate(cand, action)
+        self.candidate_emit(cand)
+
+    def candidate_refused(self, cid, why, event, cand=None, *, report=True):
+        self.counts["listen_candidate_refused"] += 1
+        self.trace("listen.candidate_refused", id=cid, reason=why, action=str(event.get("action"))[:12])
+        if report and cid:
+            self.send(cand.refused(why) if cand else listen_mode.refused_unknown(cid, why, time.time()))
 
     def listen_context(self, did) -> str:
         listen = self.__dict__.get("listen")
@@ -2971,7 +3093,7 @@ class Call:
         self.counts["host_delegations"] += 1
         began = time.monotonic()
         quiet = self.listen.quiet  # listening: no speculative lanes, workers or acks; the answer alone
-        self.listen.mark_started(did, began)
+        self.listen.mark_started(did, began, request=request)
         if getattr(self, "multi", None):
             if self.pending_delegations or self.closed:
                 self.speak_for(did, "The guest profile is busy. Please try again in a moment.")
@@ -3001,7 +3123,8 @@ class Call:
             return
         # passthru=True marks a delegation made while z0 sat in a meeting (this leg still hears the phone alone).
         self.trace("delegation.start", did=did, request=(request or "")[:4000],
-                   **({"passthru": True} if self.passthru and self.passthru.active else {}))
+                   **({"passthru": True, "room_safe": self.passthru.room_safe}
+                      if self.passthru and self.passthru.active else {}))
         self.ledger_open(did, request)
         if asks_for_commits(request):
             self.__dict__.setdefault("commit_dids", set()).add(did)
@@ -3293,6 +3416,40 @@ class Call:
         self.trace("lanes.layout", did=did, request=(request or "")[:300], cmd=cmd, ok=result.get("ok"), say=speech[:300],
                    error=result.get("error"))
         if not self.closed:
+            self.speak_for(did, speech)
+        return True
+
+    def effective_turbo_mode(self, lanes) -> str:
+        """The lane mode this request races in: the owner's spoken call mode while it holds, else the TV conductor's
+        (which never carries a sticky mode from a typed ask, conductor.py). A lapsed or closed call falls back."""
+        mode = self.__dict__.get("turbo_mode")
+        if mode:
+            if not self.closed and time.monotonic() < self.__dict__.get("turbo_until", 0.0):
+                return mode
+            self.turbo_mode = None
+        return lanes.conductor_mode()
+
+    def turbo_command(self, did, text, *, quiet=False) -> bool:
+        """The owner's spoken "turbo" / "ultra turbo" / "normal mode" sets this call's lane mode and says so. Only
+        the provider's transcript of the owner's own microphone reaches here (the final_action path of message()):
+        never a guest profile or room, a typed or agent-relayed ask, a delegation's paraphrase or listen-mode banter.
+        The router lane it unlocks still gets the bare request only (tiers.race). True when the words were a command.
+        quiet: the words are also a listen-mode command ("normal mode" means "back to active"), which has its own
+        acknowledgement: they only clear the turbo mode, silently."""
+        if not Call.owner_features_allowed(self):
+            return False
+        wanted = tiers.turbo_command(text)
+        if wanted is None or (quiet and wanted != "normal"):
+            return False
+        if wanted == "normal":
+            self.turbo_mode, self.turbo_until = None, 0.0
+            speech = "Back to normal mode."
+        else:
+            self.turbo_mode, self.turbo_until = wanted, time.monotonic() + TURBO_TTL
+            speech = f"{wanted.capitalize()} mode on for this call."
+        self.counts["turbo_" + wanted] += 1
+        self.trace("lanes.turbo_mode", did=did, mode=wanted, ttl_s=TURBO_TTL if wanted != "normal" else 0)
+        if not self.closed and not quiet:
             self.speak_for(did, speech)
         return True
 
@@ -3818,7 +3975,7 @@ class Call:
         if previous != chosen.sha:
             self.lane_release_sha = chosen.sha
             self.trace("lanes.release_changed", did=did, previous_sha=previous, release_sha=chosen.sha)
-        mode = lanes.conductor_mode()
+        mode = Call.effective_turbo_mode(self, lanes)  # the owner's spoken call mode, else the TV conductor's
         cfg = lanes.for_request(lanes.load(), mode)
 
         if mode != "normal":
@@ -3828,13 +3985,24 @@ class Call:
         context = lanes.snapshot(self.context_text, list(self.protocol.exchanges), live=live,
                                   ledger=self.ledger_brief(did, 2500, proof_rule=False))
 
-        # The always-on burst swarm checks the ask with tools first; the tool-less lanes below only run when it is down
-        # or verified nothing (owner 12-04: "Haiku should be able to orchestrate that burst swarm to rapidly get
-        # claims").
-        if (getattr(self, "profile", "guest") != "guest" and await swarm.up(self.manager.http)
-                and await self.swarm_lanes(did, request, context, began)):
-            return
+        # The always-on burst swarm checks the ask with tools (owner 12-04: "Haiku should be able to orchestrate that
+        # burst swarm to rapidly get claims"). It runs beside the tool-less lanes below, not before them: its lead
+        # call alone took 2.4-5.7 s and planned nothing for most asks, which held a 0.4 s answer back (12-06). Whichever
+        # speaks first owns the ask (spoken_for / tier_speech); a later verified swarm claim only adds what was not said.
+        side = (asyncio.create_task(Call.swarm_side(self, did, request, context, began))
+                if getattr(self, "profile", "guest") != "guest" else None)
+        try:
+            await Call.tier_race(self, did, request, lanes, cfg, context, chosen, began)
+            if side:
+                await side  # claims still arriving are spoken until the swarm is done or the ask goes stale
+        finally:
+            if side and not side.done():
+                side.cancel()  # the call closed, or the lanes failed: no swarm work outlives this ask
 
+    async def swarm_side(self, did, request, context, began) -> bool:
+        return await swarm.up(self.manager.http) and await self.swarm_lanes(did, request, context, began)
+
+    async def tier_race(self, did, request, lanes, cfg, context, chosen, began):
         # An owner ask with a live-state, diagnosis, card or history facet is answered by key from role lanes; when no
         # key fits, the fast answer race below still runs.
         if (cfg and not action and getattr(self, "profile", "guest") != "guest" and hasattr(lanes, "roles_for")
@@ -3891,6 +4059,10 @@ class Call:
 
         if not slow or not current():
             return
+        if not fast:
+            # The slower tiers only review a fast answer that was spoken; without one their text is never said.
+            self.trace("lanes.review_skipped", did=did, tiers=slow, s=round(time.monotonic() - began, 3))
+            return
         found = await self.recall_text(did, request, call_recall.LANE_WAIT)
         if not current():
             return
@@ -3931,38 +4103,45 @@ class Call:
 
         spoken = []
         try:
-            async for ev in swarm.stream(self.manager.http, request, context[-2500:]):
-                if ev["ev"] == "plan":
-                    self.trace("swarm.plan", did=did, claims=ev["claims"], lead_s=ev["lead_s"],
-                               lead_error=ev.get("lead_error"), s=round(time.monotonic() - began, 3))
-                    if not ev["claims"]:
-                        return False
-                    continue
-                if ev["ev"] == "done":
-                    self.trace("swarm.done", did=did, verified=ev["verified"], spoken=len(spoken),
+            async with aclosing(swarm.stream(self.manager.http, request, context[-2500:])) as events:
+                async for ev in events:
+                    if not current():  # superseded, closed, or answered by Hermes / a read lane: stop reading the stream
+                        self.trace("swarm.stale", did=did, spoken=len(spoken), s=round(time.monotonic() - began, 3))
+                        break
+                    if ev["ev"] == "plan":
+                        self.trace("swarm.plan", did=did, claims=ev["claims"], lead_s=ev["lead_s"],
+                                   lead_error=ev.get("lead_error"), s=round(time.monotonic() - began, 3))
+                        if not ev["claims"]:
+                            return False
+                        continue
+                    if ev["ev"] == "done":
+                        self.trace("swarm.done", did=did, verified=ev["verified"], spoken=len(spoken),
+                                   s=round(time.monotonic() - began, 3))
+                        break
+                    self.trace("swarm.claim", did=did, i=ev["i"], q=ev["q"][:300], verified=ev["verified"],
+                               finding=ev["finding"][:300], evidence=ev["evidence"][:200], tools=ev["tools"][:6],
+                               warm=ev["warm"], worker_s=ev["worker_s"], s=round(time.monotonic() - began, 3))
+                    if not ev["verified"] or not current():
+                        continue
+                    sentence = ev["finding"]
+                    if await self.gate_claims(did, sentence, "swarm") != sentence or not current():
+                        continue
+                    if (fast := self.tier_speech.get(did)) is None:
+                        if self.__dict__.get("spoken_for", {}).get(did):
+                            continue  # something else already answered this ask
+                        self.tier_speech[did] = TierSpeech(
+                            speech_scrub.scrub_speech(sentence, keep_commits=keeps_commits(self, did)), time.monotonic())
+                    else:
+                        if not spoken and lane_cards.said_already(sentence, self.__dict__.get("spoken_for", {}).get(did, [])):
+                            self.trace("swarm.already_said", did=did, i=ev["i"], text=sentence)
+                            continue  # a fast lane said this while the swarm worked: no second telling
+                        fast.text += " " + speech_scrub.scrub_speech(sentence, keep_commits=keeps_commits(self, did))
+                    spoken.append(sentence)
+                    self.speak_for(did, sentence, lane=True)
+                    self.trace("swarm.spoken", did=did, i=ev["i"], first=len(spoken) == 1, text=sentence,
                                s=round(time.monotonic() - began, 3))
-                    break
-                self.trace("swarm.claim", did=did, i=ev["i"], q=ev["q"][:300], verified=ev["verified"],
-                           finding=ev["finding"][:300], evidence=ev["evidence"][:200], tools=ev["tools"][:6],
-                           warm=ev["warm"], worker_s=ev["worker_s"], s=round(time.monotonic() - began, 3))
-                if not ev["verified"] or not current():
-                    continue
-                sentence = ev["finding"]
-                if await self.gate_claims(did, sentence, "swarm") != sentence or not current():
-                    continue
-                if (fast := self.tier_speech.get(did)) is None:
-                    if self.__dict__.get("spoken_for", {}).get(did):
-                        continue  # something else already answered this ask
-                    self.tier_speech[did] = TierSpeech(
-                        speech_scrub.scrub_speech(sentence, keep_commits=keeps_commits(self, did)), time.monotonic())
-                else:
-                    fast.text += " " + speech_scrub.scrub_speech(sentence, keep_commits=keeps_commits(self, did))
-                spoken.append(sentence)
-                self.speak_for(did, sentence, lane=True)
-                self.trace("swarm.spoken", did=did, i=ev["i"], first=len(spoken) == 1, text=sentence,
-                           s=round(time.monotonic() - began, 3))
-                if len(spoken) == 1:
-                    self.trace("swarm.first_verified", did=did, s=round(time.monotonic() - began, 3))
+                    if len(spoken) == 1:
+                        self.trace("swarm.first_verified", did=did, s=round(time.monotonic() - began, 3))
         except Exception as exc:  # noqa: BLE001 - a swarm failure falls back to the lanes, never to silence
             self.trace("swarm.failed", did=did, error=type(exc).__name__, s=round(time.monotonic() - began, 3))
         return bool(spoken)
@@ -4274,8 +4453,7 @@ class Call:
         key = _ttft_key()
         if not key:
             return ""
-        body = {"model": TTFT_MODEL, "max_tokens": max_tokens,
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+        body = groq_body(TTFT_MODEL, system, user, max_tokens)
         try:
             async with self.manager.http.post("https://api.groq.com/openai/v1/chat/completions", json=body,
                                               headers={"Authorization": "Bearer " + key},
@@ -4844,13 +5022,23 @@ class Call:
         if not await self.until(job, began + CAP_SECONDS):
             return
         while not job.done() and not self.closed:
-            if did in self.__dict__.get("first_said", {}) or did in self.__dict__.get("findings", {}):
+            if (did in self.__dict__.get("first_said", {}) or did in self.__dict__.get("findings", {})
+                    or "cap" in self.status_covered.get(did, ())):
                 return
             now = time.monotonic()
             if not self.floor_busy() and self.status_gap_open(now, acks=False):
                 elapsed = round(now - began)
                 path = self.hermes_path.get(did)
-                if "running" in (self.host_slots.state(did), self.chat_slots.state(did)) and path in WHERE:
+                # One line covers every request still running: N asks past the cap said it N times, a gap apart.
+                others = [d for d in self.status_running if d != did and "cap" not in self.status_covered.get(d, ())
+                          and d not in self.__dict__.get("first_said", {})
+                          and "running" in (self.host_slots.state(d), self.chat_slots.state(d))]
+                if others and "running" in (self.host_slots.state(did), self.chat_slots.state(did)):
+                    text = CAP_MANY.format(count=len(others) + 1, seconds=elapsed)
+                    for d in others:
+                        self.status_covered.setdefault(d, set()).add("cap")
+                        self.__dict__.setdefault("capped_dids", set()).add(d)
+                elif "running" in (self.host_slots.state(did), self.chat_slots.state(did)) and path in WHERE:
                     text = CAP.format(seconds=elapsed, where=WHERE[path])
                 else:
                     text = f"No answer on that after {elapsed} seconds. It may still be waiting to start."
@@ -5012,6 +5200,7 @@ class Call:
         if self.closed:
             return
         self.closed = True
+        self.turbo_mode, self.turbo_until = None, 0.0  # the spoken mode ends with the call
         if self.haiku:
             self.haiku.close()
         self.send({"type": "session.closed", "reason": reason,
