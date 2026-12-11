@@ -11,6 +11,8 @@ import wave
 
 import av
 
+import prior_ask
+
 LOG = logging.getLogger(__name__)
 _TAMIL_NO = "(?:இல்லை|இல்ல|illai|illa)"
 _REACTION_MARKERS = {
@@ -106,7 +108,8 @@ class Trace:
             return
         normalized = " ".join(text.casefold().replace("’", "'").split())
         tokens = set(TOKENS.findall(normalized))
-        repeat = any(len(tokens & old) / len(tokens | old) >= 0.6 for old in self.previous if tokens or old)
+        repeat = (any(len(tokens & old) / len(tokens | old) >= 0.6 for old in self.previous if tokens or old)
+                  or (bool(self.previous) and prior_ask.is_repeat_cue(normalized)))  # paraphrased: "I swear I asked you"
         self.previous.append(tokens)
         reaction_text = unicodedata.normalize("NFC", normalized)
         self("user.reaction", turn_id=self.turn_id, barge_in=self.barge_in, repeat=repeat,
