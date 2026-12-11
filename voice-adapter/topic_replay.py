@@ -6,8 +6,8 @@ group chats would make. Read-only (voice traces + the profiles' state.db in mode
 Before: every delegation.background in the traces (one bg_* session each), plus the api_server sessions the guest
 leg (z0live-guest-*) and ask @bot (z0live-ask-*) opened in the window. After: the primary leg's requests routed by
 topic_sessions.Router at their recorded times, a request running from delegation.start to delegation.done (an
-unfinished one until the 90 s cap), so a burst past DEPTH counts as a background session as it would run; the
-guest/ask requests keyed by topic_sessions.day_session.
+unfinished one until the 90 s cap), so a request while its group's chat runs a turn counts as a background session
+as it would run; the guest/ask requests keyed by topic_sessions.day_session.
 """
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ import datetime as dt
 import json
 import sqlite3
 import sys
-from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -26,7 +25,7 @@ TRACES = Path.home() / ".local/share/z0live/voice-traces"
 CAP = 90.0
 
 
-def primary(day: str, t0: str, t1: str, depth: int):
+def primary(day: str, t0: str, t1: str):
     groups = ts.load_groups()
     before, chats, overflow, rows = 0, set(), 0, []
     for f in sorted((TRACES / day).glob("*.jsonl")):
@@ -42,9 +41,8 @@ def primary(day: str, t0: str, t1: str, depth: int):
         running: list[tuple[float, str]] = []  # (ends at, group)
         for e in starts:
             running = [(end, k) for end, k in running if end > e["t"]]
-            router.inflight = Counter(k for _, k in running)
             group, why = router.route(e.get("request") or "", now=e["t"])
-            if router.inflight.get(group.key, 0) >= depth:
+            if any(k == group.key for _, k in running):
                 overflow += 1
                 where = "beside (bg_*)"
             else:
@@ -85,17 +83,16 @@ def main(argv=None) -> int:
     ap.add_argument("--from", dest="t0", default="00:00")
     ap.add_argument("--to", dest="t1", default="23:59")
     ap.add_argument("--profiles", default="tek,pc")
-    ap.add_argument("--depth", type=int, default=ts.DEPTH)
     ap.add_argument("--rows", action="store_true")
     a = ap.parse_args(argv)
-    pb, pa, chats, over, prow = primary(a.day, a.t0, a.t1, a.depth)
+    pb, pa, chats, over, prow = primary(a.day, a.t0, a.t1)
     gb, ga, grow = api_sessions(a.profiles.split(","), a.day, a.t0, a.t1)
     if a.rows:
         for r in prow:
             print("primary", *r, sep=" | ")
         for r in grow:
             print("guest/ask", *r, sep=" | ")
-    print(json.dumps({"window": f"{a.day} {a.t0}-{a.t1}", "depth": a.depth,
+    print(json.dumps({"window": f"{a.day} {a.t0}-{a.t1}",
                       "primary": {"before_sessions": pb, "after_sessions": pa, "group_chats": sorted(chats),
                                   "overflow_background": over},
                       "guest_and_ask": {"before_sessions": gb, "after_sessions": ga},
