@@ -130,11 +130,44 @@ def _command_pattern() -> re.Pattern:
         r"(?:\s+(?:please|now|thanks|thank you|for now|for a bit|for a while|for a minute|again))*$")
 
 
+NATURAL_ENTER_WINDOW_WORDS = 14  # natural enter cues must sit in the first 14 words of the turn
+# The owner calls the voice by the model's name too (GPT, you can be quiet); these join the configured names for
+# the vocative quiet cue only.
+_VOCATIVE_EXTRA = ("gpt", "chatgpt")
+# Lead words that make a mid-sentence "you can be quiet" a statement about someone, not an instruction.
+_QUIET_HEDGES = (r"(?<!\bif )(?<!\bwhen )(?<!\bthat )(?<!\bhow )(?<!\bwhether )(?<!\bbecause )(?<!\bunless )"
+                 r"(?<!\buntil )(?<!\bso )(?<!\bthink )(?<!\bhope )(?<!\bwish )(?<!\bknow )(?<!\bsay )(?<!\bthey )"
+                 r"(?<!\bwe )(?<!\bhe )(?<!\bshe )")
+
+
+def _natural_enter_pattern() -> re.Pattern:
+    names = "|".join(re.escape(n) for n in _assistant_names())
+    return re.compile(
+        rf"^(?:(?:hey|hi|ok|okay|yo|uh|um|yeah|so|no|{names})\s+)*"
+        r"(?:(?:can|could|will|would)\s+you\s+(?:please\s+|just\s+|uh\s+|um\s+)*"
+        r"(?:listen(?!\s+(?:to|in|on)\b)|keep\s+listening(?!\s+to\b)|be\s+quiet|stay\s+quiet)\b"
+        r"|you\s+can\s+(?:just\s+)?(?:be|stay)\s+quiet\b)"
+        r"|\b(?:you\s+(?:can|could)\s+(?:just\s+)?|just\s+)keep\s+listening\b(?!\s+to\b)|\byou\s+don'?t\s+have\s+to\s+talk\b")
+
+
+def _vocative_quiet_pattern() -> re.Pattern:
+    """The assistant's name right before a quiet instruction, anywhere in a turn (GPT, you can be quiet again).
+    An unnamed mid-turn "you can be quiet" only counts with an explicit again / duration tail."""
+    names = "|".join(re.escape(n) for n in (*_assistant_names(), *_VOCATIVE_EXTRA))
+    quiet = r"(?:you\s+can\s+(?:just\s+)?|(?:can|could|will|would)\s+you\s+(?:please\s+|just\s+)*)(?:be|stay)\s+quiet\b"
+    return re.compile(
+        rf"\b(?:{names})\s+(?:please\s+)?{quiet}"
+        rf"|{_QUIET_HEDGES}\byou\s+can\s+(?:just\s+)?(?:be|stay)\s+quiet\s+(?:again|for\s+now|for\s+a\s+(?:bit|while|minute))\b")
+
+
 def parse_command(text: str) -> str | None:
     """"listening" or "active" for a short, standalone mode command ("Hermes, listen mode." / "back to active please");
     None for anything else. A sentence that merely mentions a mode ("we should add a listen mode to the app") never
     matches: the whole utterance must be the command, at most COMMAND_MAX_WORDS words."""
     words = _words(text)
+    if words and (_natural_enter_pattern().search(" ".join(words.split()[:NATURAL_ENTER_WINDOW_WORDS]))
+                  or _vocative_quiet_pattern().search(words)):
+        return LISTENING  # natural enter cues work inside longer turns; they never exit listening
     if not words or len(words.split()) > COMMAND_MAX_WORDS:
         return None
     m = _command_pattern().match(words)
@@ -478,6 +511,8 @@ class ListenSession:
     def owner_turn(self, text: str) -> TurnDecision:
         """Decide one finished turn of the owner's own speech (never call this with guest text)."""
         command = parse_command(text)
+        if command == LISTENING and self.mode == LISTENING and len(_words(text).split()) > COMMAND_MAX_WORDS:
+            command = None  # already quiet: a long turn that merely contains an enter cue is still mined for notes
         if command:
             # "just listen" while paired keeps the meeting pairing; only "active" leaves it
             target = PAIRED if command == LISTENING and self.mode == PAIRED else command
