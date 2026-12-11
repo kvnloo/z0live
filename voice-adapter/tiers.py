@@ -97,6 +97,11 @@ HANDOFF = re.compile(r"\b(?:you(?:'ll| will)? (?:need|have) to|(?:I|we|Hermes) (
                      r"[^.!?]*(?:screen|TV|phone|apps?|device)|(?:use|grab) (?:your|the) remote)\b", re.I)
 
 
+# A held fast answer with nothing else said (200328 t=469): slower tiers may speak for it this long, then this line.
+RESCUE_WAIT = 6.0
+NO_RECORD = "I don't have that on record right now, checking."
+
+
 def words(text):
     return re.findall(r"\w+", text.casefold())
 

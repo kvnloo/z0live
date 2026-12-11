@@ -52,6 +52,7 @@ import grok_leg  # noqa: E402 - sibling module (Grok Voice as the voice model)
 import local_leg  # noqa: E402 - sibling module (the opt-in local voice engine)
 import tiers  # noqa: E402 - sibling module (fast/medium/slow model lanes)
 import swarm  # noqa: E402 - sibling module (the always-on burst swarm: Haiku lead, read-only tool workers)
+import prior_ask  # noqa: E402 - sibling module ("thought I asked you earlier": asks the tools-free fast lane cannot answer)
 from lane_release import LaneRelease, LaneReleases  # noqa: E402
 from voice_slots import Slots  # noqa: E402
 import lane_cards  # noqa: E402 - sibling module (the TV conductor's lane cards, spoken on their call)
@@ -4020,8 +4021,14 @@ class Call:
         slow = [name for name in lanes.DEADLINE if name != "fast" and cfg.get(name)]
         if slow:
             self.recall_start(did, request)
-        _, text = await one("fast") if cfg.get("fast") else ("fast", "")
+        # "Thought I asked you that earlier today": the tools-free fast lane has no history and would deny the earlier
+        # ask (111420 t=1331), so it sits out and the context-bearing tiers speak first (tier_rescue).
+        deferred = bool(slow) and prior_ask.is_prior_ask(request)
+        if deferred:
+            self.trace("lanes.fast_deferred", did=did, reason="prior_ask")
+        _, text = await one("fast") if cfg.get("fast") and not deferred else ("fast", "")
         fast = None
+        gate_held = False  # the proof gate (not a live-status topic or action claim) left nothing to say
         if text and current():
             held = bool(live_status.topics(request) or self.claims_work(text) or tiers.HANDOFF.search(text))
             if not held:
@@ -4029,7 +4036,7 @@ class Call:
                 # Held when nothing is left or the gate put in a record's line (a tool-free lane never speaks those).
                 gated = await self.gate_claims(did, text, "tier_fast")
                 split = lambda t: re.split(r"(?<=[.!?])\s+", " ".join(t.split()))  # noqa: E731
-                held = not gated.strip() or not set(split(gated)) <= set(split(text))
+                held = gate_held = not gated.strip() or not set(split(gated)) <= set(split(text))
                 text = text if held else gated
             if held:
                 self.trace("lanes.tier_claim_held", did=did, tier="fast")
@@ -4040,6 +4047,10 @@ class Call:
                 self.speak_for(did, text, lane=True)
                 self.trace("lanes.spoken", did=did, tier="fast", first=True, text=text)
 
+        if not fast and (gate_held or deferred) and current():
+            # Nothing was said for this ask: a slower tier speaks if its line is proven, else one honest line (200328 t=469).
+            await Call.tier_rescue(self, did, request, slow, one, current, began, fallback=gate_held)
+            return
         if not slow or not current():
             return
         if not fast:
@@ -4067,6 +4078,43 @@ class Call:
         finally:
             for job in jobs:
                 job.cancel()
+
+    async def tier_rescue(self, did, request, slow, one, current, began, fallback=True):
+        """The fast lane's answer was withheld (or sat out): speak the first slower-tier line that clears the proof
+        gate, else say once that nothing is on record. Hermes's own answer still speaks when it arrives. Never speaks
+        over anything already said for the ask, so unproven_claims and status_lines_per_min are untouched."""
+        spoke = lambda: bool(self.__dict__.get("spoken_for", {}).get(did))  # noqa: E731
+        extra = ""
+        if slow:
+            found = await self.recall_text(did, request, call_recall.LANE_WAIT)
+            extra = f"\n\n{found}" if found else ""
+        jobs = [asyncio.create_task(one(name, extra)) for name in slow]
+        said = False
+        try:
+            pending = set(jobs)
+            deadline = time.monotonic() + tiers.RESCUE_WAIT
+            while pending and not said and current() and not spoke():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                done, pending = await asyncio.wait(pending, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+                for job in done:
+                    name, text = job.result()
+                    text = " ".join((text or "").split())
+                    if (text and not said and current() and not spoke() and not self.claims_work(text)
+                            and not tiers.HANDOFF.search(text) and not tiers.CORRECTION.match(text.strip())
+                            and await self.gate_claims(did, text, "tier_rescue") == text and current() and not spoke()):
+                        said = True
+                        self.tier_speech[did] = TierSpeech(
+                            speech_scrub.scrub_speech(text, keep_commits=keeps_commits(self, did)), time.monotonic())
+                        self.speak_for(did, text, lane=True)
+                        self.trace("lanes.spoken", did=did, tier=name, rescue=True, text=text)
+        finally:
+            for job in jobs:
+                job.cancel()
+        if fallback and not said and current() and not spoke():
+            self.speak_for(did, tiers.NO_RECORD, lane=True)
+            self.trace("lanes.rescue_fallback", did=did, s=round(time.monotonic() - began, 3))
 
     def note_tier_speech(self, said):
         did = getattr(self, "latest_did", None)
