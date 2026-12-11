@@ -158,3 +158,25 @@ class CallWorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(spoken), 1, spoken)
             self.assertIn(want, spoken[0])
             self.assertFalse(call.claims_work(spoken[0]))
+
+    async def test_action_ask_gets_one_ack_and_never_spawns_swarm_side(self):
+        # #275 on main: tier_race read an undefined `action` (NameError) and swarm_side still spawned on actions.
+        for action, want_side in ((True, 0), (False, 1)):
+            call = live.Call(live.Manager(None), profile='fixture')
+            self.addAsyncCleanup(call.close, 'test')
+            spoken, side = [], []
+            call.speak_for = lambda did, text, lane=False: spoken.append(text)
+            call.latest_did = 'one'
+
+            async def swarm_side(did, request, context, began):
+                side.append(request)
+                return False
+
+            async def race(http, tier, bindings, context, request, **kw):
+                return "ACK: You want the TV switched; Hermes will report back.", 'haiku', 0.1, {}
+            with (patch.object(live.Call, 'swarm_side', lambda self, *a: swarm_side(*a)),
+                  patch.object(live, 'ACK_LANE_SECONDS', 2.0), patch.object(live.tiers, 'race', race)):
+                await call.tier_lanes('one', 'Switch the TV to HDMI 2', action=action)
+            self.assertEqual(len(side), want_side, (action, side))
+            if action:
+                self.assertEqual(len(spoken), 1, spoken)

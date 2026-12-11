@@ -3990,9 +3990,9 @@ class Call:
         # call alone took 2.4-5.7 s and planned nothing for most asks, which held a 0.4 s answer back (12-06). Whichever
         # speaks first owns the ask (spoken_for / tier_speech); a later verified swarm claim only adds what was not said.
         side = (asyncio.create_task(Call.swarm_side(self, did, request, context, began))
-                if getattr(self, "profile", "guest") != "guest" else None)
+                if getattr(self, "profile", "guest") != "guest" and not action else None)  # an action's work already runs
         try:
-            await Call.tier_race(self, did, request, lanes, cfg, context, chosen, began)
+            await Call.tier_race(self, did, request, lanes, cfg, context, chosen, began, action=action)
             if side:
                 await side  # claims still arriving are spoken until the swarm is done or the ask goes stale
         finally:
@@ -4002,7 +4002,7 @@ class Call:
     async def swarm_side(self, did, request, context, began) -> bool:
         return await swarm.up(self.manager.http) and await self.swarm_lanes(did, request, context, began)
 
-    async def tier_race(self, did, request, lanes, cfg, context, chosen, began):
+    async def tier_race(self, did, request, lanes, cfg, context, chosen, began, *, action=False):
         # An owner ask with a live-state, diagnosis, card or history facet is answered by key from role lanes; when no
         # key fits, the fast answer race below still runs.
         if (cfg and not action and getattr(self, "profile", "guest") != "guest" and hasattr(lanes, "roles_for")
