@@ -2554,9 +2554,29 @@ class Call:
             if isinstance(guest, GPTGuest):
                 guest.failed("setup_" + type(exc).__name__)
             else:
-                self.trace("guest.failed", error=type(exc).__name__, detail=str(exc)[:300])
+                from xai_secret import MintError
+
+                if self.guest is not guest:
+                    return
                 self.guest = None
-                await guest.close()
+                status = exc.status if isinstance(exc, MintError) else None
+                if isinstance(exc, MintError) and status is None:
+                    why = "this server has no xAI Voice API key"
+                elif status in (401, 403):
+                    why = "xAI did not accept this server's Voice API credentials"
+                else:
+                    why = "I couldn't connect to xAI Voice"
+                self.trace("guest.failed", error=type(exc).__name__,
+                           detail=str(exc) if isinstance(exc, MintError) else why)
+                try:
+                    await guest.close()
+                finally:
+                    while not self.closed:
+                        if self.heard_user and not self.floor_busy():
+                            if await needs_voice.speak(self, f"Grok couldn't join because {why}. We can keep talking."):
+                                self.trace("guest.notice_sent")
+                                break
+                        await self.sleep(0.2)
 
     def guest_context(self) -> str:
         """Full shared background for the Grok guest, not an append burst for GPT-Live."""
