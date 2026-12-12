@@ -530,7 +530,8 @@ class QuietLanesTests(CallHarness):
     async def test_active_mode_still_acks_and_starts_workers(self):
         call = await self.make_call()
         await self.run_action(call)
-        call.action_ack.assert_called_once()
+        call.tier_lanes.assert_called_once()  # the lane ACK (or the fixed one after 2 s) is spoken from tier_lanes
+        self.assertTrue(call.tier_lanes.call_args.kwargs.get("action"))
         call.call_workers.assert_called_once()
 
 
