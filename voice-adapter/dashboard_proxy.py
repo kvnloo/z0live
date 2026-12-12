@@ -5,9 +5,13 @@ from __future__ import annotations
 
 import asyncio
 import os
-from aiohttp import ClientConnectionError, ClientSession, ClientTimeout, WSMsgType, WSServerHandshakeError, web
+import sys
+import logging
+from aiohttp import ClientConnectionError, ClientSession, ClientTimeout, TCPConnector, WSMsgType, WSServerHandshakeError, web
 
 from voice_slots import Slots
+
+LOG = logging.getLogger("dashboard_proxy")
 
 VOICE_PATHS = {
     "/api/audio/voice-live/status",
@@ -116,10 +120,11 @@ async def http_proxy(request: web.Request) -> web.StreamResponse:
         if slots is not None:
             try:
                 async with slots.admit() as upstream:
-                    response = await forward_http(request, body, session, upstream)
-                    response.headers["X-Z0Live-Voice-Port"] = upstream.rsplit(":", 1)[1]
-                    return response
-            except (OSError, ValueError, TypeError, ClientConnectionError, TimeoutError):
+                    return await forward_http(
+                        request, body, session, upstream,
+                        {"X-Z0Live-Voice-Port": upstream.rsplit(":", 1)[1]},
+                    )
+            except (OSError, ValueError, TypeError, ClientConnectionError, TimeoutError, web.HTTPBadGateway):
                 raise web.HTTPServiceUnavailable(text="Voice adapter unavailable") from None
         upstream = os.environ.get("HERMES_MOBILE_VOICE_UPSTREAM", "").rstrip("/")
         if upstream:
@@ -127,26 +132,108 @@ async def http_proxy(request: web.Request) -> web.StreamResponse:
     return await forward_http(request, body, session, UPSTREAM_HTTP)
 
 
-async def forward_http(request, body, session, upstream):
-    async with session.request(
+def _seconds(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+# Bounded waits so one hung upstream handler can never pin a socket forever. A hung request answers 504 after
+# HEADER_TIMEOUT; a body that stalls mid-flight is cut after IDLE_TIMEOUT without bytes. Server-sent events are
+# exempt from the idle cut (they are quiet by design) and end when either side disconnects.
+CONNECT_TIMEOUT = _seconds("HERMES_PROXY_CONNECT_TIMEOUT", 10)
+HEADER_TIMEOUT = _seconds("HERMES_PROXY_HEADER_TIMEOUT", 60)
+IDLE_TIMEOUT = _seconds("HERMES_PROXY_IDLE_TIMEOUT", 60)
+DISCONNECT_POLL = 1.0
+STREAMING_TYPES = ("text/event-stream",)
+
+
+def _client_gone(request: web.Request) -> bool:
+    transport = request.transport
+    return transport is None or transport.is_closing()
+
+
+async def _next_chunk(request: web.Request, content, idle: float | None) -> bytes:
+    """Next upstream chunk (b'' at EOF). Raises TimeoutError after `idle` quiet seconds, ConnectionResetError
+    if the downstream client left while we were waiting."""
+    read = asyncio.ensure_future(content.readany())
+    waited = 0.0
+    try:
+        while True:
+            done, _ = await asyncio.wait({read}, timeout=DISCONNECT_POLL)
+            if done:
+                return read.result()
+            if _client_gone(request):
+                raise ConnectionResetError("client disconnected")
+            waited += DISCONNECT_POLL
+            if idle is not None and waited >= idle:
+                raise TimeoutError("upstream body stalled")
+    finally:
+        if not read.done():
+            read.cancel()
+            await asyncio.gather(read, return_exceptions=True)
+
+
+async def forward_http(request, body, session, upstream, extra_headers=None):
+    context = session.request(
         request.method,
         f"{upstream}{request.rel_url}",
         headers=upstream_headers(request),
         data=body or None,
         allow_redirects=False,
-    ) as response:
-        payload = await response.read()
+        auto_decompress=False,
+    )
+    try:
+        async with asyncio.timeout(HEADER_TIMEOUT):
+            response = await context.__aenter__()
+    except TimeoutError:
+        LOG.warning("upstream %s %s: no response headers in %ss", request.method, request.path, HEADER_TIMEOUT)
+        raise web.HTTPGatewayTimeout(text="Upstream timed out") from None
+    except (ClientConnectionError, OSError) as exc:
+        LOG.warning("upstream %s %s unreachable: %s", request.method, request.path, exc)
+        raise web.HTTPBadGateway(text="Upstream unavailable") from None
+    started = False
+    try:
         headers = {
             key: value
             for key, value in response.headers.items()
-            if key.lower() not in HOP_HEADERS and key.lower() != "content-length"
+            if key.lower() not in HOP_HEADERS
         }
-        return web.Response(status=response.status, body=payload, headers=headers)
+        headers.update(extra_headers or {})
+        streaming = response.content_type.lower() in STREAMING_TYPES
+        out = web.StreamResponse(status=response.status, reason=response.reason, headers=headers)
+        if "Content-Length" in response.headers and request.method != "HEAD":
+            out.content_length = int(response.headers["Content-Length"])
+        await out.prepare(request)
+        started = True
+        if request.method != "HEAD":
+            idle = None if streaming else IDLE_TIMEOUT
+            while chunk := await _next_chunk(request, response.content, idle):
+                await out.write(chunk)
+        await out.write_eof()
+        return out
+    except (ConnectionResetError, ClientConnectionError, TimeoutError, asyncio.CancelledError) as exc:
+        # Client left, upstream stalled, or we were cancelled: drop the upstream socket instead of pooling it.
+        response.close()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        LOG.info("proxy stream %s %s ended early: %r", request.method, request.path, exc)
+        if started:
+            if request.transport is not None:
+                request.transport.close()
+            return out
+        raise web.HTTPBadGateway(text="Upstream failed") from None
+    finally:
+        await context.__aexit__(None, None, None)
 
 
 async def client_context(app: web.Application):
-    timeout = ClientTimeout(total=None, connect=10, sock_read=None)
-    app["client"] = ClientSession(timeout=timeout)
+    # limit=0: no pool ceiling, so a pile of slow or streaming requests can't starve /login or /api/health
+    # (the default limit=100 is what wedged the front door). Hang protection comes from the timeouts above.
+    connector = TCPConnector(limit=0, keepalive_timeout=15, enable_cleanup_closed=sys.version_info < (3, 12, 7), force_close=False)
+    timeout = ClientTimeout(total=None, connect=CONNECT_TIMEOUT, sock_connect=CONNECT_TIMEOUT, sock_read=None)
+    app["client"] = ClientSession(timeout=timeout, connector=connector)
     yield
     await app["client"].close()
 
