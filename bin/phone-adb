@@ -22,7 +22,9 @@ PHONE_SERIAL = os.environ.get("PHONE_ADB_SERIAL") or _PHONE.get("serial")
 STATE = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "z0live/phone-adb.json"
 SDK_ADB = Path.home() / "android/sdk/platform-tools/adb"
 ADB = os.environ.get("PHONE_ADB_BIN") or (str(SDK_ADB) if SDK_ADB.is_file() else shutil.which("adb"))
-DEVICE_COMMANDS = {"shell", "exec-out", "install", "logcat", "get-state"}
+DEVICE_COMMANDS = {"shell", "exec-out", "install", "logcat", "get-state", "push"}
+# `push` is allowed for exactly one destination: the meal app's draft inbox (docs/MEAL-DRAFTS.md).
+MEAL_INBOX = re.compile(r"/sdcard/Android/data/com\.opennutritracker\.[A-Za-z0-9_.]+/files/meal-inbox/[A-Za-z0-9._-]{1,64}\.json")
 
 
 class PhoneIdentityError(RuntimeError):
@@ -173,6 +175,9 @@ def main():
         return 0
     if not args.args or args.args[0] not in DEVICE_COMMANDS:
         raise RuntimeError("Allowed device commands: " + ", ".join(sorted(DEVICE_COMMANDS)) + "; global adb/server options are refused")
+    if args.args[0] == "push" and not (len(args.args) == 3 and not args.args[1].startswith("-")
+                                       and MEAL_INBOX.fullmatch(args.args[2])):
+        raise RuntimeError("push is only allowed as: push LOCAL_FILE <meal-app inbox>/ID.json")
     return adb("-s", target(data["port"]), *args.args, capture=False, timeout=300).returncode
 
 
