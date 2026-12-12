@@ -3238,9 +3238,11 @@ class Call:
                 self.counts["host_delegation_repeat"] += 1
                 self.trace("delegation.repeat", did=did, caveat_only=True)
                 spoken.add(key)
+                self.trace("delegation.spoken", did=did, chars=len(answer), caveat_only=True)
                 self.speak_for(did, " ".join(answer.split()[len(before.split()):]), final=True)
                 return
         spoken.add(key)
+        self.trace("delegation.spoken", did=did, chars=len(answer))  # R34: the answer reached the voice; covers its lane cards
         self.speak_for(did, answer, final=True)
 
     async def offer_finding(self, did, text, *, action):
