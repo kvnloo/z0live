@@ -327,12 +327,12 @@ Run the guest's API-only Hermes host separately from the primary host on `:8644`
 ```sh
 Z0LIVE_HERMES_SOURCE="$HOME/.hermes/hermes-agent" \
 Z0LIVE_HERMES_BIN="$HOME/.hermes/hermes-agent/.hermes/bin/hermes" \
-python3 desktop/hermes_host.py --profile guest
+python3 desktop/hermes_host.py --profile "$GUEST_PROFILE"   # a sandboxed profile made for guests
 ```
 
-This binds `127.0.0.1:18644` and `HERMES_HOME=~/.hermes/profiles/guest` without starting messaging or
+This binds `127.0.0.1:18644` and `HERMES_HOME=$HOME/.hermes/profiles/$GUEST_PROFILE` without starting messaging or
 schedulers. Use a sandboxed profile made for guests, never the owner's: no memory, skills, MCP, credentials
-or host tools (on the Studio, the `guest` profile: `platform_toolsets.api_server: []`, `memory_enabled: false`).
+or host tools (e.g. `platform_toolsets.api_server: []`, `memory_enabled: false`).
 Set `voices.json` `profile` to the same name; the adapter reads `~/.config/z0live/guest-hosts/<profile>.key`. The host creates a private profile-specific API key. The guest uses a fresh Hermes voice session
 per call. It never falls back to the primary's chat if its host is unavailable. If you change the host's
 `--port`, match it with `Z0LIVE_GUEST_HOST_PORT` in the voice adapter.
@@ -344,7 +344,7 @@ answers in its own voice: "Hi, Tek here." Tek speaks as `ember`, PC as `cove`, a
 `sol`. "Remove Tek from the call" (or "Tek, you can go") ends the guest. Hermes says "Tek is off the call
 now." and drops anything Tek had not said yet. `voices.json` is never written. A profile can join only when
 it has `guest-hosts/<profile>.key` and a host port: `Z0LIVE_JOIN_HOSTS` (JSON `{name: port}`), else
-`~/.config/z0live/join-hosts.json`, else tek on `Z0LIVE_GUEST_HOST_PORT` (18644) plus `ask_bot.hosts()` (pc 18645).
+`~/.config/z0live/join-hosts.json`, else tek on `Z0LIVE_GUEST_HOST_PORT` (18644) plus `ask_bot.hosts()` (`Z0LIVE_ASK_HOSTS`, set in `.env.local`).
 Only one guest can be on a call. Real-session check: `.venv/bin/python live_join_probe.py OUT [tek|pc]` (writes
 report.json and phone.wav).
 

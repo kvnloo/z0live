@@ -353,7 +353,7 @@ def make_ask(cfg):
     def handle(args: Dict[str, Any], **_kw: Any) -> str:
         try:
             if _profile_name() == "guest":  # never: also gated by check_fn, this is the second lock
-                return json.dumps({"ok": False, "error": "the guest profile cannot message other bots"})
+                return json.dumps({"ok": False, "error": "guest callers cannot message other bots"})
             ask = _ask_module(_path(cfg("z0live_repo") or ROOT))
             return json.dumps(ask.ask(args.get("profile") or "", args.get("message") or "", call=args.get("call") or "",
                                       item=args.get("item") or "", by="agent", via="chat"))

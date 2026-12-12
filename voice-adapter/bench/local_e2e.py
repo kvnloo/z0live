@@ -40,8 +40,26 @@ from local_cascade import (CLAUSE, DEFER, LIQUID, RUNNER, Cascade as Engine, End
 RATE, ASR_RATE, FRAME = 48000, 16000, 960  # 20 ms frames
 LEVEL_ON = 800            # mobile_live.LEVEL_ON: s16 peak that counts as sound
 LEVEL_OFF_SECONDS = 0.3   # mobile_live.LEVEL_OFF_SECONDS
-SMART_TURN = Path(os.environ.get('SMART_TURN_ONNX', '/Volumes/storage/agents/poteto/z0live-e2e/models/'
-                                                    'smart-turn-v3.2-cpu.onnx'))
+
+
+def load_env_local(path=HERE.parents[1] / '.env.local'):
+    """KEY=value lines of the checkout's gitignored .env.local (machine-specific paths; see .env.example). The
+    environment wins; $HOME/$VAR in values expand."""
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return
+    for line in lines:
+        key, eq, value = line.strip().removeprefix('export ').partition('=')
+        if eq and key and not key.startswith('#'):
+            os.environ.setdefault(key.strip(), os.path.expandvars(value.strip().strip('\'"')))
+
+
+load_env_local()
+# The installed models (deploy/macos/local-voice.sh setup); Z0LIVE_LOCAL_VOICE_MODELS_SRC points at another copy.
+MODELS = Path(os.environ.get('Z0LIVE_LOCAL_VOICE_MODELS_SRC')
+              or Path.home() / '.local/share/z0live/local-voice/models')
+SMART_TURN = Path(os.environ.get('SMART_TURN_ONNX') or MODELS / 'smart-turn-v3.2-cpu.onnx')
 
 
 class Trace:
@@ -321,8 +339,7 @@ def parse(argv=None):
     ap.add_argument('--trim-lead', action='store_true', help='drop TTS leading silence')
     ap.add_argument('--threads', type=int, default=0,
                     help='CPU threads per model server (0 = server default); spinning servers can starve the loops')
-    ap.add_argument('--liquid-dir', type=Path, default=Path('/Volumes/storage/agents/poteto/z0live-e2e/models/'
-                                                            'lfm25-audio'))
+    ap.add_argument('--liquid-dir', type=Path, default=MODELS / 'lfm25-audio')
     ap.add_argument('--gemma', type=Path, default=Path.home() / '.local/share/z0live/models/gemma4-e4b.gguf')
     ap.add_argument('--llama-server', type=Path, default=Path.home() /
                     '.local/opt/llama.cpp/b12527/llama-b12527/llama-server')
