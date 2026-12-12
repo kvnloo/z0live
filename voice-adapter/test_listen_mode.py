@@ -87,6 +87,100 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(decision.mode_event["type"], "session.mode.state")
         self.assertEqual(decision.mode_event["mode"], "active")
 
+    # --- natural enter cues (L1): the owner talks, they do not recite commands ---------------------------------------
+    NATURAL_ENTER = (
+        "Uh, yeah. Can you just, uh, listen for a bit, and we're gonna discuss some ideas and brainstorm",
+        "No, you don't, you can, you can just keep listening, you don't have to talk yet, you could just listen to us brainstorm",
+        "Hey Hermes, can you listen for a while?",
+        "Could you please just listen",
+        "Would you stay quiet for a minute",
+        "Can you be quiet for now",
+        "You can be quiet.",
+        "You can just stay quiet while we talk",
+        "Okay, you don't have to talk right now",
+        "Hermes, you can just keep listening",
+        "Or, uh Silent Hill, no, no, GPT, you can be quiet again. I'm talking to Matt. Or Silent Hills.",
+        "wait wait chatgpt can you please be quiet for a second",
+        "okay so that's the plan for the app, and you can be quiet again while I finish this thought",
+    )
+    NATURAL_NOT_ENTER = (
+        "Can you listen to this song and tell me what you think",
+        "Can you listen in on the meeting tomorrow",
+        "Can you keep listening to the podcast and pull the quotes",
+        "Could you listen on the other channel",
+        "I told Matt you can be quiet if you want but he kept talking",
+        "If you can be quiet for a second I will explain the whole plan",
+        "I think the kids can be quiet when they have to be",
+        "We should add a keep listening button to the app",
+        "Do you listen to music while you work",
+        "The meeting was loud, nobody could stay quiet",
+        "Hermes, what's the weather tomorrow",
+        "Hey Hermes, can you check my calendar",
+        "Can you look into ad research and why people want brain rot",
+        "He said you can be quiet when you are at the library",
+        "Tell Matt he can be quiet",
+        "GPT is a great model and it is not quiet about its opinions",
+    )
+
+    def test_natural_phrases_enter_listening(self):
+        for text in self.NATURAL_ENTER:
+            self.assertEqual(lm.parse_command(text), "listening", text)
+
+    def test_natural_phrases_in_normal_conversation_never_switch(self):
+        for text in self.NATURAL_NOT_ENTER:
+            self.assertIsNone(lm.parse_command(text), text)
+
+    def test_natural_cues_never_exit_listening(self):
+        for text in ("Can you stop listening and just talk to me", "Hermes, we're back to active so reply to everything"):
+            self.assertNotEqual(lm.parse_command(text), "listening", text)
+
+    def test_natural_enter_respects_configured_assistant_names(self):
+        with patch.dict(os.environ, {"Z0LIVE_ASSISTANT_NAMES": "jarvis"}):
+            self.assertEqual(lm.parse_command("Jarvis, can you just keep listening"), "listening")
+            self.assertEqual(lm.parse_command("okay jarvis you can be quiet for now"), "listening")
+            self.assertIsNone(lm.parse_command("I told jarvis to listen to the podcast"))
+
+    def test_call_224142_owner_turns_replay(self):
+        """The 23 owner turns of call 224142 (2026-12-04): T1 and T5 enter listening, T9 keeps it, T17 is addressed."""
+        turns = (
+            "Yo, what's up",
+            "Uh, yeah. Can you just, uh, listen for a bit, and we're gonna discuss some ideas and brainstorm",
+            "Actual video. Okay, okay. Like a template all in front of you, Yeah. in real time Yeah. Everything else is like giving instructions. And then how does the game actually work?",
+            "Hey, you said it's choose your own adventure, like the narrator comes up with some random shit",
+            "Oh, I saw",
+            "No, you don't, you can, you can just keep listening, you don't have to talk yet, you could just listen to us brainstorm",
+            "Oh, it might be, or New Mexico too. Let's go",
+            "Bang, bang",
+            "Oh, I see. Okay, so it's literally people who watch Too Hot to Handle. Yeah. Too hot, yeah, whatever it's called.",
+            "Or, uh Silent Hill, no, no, GPT, you can be quiet again. I'm talking to Matt. Or Silent Hills. Yeah. Yeah, so like Yeah, survival and like you, when- when you make it Like it changes the story",
+            "See there's a study that Lego did back in the day to figure out how boys and girls play with toys differently",
+            "That's why women suck at making movies",
+            "Create a new project for this, make a new issue to track all the ideas for the Um the Earth game",
+            "Can you please look into ad research and Like why, like even when Matt and I were like ideating, we were like, yes, let's make brain rot.",
+            "We need to crack the algorithm, figure out why it is and then take figure out how to take advantage of it Can you read some books on",
+        )
+        s = lm.ListenSession("r22-224142", store=lm.BrainstormStore("r22-224142", Path(tempfile.mkdtemp())))
+        kinds = []
+        for text in turns:
+            d = s.owner_turn(text)
+            kinds.append((d.kind, s.mode))
+        self.assertEqual(kinds[0], ("active", "active"))  # "Yo, what's up" before the cue
+        self.assertEqual(kinds[1], ("command", "listening"))  # T1 enters listening
+        self.assertEqual(s.mode, "listening")
+        for i in (2, 3, 4, 6, 7, 8, 10, 11):
+            self.assertEqual(kinds[i][1], "listening", i)
+            self.assertNotEqual(kinds[i][0], "active", i)
+        self.assertEqual(kinds[5][1], "listening")  # T5: already quiet, still quiet
+        self.assertEqual(kinds[9][1], "listening")  # T9: the mid-turn quiet cue changes nothing
+        self.assertNotEqual(kinds[9][0], "command")  # ...and the long turn is still mined for notes
+        self.assertEqual(kinds[13], ("addressed", "listening"))  # T17: an explicit ask is still answered
+
+    def test_mid_utterance_quiet_cue_enters_from_active(self):
+        s = lm.ListenSession("r22-t9", store=lm.BrainstormStore("r22-t9", Path(tempfile.mkdtemp())))
+        d = s.owner_turn("Or, uh Silent Hill, no, no, GPT, you can be quiet again. I'm talking to Matt. Or Silent Hills.")
+        self.assertEqual((d.kind, s.mode), ("command", "listening"))
+        self.assertEqual((d.mode_event or {}).get("mode"), "listening")
+
     def test_just_listen_while_paired_keeps_the_pairing(self):
         s = lm.ListenSession("c3", store=lm.BrainstormStore("c3", Path(tempfile.mkdtemp())))
         s.set_mode("paired")
