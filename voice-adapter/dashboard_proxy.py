@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import logging
+from pathlib import Path
 from aiohttp import ClientConnectionError, ClientSession, ClientTimeout, TCPConnector, WSMsgType, WSServerHandshakeError, web
 
 from voice_slots import Slots
@@ -25,10 +27,45 @@ VOICE_SLOTS = web.AppKey("voice_slots", Slots)
 UPSTREAM_HOST = os.environ.get("HERMES_DASHBOARD_UPSTREAM", "127.0.0.1:9119")
 UPSTREAM_HTTP = f"http://{UPSTREAM_HOST}"
 UPSTREAM_WS = f"ws://{UPSTREAM_HOST}"
+_DEFAULT_UPSTREAM_HOST = UPSTREAM_HOST
+_DEFAULT_UPSTREAM_HTTP = UPSTREAM_HTTP
 # HERMES_PROXY_FORWARDED_PROTO: the scheme the app really uses. The dashboard trusts loopback proxies and
 # marks session cookies Secure when this says https; an http:// client (the Studio front door) then never
 # returns them and every /api/auth/ws-ticket fails with no_cookie. The desktop host sits behind tailscale serve TLS.
 FORWARDED_PROTO = os.environ.get("HERMES_PROXY_FORWARDED_PROTO", "https")
+# Blue/green dashboard slots: the deployer flips `route.json` ({"active": 9119|9120}) atomically and this proxy
+# re-reads it per request (mtime-cached), so an upgrade boots the standby slot, flips, and never drops a request.
+# Missing, corrupt or out-of-range route => the static upstream above (fail-safe, never a 5xx from the proxy itself).
+DASHBOARD_PORTS = (9119, 9120)
+DASHBOARD_SLOTS_DIR = Path(os.environ.get("Z0LIVE_DASHBOARD_SLOTS", str(Path.home() / ".local/share/z0live/dashboard-slots")))
+
+
+class DashboardRoute:
+    def __init__(self, directory: Path = DASHBOARD_SLOTS_DIR, fallback: str | None = None):
+        self.path = Path(directory) / "route.json"
+        self.fallback = fallback
+        self._stamp = None
+
+    def _default(self) -> str:
+        return self.fallback or UPSTREAM_HOST
+
+    def host(self) -> str:
+        try:
+            stat = self.path.stat()
+            stamp = (stat.st_mtime_ns, stat.st_ino, stat.st_size)
+            if stamp != self._stamp:
+                active = json.loads(self.path.read_text())["active"]
+                if type(active) is not int or active not in DASHBOARD_PORTS:
+                    raise ValueError("invalid dashboard route")
+                self._host, self._stamp = f"127.0.0.1:{active}", stamp
+            return self._host
+        except (OSError, ValueError, KeyError, TypeError):
+            self._stamp = None
+            return self._default()
+
+
+DASHBOARD_ROUTE = web.AppKey("dashboard_route", DashboardRoute)
+
 HOP_HEADERS = {
     "connection",
     "keep-alive",
@@ -41,18 +78,30 @@ HOP_HEADERS = {
 }
 
 
-def upstream_headers(request: web.Request) -> dict[str, str]:
+def upstream_headers(request: web.Request, host: str | None = None) -> dict[str, str]:
+    host = host or UPSTREAM_HOST
     headers = {
         key: value
         for key, value in request.headers.items()
         if key.lower() not in HOP_HEADERS
         and key.lower() not in {"host", "origin", "content-length"}
     }
-    headers["Host"] = UPSTREAM_HOST
-    headers["Origin"] = UPSTREAM_HTTP
+    headers["Host"] = host
+    headers["Origin"] = f"http://{host}"
     headers["X-Forwarded-Host"] = request.host
     headers["X-Forwarded-Proto"] = FORWARDED_PROTO
     return headers
+
+
+def dashboard_host(request: web.Request) -> str:
+    route = request.app.get(DASHBOARD_ROUTE)
+    if route is not None:
+        return route.host()
+    if UPSTREAM_HOST != _DEFAULT_UPSTREAM_HOST:
+        return UPSTREAM_HOST
+    if UPSTREAM_HTTP != _DEFAULT_UPSTREAM_HTTP:
+        return UPSTREAM_HTTP.split("://", 1)[-1].rstrip("/")
+    return UPSTREAM_HOST
 
 
 async def websocket_proxy(request: web.Request) -> web.StreamResponse:
@@ -61,11 +110,12 @@ async def websocket_proxy(request: web.Request) -> web.StreamResponse:
         for value in request.headers.get("Sec-WebSocket-Protocol", "").split(",")
         if value.strip()
     )
+    host = dashboard_host(request)
     headers = {
-        key: value for key, value in upstream_headers(request).items()
+        key: value for key, value in upstream_headers(request, host).items()
         if not key.lower().startswith("sec-websocket-")
     }
-    upstream_url = f"{UPSTREAM_WS}{request.rel_url}"
+    upstream_url = f"ws://{host}{request.rel_url}"
     session: ClientSession = request.app["client"]
     try:
         upstream = await session.ws_connect(
@@ -129,7 +179,11 @@ async def http_proxy(request: web.Request) -> web.StreamResponse:
         upstream = os.environ.get("HERMES_MOBILE_VOICE_UPSTREAM", "").rstrip("/")
         if upstream:
             return await forward_http(request, body, session, upstream)
-    return await forward_http(request, body, session, UPSTREAM_HTTP)
+    host = dashboard_host(request)
+    return await forward_http(
+        request, body, session, f"http://{host}",
+        {"X-Z0Live-Dashboard-Port": host.rsplit(":", 1)[1]}, host,
+    )
 
 
 def _seconds(name: str, default: float) -> float:
@@ -175,11 +229,11 @@ async def _next_chunk(request: web.Request, content, idle: float | None) -> byte
             await asyncio.gather(read, return_exceptions=True)
 
 
-async def forward_http(request, body, session, upstream, extra_headers=None):
+async def forward_http(request, body, session, upstream, extra_headers=None, header_host=None):
     context = session.request(
         request.method,
         f"{upstream}{request.rel_url}",
-        headers=upstream_headers(request),
+        headers=upstream_headers(request, header_host or UPSTREAM_HOST),
         data=body or None,
         allow_redirects=False,
         auto_decompress=False,
@@ -238,8 +292,10 @@ async def client_context(app: web.Application):
     await app["client"].close()
 
 
-def make_app(slots=None):
+def make_app(slots=None, route=None):
     app = web.Application(client_max_size=64 * 1024 * 1024)
+    if route is not None:
+        app[DASHBOARD_ROUTE] = route
     if slots is not None:
         app[VOICE_SLOTS] = slots
     app.cleanup_ctx.append(client_context)
@@ -249,7 +305,7 @@ def make_app(slots=None):
 
 def main() -> None:
     directory = os.environ.get("Z0LIVE_VOICE_SLOTS")
-    app = make_app(Slots(directory) if directory else None)
+    app = make_app(Slots(directory) if directory else None, DashboardRoute())
     # HERMES_PROXY_HOSTS: comma list of bind addresses; add the k3s cni0 gateway so the
     # Tailscale operator's ingress pod on the desktop host can reach this proxy. Default stays loopback-only.
     hosts = [h for h in os.environ.get("HERMES_PROXY_HOSTS", "127.0.0.1").split(",") if h]
