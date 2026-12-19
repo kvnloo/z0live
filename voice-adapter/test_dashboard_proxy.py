@@ -140,7 +140,7 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 404)
 
     async def test_unreachable_upstream_is_502(self):
-        with patch.object(proxy, "UPSTREAM_HTTP", "http://127.0.0.1:9"):
+        with patch.object(proxy, "UPSTREAM_HOST", "127.0.0.1:9"):
             async with self.http.get(self.url("/login")) as response:
                 self.assertEqual(response.status, 502)
 
@@ -148,6 +148,59 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
         async with self.http.ws_connect(self.url("/api/ws")) as sock:
             await sock.send_str("hi")
             self.assertEqual((await asyncio.wait_for(sock.receive(), 2)).data, "echo:hi")
+
+
+class DashboardRouteTests(unittest.IsolatedAsyncioTestCase):
+    """Blue/green: the proxy follows dashboard-slots/route.json and fails safe to the static upstream."""
+
+    async def asyncSetUp(self):
+        import json, tempfile
+        from pathlib import Path
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.json = json
+
+        def slot(name):
+            async def root(request):
+                return web.json_response({"slot": name, "host": request.headers["Host"]})
+            app = web.Application()
+            app.router.add_get("/", root)
+            return app
+
+        self.blue = await self.enterAsyncContext(TestServer(slot("blue")))
+        self.green = await self.enterAsyncContext(TestServer(slot("green")))
+        self.ports = {"blue": self.blue.port, "green": self.green.port}
+        for target, value in (("DASHBOARD_PORTS", (self.blue.port, self.green.port)), ("UPSTREAM_HOST", f"127.0.0.1:{self.blue.port}")):
+            patcher = patch.object(proxy, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.front = await self.enterAsyncContext(TestServer(proxy.make_app(route=proxy.DashboardRoute(self.dir))))
+        self.http = await self.enterAsyncContext(ClientSession(timeout=ClientTimeout(total=5)))
+
+    def write(self, text):
+        (self.dir / "route.json").write_text(text)
+
+    async def hit(self):
+        async with self.http.get(str(self.front.make_url("/"))) as response:
+            return response.status, await response.json(), response.headers.get("X-Z0Live-Dashboard-Port")
+
+    async def test_follows_route_flip_without_restart(self):
+        self.write(self.json.dumps({"active": self.green.port}))
+        status, body, header = await self.hit()
+        self.assertEqual((status, body["slot"], header), (200, "green", str(self.green.port)))
+        self.assertEqual(body["host"], f"127.0.0.1:{self.green.port}")
+        self.write(self.json.dumps({"active": self.blue.port}) + "\n")
+        status, body, header = await self.hit()
+        self.assertEqual((status, body["slot"], header), (200, "blue", str(self.blue.port)))
+
+    async def test_missing_corrupt_or_foreign_route_fails_safe_to_static_upstream(self):
+        self.assertEqual((await self.hit())[1]["slot"], "blue")  # no route.json
+        for bad in ("{not json", "[]", "{}", '{"active": "9120"}', '{"active": true}', '{"active": 1234}'):
+            self.write(self.json.dumps({"active": self.green.port}))
+            self.assertEqual((await self.hit())[1]["slot"], "green")
+            self.write(bad)
+            self.assertEqual((await self.hit())[1]["slot"], "blue", bad)
 
 
 if __name__ == "__main__":
