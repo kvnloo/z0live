@@ -27,6 +27,8 @@ VOICE_SLOTS = web.AppKey("voice_slots", Slots)
 UPSTREAM_HOST = os.environ.get("HERMES_DASHBOARD_UPSTREAM", "127.0.0.1:9119")
 UPSTREAM_HTTP = f"http://{UPSTREAM_HOST}"
 UPSTREAM_WS = f"ws://{UPSTREAM_HOST}"
+_DEFAULT_UPSTREAM_HOST = UPSTREAM_HOST
+_DEFAULT_UPSTREAM_HTTP = UPSTREAM_HTTP
 # HERMES_PROXY_FORWARDED_PROTO: the scheme the app really uses. The dashboard trusts loopback proxies and
 # marks session cookies Secure when this says https; an http:// client (the Studio front door) then never
 # returns them and every /api/auth/ws-ticket fails with no_cookie. The desktop host sits behind tailscale serve TLS.
@@ -93,7 +95,13 @@ def upstream_headers(request: web.Request, host: str | None = None) -> dict[str,
 
 def dashboard_host(request: web.Request) -> str:
     route = request.app.get(DASHBOARD_ROUTE)
-    return route.host() if route is not None else UPSTREAM_HOST
+    if route is not None:
+        return route.host()
+    if UPSTREAM_HOST != _DEFAULT_UPSTREAM_HOST:
+        return UPSTREAM_HOST
+    if UPSTREAM_HTTP != _DEFAULT_UPSTREAM_HTTP:
+        return UPSTREAM_HTTP.split("://", 1)[-1].rstrip("/")
+    return UPSTREAM_HOST
 
 
 async def websocket_proxy(request: web.Request) -> web.StreamResponse:
