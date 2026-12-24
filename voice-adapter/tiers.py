@@ -313,6 +313,10 @@ async def race(http, tier, bindings, context, request, *, choices=None):
     jobs, seen = {}, {}
     for binding, role in plan(request, bindings):
         model, router = binding["model"], is_router(binding)
+        if router and choices:
+            # R34: a router lane gets SYSTEM only (no options) and any router answer is rejected as "not a reply key"
+            # below, so in choice mode it can never win. Do not send the request to a third-party host for nothing.
+            continue
         if router:
             # A router lane goes to third-party free hosts: it gets the request only, never the brief, TV or call.
             prompt = SYSTEM.format(tier=tier)
