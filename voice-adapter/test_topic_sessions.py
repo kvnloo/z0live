@@ -129,18 +129,12 @@ class HoldTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RouterTests(unittest.TestCase):
-    def test_route_remembers_the_last_named_group_and_admit_caps_depth(self):
+    def test_route_remembers_the_last_named_group(self):
         r = ts.Router(groups=G)
         self.assertEqual(r.route("send me grok link for oauth", now=0)[0].key, "grok")
         self.assertEqual(r.route("??", now=30)[0].key, "grok")
         self.assertEqual(r.route("what time is it", now=1000)[0].key, "general")
         self.assertEqual(r.last, "grok", "general never becomes the sticky group")
-        with patch.object(ts, "DEPTH", 2):
-            self.assertTrue(r.admit("grok"))
-            self.assertTrue(r.admit("grok"))
-            self.assertFalse(r.admit("grok"), "a third concurrent request goes beside the chat")
-            r.release("grok")
-            self.assertTrue(r.admit("grok"))
 
     def test_day_session_is_stable_per_group_and_day(self):
         g = G[0]
@@ -155,9 +149,10 @@ class Dashboard:
     """A fake dashboard /api/ws holding titled chats: session.list {title}, session.create, session.resume,
     prompt.submit (running chats answer queued), and the turn's events."""
 
-    def __init__(self, titled=None, running=False, fail=None):
+    def __init__(self, titled=None, running=False, fail=None, hold=None):
         self.titled = dict(titled or {})  # title -> stored id
         self.running, self.fail = running, fail
+        self.hold = hold  # an asyncio.Event: each submitted turn keeps running until it is set
         self.seen, self.created = [], []
 
     async def handler(self, request):
@@ -186,6 +181,8 @@ class Dashboard:
             elif m == "prompt.submit":
                 live_id = p["session_id"]
                 await reply({"status": "queued" if self.running else "streaming"})
+                if self.hold:
+                    await self.hold.wait()
                 events = ([("message.complete", "the running turn's answer")] if self.running else [])
                 events += [("message.start", ""), ("message.complete", f"answer to: {p['text'][-40:]}")]
                 for kind, text in events:
@@ -249,23 +246,25 @@ class AskTopicTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((stored, created), ("tip9", False))
         self.assertNotIn("session.list", [m for m, _ in dash.seen])
 
-    async def test_a_busy_chat_queues_the_request_and_returns_its_own_answer_not_the_running_turns(self):
+    async def test_a_chat_running_a_turn_typed_elsewhere_is_busy_and_gets_no_submit(self):
         async with Dashboard({"z0live · Grok and xAI": "tip7"}, running=True) as dash:
-            (text, _, _), _ = await self.ask(dash)
-        self.assertEqual(text, "answer to: req")
-        self.assertTrue(all(p.get("queued") for m, p in dash.seen if m == "prompt.submit"), "never a steer")
+            with self.assertRaises(ts.Busy):
+                await self.ask(dash)
+        self.assertNotIn("prompt.submit", [m for m, _ in dash.seen], "never queued behind, never a steer")
 
-    async def test_three_first_asks_at_once_make_one_chat_and_three_answers(self):
+    async def test_three_first_asks_at_once_make_one_chat_and_the_others_are_busy_at_once(self):
         ts._TITLED.clear()
         async with Dashboard() as dash:
             async with ClientSession() as http:
                 outs = await asyncio.wait_for(asyncio.gather(*(
-                    ts.ask_topic(http, dash.url, "tok", "tek", GROK, lambda c, i=i: f"req {i}") for i in range(3))), 5)
+                    ts.ask_topic(http, dash.url, "tok", "tek", GROK, lambda c, i=i: f"req {i}") for i in range(3)),
+                    return_exceptions=True), 5)
         self.assertEqual(len(dash.created), 1, "one chat for the burst, not one each")
-        self.assertEqual({stored for _, stored, _ in outs}, {"stored1"})
-        self.assertEqual([created for _, _, created in outs].count(True), 1)
-        self.assertEqual(sorted(text for text, _, _ in outs), [f"answer to: req {i}" for i in range(3)])
-        self.assertEqual(len([m for m, _ in dash.seen if m == "prompt.submit"]), 3, "none dropped")
+        answered = [o for o in outs if not isinstance(o, BaseException)]
+        self.assertEqual([(text, stored, created) for text, stored, created in answered],
+                         [("answer to: req 0", "stored1", True)])
+        self.assertEqual([type(o) for o in outs[1:]], [ts.Busy, ts.Busy], "they run beside the chat, not after it")
+        self.assertEqual(len([m for m, _ in dash.seen if m == "prompt.submit"]), 1)
 
     async def test_a_refusal_before_the_submit_is_not_started(self):
         for method in ("session.list", "session.create", "prompt.submit"):
@@ -279,7 +278,7 @@ class AskTopicTests(unittest.IsolatedAsyncioTestCase):
 
 class CallTopicTests(unittest.IsolatedAsyncioTestCase):
     """mobile_live: a call's requests go to their group's chat; the group's chat is reused across requests; a burst
-    past DEPTH or a refused submit runs beside the chat as before; never a second run after a submit."""
+    while the chat runs a turn, or after a refused submit, runs beside the chat; never a second run after a submit."""
 
     async def call(self):
         call = live.Call(live.Manager(None), profile='tek')
@@ -310,29 +309,9 @@ class CallTopicTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((call.counts["topic_turns"], call.counts["topic_chats_created"]), (3, 1))
         self.assertEqual(call.hermes_path["d1"], "topic")
 
-    async def test_past_depth_or_refused_it_runs_beside_the_chat_and_never_twice(self):
-        call = await self.call()
-        gate = asyncio.Event()
-        ran = []
-
-        async def ask_topic(http, url, token, profile, group, compose, known="", on_submit=None, on_delta=None):
-            ran.append("topic")
-            await gate.wait()
-            return "topic answer", "stored", True
-
+    async def test_refused_it_runs_beside_the_chat_and_never_twice(self):
         async def background(http, token, profile, sid, request, on_receipt=None):
-            ran.append("background")
             return "background answer"
-        with patch.object(live.topic_sessions, 'ask_topic', ask_topic), patch.object(live.topic_sessions, 'DEPTH', 1), \
-                patch.object(live.chat_continuity, 'ask_background', background), \
-                patch.object(live.chat_continuity, 'chat_memory', return_value=""):
-            first = asyncio.ensure_future(call.ask_chat_slot("d1", "grok link", "anchor1"))
-            await asyncio.sleep(0.05)
-            self.assertEqual(await call.ask_chat_slot("d2", "grok link again", "anchor1"), "background answer")
-            gate.set()
-            self.assertEqual(await first, "topic answer")
-        self.assertEqual(ran, ["topic", "background"])
-        self.assertEqual(call.counts["topic_overflow"], 1)
 
         async def refused(*a, **k):
             raise ts.NotStarted("session.create: agent still starting")
@@ -350,6 +329,37 @@ class CallTopicTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(live.chat_continuity, 'ask_background', bg):
             with self.assertRaises(RuntimeError):
                 await call2.ask_chat_slot("d2", "grok link", "anchor1")
+
+    async def test_a_second_ask_while_the_groups_chat_runs_a_turn_answers_beside_it_without_waiting(self):
+        # Call 123234 (11-30): asks about one project waited 57-216 s for the group chat's running turn, because
+        # the chat's lock was held for the whole turn and admission only counted this call's own requests. The
+        # second ask, from this call or another call on the same adapter, now runs beside the chat at once.
+        ts._TITLED.clear()
+        ts._OPENING.clear()
+        hold = asyncio.Event()
+
+        async def background(http, token, profile, sid, request, on_receipt=None):
+            return "background answer"
+        async with Dashboard({"z0live · Grok and xAI": "tip7"}, hold=hold) as dash, ClientSession() as http:
+            calls = [await self.call() for _ in range(2)]
+            for call in calls:
+                call.manager.http = http
+            with patch.object(live.chat_continuity, 'WS', dash.url), \
+                    patch.object(live.chat_continuity, 'ask_background', background), \
+                    patch.object(live.chat_continuity, 'chat_memory', return_value=""):
+                first = asyncio.ensure_future(calls[0].ask_chat_slot("d1", "grok link", "anchor1"))
+                while not any(m == "prompt.submit" for m, _ in dash.seen):
+                    await asyncio.sleep(0.01)  # the first ask's turn is running in the group's chat
+                for call, did in ((calls[0], "d2"), (calls[1], "e1")):
+                    began = asyncio.get_running_loop().time()
+                    answer = await asyncio.wait_for(call.ask_chat_slot(did, "is grok signed in", "anchor1"), 10)
+                    waited = asyncio.get_running_loop().time() - began
+                    self.assertEqual(answer, "background answer")
+                    self.assertLess(waited, 1.0, f"{did} waited {waited:.2f} s behind the running turn")
+                    self.assertEqual(call.counts["topic_overflow"], 1)
+                hold.set()
+                self.assertTrue((await first).endswith("grok link"), "the first ask gets its own chat answer")
+        self.assertEqual(len([m for m, _ in dash.seen if m == "prompt.submit"]), 1, "one turn in the chat")
 
     async def test_off_switch_keeps_one_background_agent_per_request(self):
         call = await self.call()
