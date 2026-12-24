@@ -204,6 +204,26 @@ class StateTests(Env):
         self.assertEqual(calls[-1]["heard"], "word 19")
         self.assertGreaterEqual(s.failures, 1)
 
+    def test_a_slow_desk_still_gets_every_task_change(self):
+        sent, gate = [], threading.Event()
+
+        def slow(body):
+            gate.wait(2)
+            sent.append(body)
+
+        s = rt.RippleState(sender=slow)
+        s.delegation("a", "layout", "running")
+        s.delegation("b", "playback", "running")
+        for i in range(20):
+            s.observe([{"type": "user_transcript", "text": f"word {i}", "data": {"final": False}}])
+        s.delegation("a", "layout", "completed")
+        gate.set()
+        self.assertTrue(s.flush())
+        time.sleep(0.05)
+        tasks = [(b["delegation"]["id"], b["delegation"]["status"]) for b in sent]
+        self.assertEqual(list(dict.fromkeys(tasks)), [("a", "running"), ("b", "running"), ("a", "completed")])
+        self.assertLess(len(sent), 6)  # transcripts still collapse to the newest
+
     def test_tap_mirrors_accepted_batches_into_ripple(self):
         add = MagicMock(return_value={"ok": True, "accepted": 1})
         wrapped = rt.tap(add)
