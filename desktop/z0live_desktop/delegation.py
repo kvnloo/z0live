@@ -406,6 +406,7 @@ class Delegator:
             return False
         active.get("hermes", self.hermes).stop(active["run_id"])
         self.save(active["delegation_id"], status="cancelled")
+        self._show(active["delegation_id"], "cancelled")
         LOG.info("cancelled run=%s on owner request", active["run_id"])
         return True
 
@@ -679,6 +680,7 @@ class Delegator:
         marks.update(observed)
         if call.closed.is_set():
             self.save(did, status="ended_unspoken", marks=marks)
+            self._show(did, "ended")
             return
         if answer:
             self.finish(call, did, answer, "completed", marks)
@@ -720,6 +722,9 @@ class Delegator:
             sent = call.append(did, bp.final_message(text))
         self.save(did, status=status if sent else status + "_unspoken", final=text[:16000],
                   marks=marks)
+        self._show(did, status)
+
+    def _show(self, did, status):
         from . import ripple_tools
         ripple_tools.state().delegation(did, self._title(did), status)
 
@@ -801,6 +806,7 @@ class Delegator:
                     superseded = None
             if superseded:
                 self.save(superseded, status="merged")
+                self._show(superseded, "merged")
             marks["steered"] = time.time()
             self.save(did, run_id=active["run_id"], status="steered", marks=marks)
             return

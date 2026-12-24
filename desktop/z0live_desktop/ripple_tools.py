@@ -351,14 +351,14 @@ def drop_to_room_command(text: str) -> dict | None:
 # -- live call state -> Ripple ------------------------------------------------------------
 
 class RippleState:
-    """Broker events -> one call state, posted newest-wins on a daemon thread."""
+    """Broker events -> one call state, posted newest-wins on a daemon thread (task changes are never skipped)."""
 
     def __init__(self, sender=None, min_gap: float = 0.0):
         self.sender = sender or (lambda body: post("/api/desk/voice-state", body, timeout=3.0))
         self.min_gap = min_gap
         self.lock = threading.Lock()
         self.wake = threading.Condition(self.lock)
-        self.pending: dict | None = None
+        self.pending: list[dict] = []
         self.state: dict = {"phase": "idle"}
         self.thread: threading.Thread | None = None
         self.sent = 0
@@ -430,7 +430,11 @@ class RippleState:
 
     def _queue(self) -> None:
         with self.wake:
-            self.pending = self.body()
+            body = self.body()
+            if self.pending and self.pending[-1].get("delegation") == body.get("delegation"):
+                self.pending[-1] = body
+            else:
+                self.pending.append(body)
             if self.thread is None or not self.thread.is_alive():
                 self.thread = threading.Thread(target=self._run, name="ripple-state", daemon=True)
                 self.thread.start()
@@ -439,12 +443,12 @@ class RippleState:
     def _run(self) -> None:
         while True:
             with self.wake:
-                if self.pending is None:
+                if not self.pending:
                     self.wake.wait(30)
-                    if self.pending is None:
+                    if not self.pending:
                         self.thread = None
                         return
-                body, self.pending = self.pending, None
+                body = self.pending.pop(0)
             try:
                 self.sender(body)
                 self.sent += 1
@@ -459,7 +463,7 @@ class RippleState:
         end = time.time() + timeout
         while time.time() < end:
             with self.lock:
-                if self.pending is None:
+                if not self.pending:
                     return True
             time.sleep(0.01)
         return False

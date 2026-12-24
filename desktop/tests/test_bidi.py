@@ -513,6 +513,8 @@ class DelegatorTests(StoreCase):
         gate = threading.Event()
         hermes = FakeHermes(gate=gate)
         delegator = Delegator(self.store, hermes=hermes, router=NoRoute())
+        shown = []
+        delegator._show = lambda did, status: shown.append((did, status))
         call = FakeCall(self.sid)
         delegator.delegate(call, "item_1", "Check the build")
         self.assertTrue(self.wait(lambda: self.sid in delegator.active))
@@ -528,6 +530,7 @@ class DelegatorTests(StoreCase):
         self.assertFalse([t for _, t, c in call.appended if c is None], "no stale final speech")
         statuses = {d["id"]: d["status"] for d in delegator.trace(self.sid)}
         self.assertEqual(statuses["item_1"], "merged")
+        self.assertEqual(shown, [("item_1", "merged"), ("item_2", "cancelled")])
 
     def test_failed_work_is_reported_honestly(self):
         delegator = Delegator(self.store, hermes=FakeHermes(output="", status="failed"), router=NoRoute())
