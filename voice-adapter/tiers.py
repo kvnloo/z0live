@@ -118,16 +118,28 @@ def correction(prior, text, *, hermes=False):
 SYSTEM = owner.fill("You are the {tier} lane on the owner's live voice call; what you write may be spoken aloud. Answer in one or "
           "two short spoken sentences, most important fact first. Answer general knowledge, math and reasoning "
           "yourself. For the owner's own plans and facts use only the conversation and context below. If the request "
-          "asks for an action, reply exactly SKIP; Hermes handles actions. Never say you or Hermes can't see or "
-          "control his screen, TV, phone or apps, and never tell him to do the step himself. If you lack evidence, "
-          "reply exactly SKIP. You have no tools; never claim or imply "
-          "anyone started, completed or verified the action. Reply exactly SKIP when a question needs unavailable "
-          "live data such as weather, news or the state of his builds, devices, installs, IP addresses, "
-          "services or settings (the context below is history and can be hours old, so never state those from it); "
-          "or asks a personal fact that "
-          "is not in the context. Never invent numbers or claim something worked. Exception: when the context "
+          "asks for an action, a screen, TV, phone or device check, or live data such as weather, news, status or the "
+          "state of his builds, installs, IP addresses, services or settings, Hermes does that work with tools and is "
+          "already on it: reply ACK: then one short sentence that restates what he asked and says Hermes will report "
+          "back, then at most one true sentence of context from below. An ACK has no numbers and never says anything "
+          "started, finished, worked or was found. Never say you or Hermes can't see or control his screen, TV, phone "
+          "or apps, and never tell him to do the step himself. Reply exactly SKIP only for a personal fact that is not "
+          "in the context. Never invent numbers or claim something worked. Exception: when the context "
           "below includes 'Live TV agent jobs' or what his TV shows, that IS live data: answer questions about background jobs, "
           "lane results and the TV screen from it, naming how old a result is.")
+ACK = re.compile(r"^\W*ACK\s*:\s*(.*)$", re.I | re.S)
+# An ACK is a promise to report, never a result: no digits, no done/started/found words.
+ACK_CLAIMS = re.compile(r"\d|\b(?:done|finished|completed|fixed|started|launched|installed|deployed|found|worked|"
+                        r"verified|confirmed|running|operational|ready)\b", re.I)
+
+
+def ack_of(text: str):
+    """None when `text` is not an ACK. Else its one safe spoken line, or '' when it claims work or hands the step back."""
+    m = ACK.match(text or "")
+    if not m:
+        return None
+    line = " ".join(m.group(1).split())
+    return line if line and len(line) <= MAX_SPOKEN and not ACK_CLAIMS.search(line) and not HANDOFF.search(line) else ""
 
 
 def load() -> dict:
@@ -317,8 +329,9 @@ async def race(http, tier, bindings, context, request, *, choices=None):
             # A router lane goes to third-party free hosts: it gets the request only, never the brief, TV or call.
             prompt = SYSTEM.format(tier=tier)
         else:
+            nothing = "reply SKIP." if choices else "answer the ask plainly, or ACK: it, per the rules above."
             prompt = head + (f"\nYour lane's role: {role.name}. {role.brief}. If your role has nothing to add, "
-                             "reply SKIP." if role else "") + ("\n\n" + context if context else "")
+                             + nothing if role else "") + ("\n\n" + context if context else "")
         label = f"{model} ({role.name})" if role else model
         seen[label] = seen.get(label, 0) + 1
         label += f"#{seen[label]}" if seen[label] > 1 else ""
@@ -338,6 +351,12 @@ async def race(http, tier, bindings, context, request, *, choices=None):
                     errors[label] = str(exc)[:160]
                     continue
                 text = out["text"]
+                ack = None if choices else ack_of(text)
+                if ack is not None:
+                    if ack:
+                        return "ACK: " + ack, model, out["first_s"], errors
+                    errors[label] = "bad ack"
+                    continue
                 if (text and len(text) <= MAX_SPOKEN
                         and not SKIP.search(text) and not HANDOFF.search(text)):
                     if choices and (router or text.strip().lower() not in choices):

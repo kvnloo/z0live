@@ -24,6 +24,24 @@ def fake_ask(answers, delays=None):
 
 
 class RaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_action_ask_gets_a_spoken_ack_not_a_skip(self):
+        ask = fake_ask({"haiku": "ACK: You want the TV switched; Hermes will report back.", "luna": "SKIP"})
+        with mock.patch.object(tiers, "ask", ask):
+            text, model, _, _ = await tiers.race(None, "fast", FAST, "", "Switch the TV to HDMI 2")
+        self.assertEqual((text, model), ("ACK: You want the TV switched; Hermes will report back.", "haiku"))
+
+    async def test_ack_that_claims_work_or_hands_the_step_back_is_dropped(self):
+        for bad in ("ACK: Done, the TV is on HDMI 2.", "ACK: It started 3 jobs.", "ACK: You'll need to use the remote."):
+            ask = fake_ask({"haiku": bad, "luna": "SKIP"})
+            with mock.patch.object(tiers, "ask", ask):
+                text, _, _, errors = await tiers.race(None, "fast", FAST, "", "Switch the TV")
+            self.assertEqual(text, "", bad)
+            self.assertIn("bad ack", errors.values(), bad)
+
+    def test_prompt_forbids_cant_see_and_tell_him_to_do_it(self):
+        self.assertIn("Never say you or Hermes can't see or control", tiers.SYSTEM)
+        self.assertIn("never tell him to do the step himself", tiers.SYSTEM)
+
     async def test_skip_and_errors_lose_to_a_real_answer(self):
         ask = fake_ask({"haiku": "SKIP", "luna": "About 70 degrees."}, {"luna": 0.05})
         with mock.patch.object(tiers, "ask", ask):
