@@ -444,7 +444,7 @@ class NoLinkedChatTests(unittest.IsolatedAsyncioTestCase):
     newest chat; the CLI is only for when the dashboard cannot be reached."""
 
     async def call(self):
-        call = live.Call(live.Manager(None), profile='tek')
+        call = live.Call(live.Manager(None), profile='owner')
         call.token = 'tok'
         sent = []
         call.send = lambda event, to_provider=False, **kw: sent.append(event)
@@ -531,7 +531,7 @@ class CrossBriefTests(unittest.IsolatedAsyncioTestCase):
     agents get it too. A slow store never holds the call up."""
 
     async def test_the_brief_reaches_background_agents_and_a_slow_store_is_skipped(self):
-        call = live.Call(live.Manager(None), profile='tek')
+        call = live.Call(live.Manager(None), profile='owner')
         self.addAsyncCleanup(call.close, 'test')
         traced, trace = [], call.trace
 

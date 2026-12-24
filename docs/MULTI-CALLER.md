@@ -3,12 +3,13 @@
 A second or third person can join a shared voice call over the tailnet. Callers hear the guest-profile
 assistant through the adapter and can use direct WebRTC links to hear one another.
 
-Open a new GPT-Live call with `X-Hermes-Profile: guest` (or `?profile=guest`) and enable
-`Z0LIVE_MULTI_CALLER=on` on the adapter. Only the guest profile can open an invite-enabled room.
+Open a new GPT-Live call with the `X-Hermes-Profile` header (or the `profile` query parameter) set to the
+reserved name `guest`, and enable `Z0LIVE_MULTI_CALLER=on` on the adapter. Only that reserved guest name can open
+an invite-enabled room.
 The room starts without chat history, the owner's brief or live environment. The dashboard bearer is used
 to authenticate opening the room and minting invites; it is not retained by the room. Owner chat, lanes,
 voice approvals, meeting passthrough and phone handoff are not used in a room.
-Background requests use only the isolated Hermes host provisioned with `desktop/hermes_host.py --profile guest`,
+Background requests use only the isolated Hermes host provisioned with `desktop/hermes_host.py` for that reserved name,
 its `guest.key`, and a session unique to the room. Set `Z0LIVE_MULTI_CALLER_GUEST_PORT` to that host's dedicated
 loopback port. There is no default port or fallback to the named-agent port map, which may point to an owner profile.
 Use the [isolated profile configuration](STUDIO.md) (no owner tools, memory or credentials). If the guest backend

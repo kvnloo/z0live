@@ -53,7 +53,7 @@ class ParseTest(unittest.TestCase):
     def test_hosts_default_to_tek_and_the_ask_hosts(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
             os.environ.pop("Z0LIVE_JOIN_HOSTS", None)
-            with patch.dict(os.environ, {"Z0LIVE_GUEST_HOST_PORT": "19000"}):
+            with patch.dict(os.environ, {"Z0LIVE_GUEST_HOST_PORT": "19000", "Z0LIVE_ASK_HOSTS": '{"pc": 18645}'}):
                 self.assertEqual(guest_join.hosts(), {"tek": 19000, "pc": 18645})
 
 

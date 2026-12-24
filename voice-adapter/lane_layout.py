@@ -77,7 +77,7 @@ MODELS = {
     "astra": _codex("astra", "slow"),
     "terra": _codex("terra", "medium"),
     "luna": _codex("luna", "fast"),
-    # vllm-sr on the mbp picks a free upstream per request (groq/nim); lane_server routes it via base_url.
+    # vllm-sr on a LAN host (Z0LIVE_SR_URL) picks a free upstream per request (groq/nim); lane_server routes it via base_url.
     "sr": {"binding": {"provider": "custom", "model": "vllm-sr/turbo", "base_url": SR_URL}, "home": "fast",
            "label": "semantic router"},
     "fable": {"binding": None, "home": "research", "label": "Haiku + Fable advisor"},

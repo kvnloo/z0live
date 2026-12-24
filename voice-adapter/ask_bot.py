@@ -4,13 +4,13 @@ The owner asks one bot (on a call or in chat) to pass a message to another profi
 profile answers in its own Hermes host: the unsandboxed API-only host that launchd runs per profile
 (desktop/hermes_host.py --profile <name>, key in ~/.config/z0live/guest-hosts/<name>.key). The asking agent never runs
 `hermes -p <name>` itself: tek's agents live under the seatbelt profile, which denies writes to other profiles'
-runtime dirs (the Bot Mode `hermes -p pc chat -c "Bot Chat"` transport fails there on active_sessions.lock).
+runtime dirs (the Bot Mode `hermes -p <name> chat -c "Bot Chat"` transport fails there on active_sessions.lock).
 
     parse(text) -> (profile, message) | None   the spoken/typed command, only for profiles that have a host
     ask(profile, message, call=..., by=...)    POST, then ledger: open/claim -> receipt (kind ask, ref = the
                                                completion id) -> result (the answer) -> done. Returns {ok, say, ...}
 
-Rules: the `guest` profile is never a target and never a caller; a message that looks like it holds a secret is
+Rules: guests (GUEST_PROFILE) are never a target and never a caller; a message that looks like it holds a secret is
 refused before it leaves; the answer is masked the same way before it is spoken or written. Stdlib only, loadable by
 path (like jobs.py). CLI: python3 ask_bot.py pc "list the drive"  (also `z0live ask ...`).
 """
@@ -32,8 +32,9 @@ import topic_sessions  # noqa: E402 - sibling module (one session per project gr
 
 HERE = Path(__file__).resolve().parent
 HOME = Path.home()
-DEFAULT_HOSTS = {"pc": 18645}  # launchd com.kvn.hermes-pc: hermes_host.py --profile pc --port 18645
-DENIED = {"guest"}  # a guest never reaches another bot, and no bot reaches the guest
+DEFAULT_HOSTS: dict[str, int] = {}  # machine-specific: set Z0LIVE_ASK_HOSTS in .env.local (see .env.example)
+GUEST_PROFILE = "guest"  # the reserved sandboxed profile for guest callers (docs/MULTI-CALLER.md)
+DENIED = {GUEST_PROFILE}  # a guest never reaches another bot, and no bot reaches the guest
 TIMEOUT_S = 900
 MAX_MESSAGE = 4000
 BY = "ask"
@@ -53,7 +54,7 @@ def state_dir() -> Path:
 
 
 def hosts() -> dict[str, int]:
-    """Profiles that can be asked: Z0LIVE_ASK_HOSTS (json {name: port}) or ~/.config/z0live/ask-hosts.json, else pc."""
+    """Profiles that can be asked: Z0LIVE_ASK_HOSTS (json {name: port}) or ~/.config/z0live/ask-hosts.json, else none."""
     raw = os.environ.get("Z0LIVE_ASK_HOSTS")
     if not raw:
         f = HOME / ".config/z0live/ask-hosts.json"
@@ -214,9 +215,9 @@ def ask(profile: str, message: str, call: str = "", item: str = "", by: str = BY
     message = " ".join(str(message or "").split())[:MAX_MESSAGE]
     caller = caller or caller_profile() or "tek"
     if caller in DENIED:
-        return {"ok": False, "error": "the guest profile cannot message other bots"}
+        return {"ok": False, "error": "guest callers cannot message other bots"}
     if profile in DENIED:
-        return {"ok": False, "error": "the guest profile cannot be messaged"}
+        return {"ok": False, "error": "guests cannot be messaged"}
     table = hosts()
     if profile not in table:
         return {"ok": False, "error": f"no bot host for {profile or '(none)'}; can ask: {', '.join(sorted(table)) or 'none'}"}

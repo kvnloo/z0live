@@ -41,7 +41,7 @@ class AskBotTest(unittest.TestCase):
         (root / ".config/z0live/guest-hosts/pc.key").write_text("k-pc\n")
         self.env = mock.patch.dict(os.environ, {"Z0LIVE_ASK_HOSTS": json.dumps({"pc": port, "guest": port}),
                                                 "Z0LIVE_LEDGER": str(root / "ledger"),
-                                                "HERMES_HOME": str(root / ".hermes/profiles/tek")})
+                                                "HERMES_HOME": str(root / ".hermes/profiles/owner")})
         self.env.start()
         self.home = mock.patch.object(ask_bot, "HOME", root)
         self.home.start()
@@ -81,7 +81,7 @@ class AskBotTest(unittest.TestCase):
         self.assertNotIn("guest", ask_bot.hosts())
         self.assertFalse(ask_bot.ask("guest", "hi")["ok"])
         self.assertFalse(ask_bot.ask("pc", "hi", caller="guest")["ok"])
-        with mock.patch.dict(os.environ, {"HERMES_HOME": "/x/.hermes/profiles/guest"}):
+        with mock.patch.dict(os.environ, {"HERMES_HOME": str(Path("/x/.hermes/profiles") / ask_bot.GUEST_PROFILE)}):
             self.assertFalse(ask_bot.ask("pc", "hi")["ok"])
         self.assertEqual(FakeHost.seen, [])
 
@@ -99,7 +99,7 @@ class AskBotTest(unittest.TestCase):
         req = FakeHost.seen[0]
         self.assertEqual(req["auth"], "Bearer k-pc")
         # One session per project and day on the asked bot, not per call ("list the drive" names none: general).
-        self.assertEqual(req["session"], ask_bot.topic_sessions.day_session("z0live-ask-tek",
+        self.assertEqual(req["session"], ask_bot.topic_sessions.day_session("z0live-ask-owner",
                                                                             ask_bot.topic_sessions.GENERAL_GROUP))
         self.assertEqual(req["body"]["messages"][-1], {"role": "user", "content": "list the drive"})
         led = ask_bot.ledger()
@@ -169,7 +169,7 @@ class AskTopicSessionTests(unittest.TestCase):
         self.patches = [
             mock.patch.dict(os.environ, {"Z0LIVE_ASK_HOSTS": json.dumps({"pc": self.server.server_address[1]}),
                                          "Z0LIVE_LEDGER": str(root / "ledger"), "Z0LIVE_ASK_STATE": str(root / "state"),
-                                         "HERMES_HOME": str(root / ".hermes/profiles/tek")}),
+                                         "HERMES_HOME": str(root / ".hermes/profiles/owner")}),
             mock.patch.object(ask_bot, "HOME", root),
             mock.patch.object(ask_bot.topic_sessions, "REPO_ROOT", root / "repos"),
         ]
@@ -202,7 +202,7 @@ class AskTopicSessionTests(unittest.TestCase):
         tv = self.session("deploy atlas-engine-tv")  # a repo a group points at is that group
         self.assertEqual(followup, lanes)
         self.assertEqual(len({lanes, card_a, card_b, s22, lenovo, tv}), 6)
-        self.assertTrue(tv.startswith("z0live-ask-tek-tv-"), tv)
+        self.assertTrue(tv.startswith("z0live-ask-owner-tv-"), tv)
         self.assertEqual(self.session("what's blocking t_1a2b3c4d now"), card_a)
 
     def test_concurrent_asks_for_one_session_take_turns_and_none_is_dropped(self):
@@ -222,11 +222,11 @@ class AskTopicSessionTests(unittest.TestCase):
 
     def test_a_session_held_past_the_wait_runs_in_the_calls_own_session(self):
         group = ask_bot.topic_sessions.classify("hermes-lanes", ask_bot.topic_sessions.load_groups(), repos=None)[0]
-        warm = ask_bot.topic_sessions.day_session("z0live-ask-tek", group)
+        warm = ask_bot.topic_sessions.day_session("z0live-ask-owner", group)
         with mock.patch.object(ask_bot, "SESSION_WAIT_S", 0.2), \
                 ask_bot.topic_sessions.session_flock(ask_bot.state_dir() / "ask-locks", "pc-" + warm, 1) as held:
             self.assertTrue(held)
-            self.assertEqual(self.session("hermes-lanes status"), "z0live-ask-tek-c1")
+            self.assertEqual(self.session("hermes-lanes status"), "z0live-ask-owner-c1")
 
 
 class VoiceAskTests(unittest.IsolatedAsyncioTestCase):
@@ -240,7 +240,7 @@ class VoiceAskTests(unittest.IsolatedAsyncioTestCase):
                                                 "Z0LIVE_LEDGER": str(Path(self.tmp.name) / "ledger"),
                                                 "Z0LIVE_ASK_STATE": str(Path(self.tmp.name) / "state")})
         self.env.start()
-        self.call = live.Call(live.Manager(None), profile="tek")
+        self.call = live.Call(live.Manager(None), profile="owner")
         self.call.protocol.seen.extend(["d1", "d2", "d3"])
         self.sent = []
         self.call.send = lambda event, to_provider=False: self.sent.append(event)

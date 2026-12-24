@@ -38,7 +38,7 @@ class CallScorecardTest(unittest.TestCase):
     def write(self, path, *rows):
         path.write_text("".join(json.dumps(row) + "\n" for row in rows) + "{\n")
 
-    def analyze(self, *events, profile="tek", ledger=None):
+    def analyze(self, *events, profile=scorecard.OWNER, ledger=None):
         self.write(self.call, event("call.created", 0, profile=profile), *events)
         return scorecard.analyze(self.call, scorecard.Conductor(self.events), self.root,
                                  deque(), deque(), ledger)

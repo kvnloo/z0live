@@ -259,7 +259,7 @@ class GuestProfileTest(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.dict(os.environ, {"Z0LIVE_MULTI_CALLER": "on", "HERMES_MOBILE_VOICE_TRACE": "0"}), \
              mock.patch.object(live, "voice_engine", return_value="gpt-live"):
-            call = live.Call(live.Manager(None), profile="guest")
+            call = live.Call(live.Manager(None), profile=live.ask_bot.GUEST_PROFILE)
         self.addAsyncCleanup(call.close, "test")
         self.assertIsNone(call.relay)
         self.assertIsNone(call.passthru)
@@ -277,7 +277,7 @@ class GuestProfileTest(unittest.IsolatedAsyncioTestCase):
         call.lane_command.assert_not_called()
         call.bot_ask.assert_not_called()
         call.ask_hermes.assert_not_called()
-        call.speak_for.assert_called_with("second", "The guest profile is unavailable.")
+        call.speak_for.assert_called_with("second", "The guest agent is unavailable.")
 
         call.send = mock.Mock()
         call.message(json.dumps({"type": "session.commentary.append", "content": "private context"}), False)

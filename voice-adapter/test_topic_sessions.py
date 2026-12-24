@@ -282,7 +282,7 @@ class CallTopicTests(unittest.IsolatedAsyncioTestCase):
     past DEPTH or a refused submit runs beside the chat as before; never a second run after a submit."""
 
     async def call(self):
-        call = live.Call(live.Manager(None), profile='tek')
+        call = live.Call(live.Manager(None), profile='owner')
         call.token = 'tok'
         call.send = lambda event, to_provider=False, **kw: None
         self.addAsyncCleanup(call.close, 'test')
