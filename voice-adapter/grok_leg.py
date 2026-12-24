@@ -17,11 +17,8 @@ import base64
 import json
 import logging
 import os
-import shutil
-import subprocess
 import time
 from fractions import Fraction
-from pathlib import Path
 
 import aiohttp
 import av
@@ -29,13 +26,12 @@ from aiortc import MediaStreamTrack
 from call_trace import context_sent
 import owner
 from speech_scrub import scrub_speech
+from xai_secret import mint_secret
 
 LOG = logging.getLogger("hermes.mobile.grok")
 URL = os.environ.get("GROK_VOICE_URL", "wss://api.x.ai/v1/realtime?model=grok-voice-latest")
 VOICE = os.environ.get("GROK_VOICE", "eve")
 RATE_IN, RATE_OUT, FRAME = 24000, 48000, 960  # Grok PCM rate; phone rate; 20 ms at 48 kHz
-SECRET_SCRIPT = Path(__file__).with_name("xai_secret.py")
-HERMES_BIN = os.environ.get("HERMES_BIN") or shutil.which("hermes") or str(Path.home() / ".hermes/hermes-agent/.hermes/bin/hermes")
 TOOL = {"type": "function", "name": "ask_hermes",
         "description": owner.fill("Hand real work to Hermes, the owner's agent: anything about his data, files, sessions, phone "
                        "or screen, or anything you can't answer from the conversation. Say a few words first."),
@@ -54,19 +50,6 @@ def model_id(url: str | None = None) -> str | None:
     """The model id a Grok socket connects with (the `model` query of its realtime URL), None when it names none."""
     from urllib.parse import parse_qs, urlparse
     return (parse_qs(urlparse(url or URL).query).get("model") or [None])[0]
-
-
-def mint_secret() -> str:
-    """A short-lived client secret from Hermes's xAI login (xai_secret.py under the Hermes runtime)."""
-    # The xAI login can live in a profile other than the service's default Hermes home (Z0LIVE_XAI_HERMES_HOME).
-    env = dict(os.environ)
-    if os.environ.get("Z0LIVE_XAI_HERMES_HOME"):
-        env["HERMES_HOME"] = os.environ["Z0LIVE_XAI_HERMES_HOME"]
-    runtime = json.loads(subprocess.check_output([HERMES_BIN, "--print-runtime-command"], text=True, timeout=20, env=env))
-    out = subprocess.run([runtime[0], "-I", str(SECRET_SCRIPT)], capture_output=True, text=True, timeout=30, env=env)
-    if out.returncode != 0:
-        raise RuntimeError("Grok Voice login unavailable: " + (out.stderr.strip().splitlines() or ["?"])[-1][:200])
-    return json.loads(out.stdout)["value"]
 
 
 class GrokOutput(MediaStreamTrack):
