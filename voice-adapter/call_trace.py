@@ -21,7 +21,7 @@ _REACTION_MARKERS = {
         "காத்திரு", "kaathiru", "kathiru",
     ),
     "frustration": (
-        "bro", "already told", r"what(?= *\?)",
+        "bro", "already told",
         "டேய்", "dei", "daei", "ஏற்கனவே சொன்னேன்", "erkanave sonnen", "yerkanave sonnen",
     ),
 }

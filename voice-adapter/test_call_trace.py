@@ -172,6 +172,25 @@ class CallTraceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(rows[5]["correction"] and rows[5]["frustration"])
         self.assertFalse(rows[-1]["correction"] or rows[-1]["frustration"])
 
+    async def test_what_question_is_not_frustration_but_real_complaints_are(self):
+        call = await self.make_call()
+        cases = (
+            ("Cutoff is what?", False, False),  # a plain question, not a complaint (was a scorer false positive)
+            ("What?", False, False),
+            ("bro", False, True),
+            ("I already told you", False, True),
+            ("No, use blue", True, False),
+            ("Wait, not that one", True, False),
+            ("Bro, what?", False, True),
+        )
+        for text, _, _ in cases:
+            self.user(call, text)
+        rows = self.rows("user.reaction")
+        self.assertEqual(len(rows), len(cases))
+        for (text, correction, frustration), row in zip(cases, rows):
+            with self.subTest(text=text):
+                self.assertEqual((row["correction"], row["frustration"]), (correction, frustration))
+
     async def test_reaction_markers_in_tamil_and_mixed_turns(self):
         call = await self.make_call()
         cases = (
