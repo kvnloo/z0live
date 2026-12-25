@@ -25,7 +25,7 @@ class CoreRelease(unittest.TestCase):
             path.write_text('committed\n')
         (self.repo / 'deploy/macos/run.sh').chmod(0o755)
         self.git('add', '.')
-        self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture')
+        self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', 'commit', '-qm', 'fixture')
         self.sha = self.git('rev-parse', 'HEAD').strip()
         self.old = self.root / 'live.plist'
         self.new = self.root / 'candidate.plist'

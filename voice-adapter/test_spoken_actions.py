@@ -18,7 +18,7 @@ class SpokenActions(IsolatedAsyncioTestCase):
         self.enterContext(mock.patch.object(layout, "TIERS_FILE", Path(tmp) / "no-tiers"))
         self.enterContext(mock.patch.object(layout, "POOL_FILE", Path(tmp) / "no-pool"))
         self.enterContext(mock.patch.dict(os.environ, {"Z0LIVE_LEDGER": str(Path(tmp) / "ledger")}))
-        self.call = live.Call(live.Manager(None), profile="tek")
+        self.call = live.Call(live.Manager(None), profile="owner")
         self.addAsyncCleanup(self.call.close, "test")
         self.events, self.speech = [], []
         trace = self.call.trace

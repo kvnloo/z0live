@@ -7,7 +7,7 @@ on request, and never writes voices.json, so the next call starts with one voice
 
 A profile can join when it has a guest Hermes host: its key in ~/.config/z0live/guest-hosts/<profile>.key and a
 loopback port (desktop/hermes_host.py --profile <name> --port N). Ports: Z0LIVE_JOIN_HOSTS (json {name: port}),
-else ~/.config/z0live/join-hosts.json, else tek on Z0LIVE_GUEST_HOST_PORT (18644) plus ask_bot.hosts() (pc 18645).
+else ~/.config/z0live/join-hosts.json, else tek on Z0LIVE_GUEST_HOST_PORT (18644) plus ask_bot.hosts() (Z0LIVE_ASK_HOSTS).
 The `guest` profile and `default` never join.
 
 Each guest speaks in its own GPT-Live voice, never the primary's "sol": tek ember, pc cove, any other a fixed pick.

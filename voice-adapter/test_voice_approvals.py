@@ -61,7 +61,7 @@ class CallTests(unittest.IsolatedAsyncioTestCase):
         import mobile_live as live
 
         with mock.patch.dict(os.environ, {"HERMES_MOBILE_VOICE_TRACE": "0"}):
-            call = live.Call(live.Manager(None), profile="tek")
+            call = live.Call(live.Manager(None), profile="owner")
         self.addAsyncCleanup(call.close, "test")
         call.speak_for = mock.Mock()
         call.trace = mock.Mock(wraps=call.trace)

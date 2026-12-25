@@ -238,7 +238,7 @@ def snapshot(brief: str, exchanges, live: str = "", ledger: str = "") -> str:
 
 
 async def ask_router(http, binding, system, user, timeout):
-    """A semantic-router lane (vllm-sr on the mbp, OpenAI-compatible): it picks a free upstream per request, so the
+    """A semantic-router lane (vllm-sr on a LAN host, OpenAI-compatible): it picks a free upstream per request, so the
     adapter calls it directly; lane_server stays Hermes-logins only. Only lane_layout.SR_URL is allowed."""
     import time
     if not lane_layout.SR_URL or binding.get("base_url") != lane_layout.SR_URL:

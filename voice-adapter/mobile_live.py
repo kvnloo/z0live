@@ -2830,14 +2830,14 @@ class Call:
         began = time.monotonic()
         if getattr(self, "multi", None):
             if self.pending_delegations or self.closed:
-                self.speak_for(did, "The guest profile is busy. Please try again in a moment.")
+                self.speak_for(did, "The guest agent is busy. Please try again in a moment.")
                 return
             job = asyncio.current_task()
             self.pending_delegations.add(job)
             try:
                 answer = await ask_guest_host(self.manager.http, "guest", self.id, request, shared_room=True)
             except Exception:  # A missing or unavailable guest host leaves the shared call isolated.
-                answer = "The guest profile is unavailable."
+                answer = "The guest agent is unavailable."
             finally:
                 self.pending_delegations.discard(job)
             self.speak_for(did, answer)

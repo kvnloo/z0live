@@ -2,6 +2,11 @@
 # launchd entry point: load optional secrets, then exec one voice-adapter script with the repo venv.
 set -euo pipefail
 cd "$(dirname "$0")/../../voice-adapter"
+# Machine-specific settings (paths, hosts, ports; never secrets): the gitignored .env.local, see .env.example.
+# ~/.config/z0live/.env.local first, then the checkout's own, so a staged release still gets them.
+for f in "${XDG_CONFIG_HOME:-$HOME/.config}/z0live/.env.local" ../.env.local; do
+  if [ -f "$f" ]; then set -a; . "$f"; set +a; fi
+done
 if [ -f "$HOME/.config/z0live/voice.env" ]; then
   set -a; . "$HOME/.config/z0live/voice.env"; set +a
 fi

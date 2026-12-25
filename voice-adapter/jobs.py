@@ -36,8 +36,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 HOME = Path.home()
-HERMES_HOME_DEFAULT = HOME / ".hermes/profiles/tek"
 ASSIGNEE = "tek"
+HERMES_HOME_DEFAULT = HOME / ".hermes" / "profiles" / ASSIGNEE  # Z0LIVE_JOB_HERMES_HOME overrides (.env.local)
 # Another Hermes profile's gateway can run the job instead of tek ("@pc bot, check the drive"): its kanban dispatcher claims
 # tasks assigned to it and runs them with that bot's tools and outside tek's sandbox (pc on 11-28). guest never gets jobs.
 NO_BOT = {"guest"}
