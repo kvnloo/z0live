@@ -2793,7 +2793,7 @@ class Call:
         if configured and not self.closed:  # a lane-layout line, not a request for Hermes
             self.speak_for(did, configured.get("say") or "")
             return
-        lane = None
+        lane, hermes_said = None, ""
         try:
             if not request:
                 raise RuntimeError("The delegated request was empty")
@@ -2852,6 +2852,7 @@ class Call:
             self.counts["host_delegation_ok"] += 1
             self.trace("delegation.done", did=did, s=round(time.monotonic() - began, 3), answer=answer[:4000],
                        closed=self.closed)
+            hermes_said = answer  # before the ledger adds its own caveat: two requests answered in one turn share these words
             answer = await self.ledger_answer(did, answer)
             if fast := self.tier_speech.get(did):
                 answer = await self.finish_tier_answer(did, fast, answer)
@@ -2883,11 +2884,26 @@ class Call:
         # Requests running side by side can come back with the same words: say them once (failures always).
         spoken = self.__dict__.setdefault("answers_spoken", set())
         key = " ".join(answer.split()).casefold()
+        said_by_hermes = self.__dict__.setdefault("hermes_words_spoken", set())
+        hermes_key = " ".join(hermes_said.split()).casefold() if hermes_said else ""
         if key in spoken and not answer.startswith(("I couldn't finish", "I can't take")):
             self.counts["host_delegation_repeat"] += 1
             self.trace("delegation.repeat", did=did)
             return
-        spoken.add(key)
+        if (hermes_key and hermes_key in said_by_hermes and answer.startswith(hermes_said.rstrip())
+                and not answer.startswith(("I couldn't finish", "I can't take"))):
+            # The same Hermes words already went out for another request; this one's ledger caveat differs (take
+            # 2026-11-20-114700: "I haven't confirmed it started."). Say what is new about this request, not the answer again.
+            self.counts["host_delegation_repeat"] += 1
+            self.trace("delegation.repeat", did=did, caveat_only=True)
+            answer = answer[len(hermes_said.rstrip()):].strip()
+            spoken.add(key)
+            if not answer:
+                return
+        else:
+            spoken.add(key)
+            if hermes_key:
+                said_by_hermes.add(hermes_key)
         self.speak_for(did, answer)
 
     async def offer_finding(self, did, text, *, action):
