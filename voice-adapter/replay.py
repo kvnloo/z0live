@@ -53,6 +53,12 @@ FINAL = '"Agent Final Message":'
 # or follows a greeting, then a mark or a question word. Kept apart from guest_floor.Addressing on purpose.
 TEK = re.compile(r"(?:^|(?:hey|hi|ok|okay)[\s,]+)\W*(?:tek|tech|teck|tec|teknium)\b(?:'s)?(?=\s*[,.!?:—]|\s+(?:what|why|how|can))",
                  re.I)
+# Requests the adapter deliberately sends no final of their own for: the same words already went out for another request
+# (repeat), the lane already said them (covered), the request was a fragment of a longer one or the same as one running
+# (fragment, joined), or it rides another request's chat turn (folded). Their words reach the caller by that other
+# answer, which `lost` judges: they are not "held".
+ANSWERED_ELSEWHERE = ("delegation.repeat", "delegation.covered", "delegation.fragment", "delegation.joined",
+                      "delegation.folded")
 QUEUED = re.compile(r"queued as number \d+")  # the adapter's queued notice (mobile_live.QUEUED)
 _did = contextvars.ContextVar("replay_did", default=None)
 
@@ -265,6 +271,7 @@ class Replay:
                                                            "text": f"This call has {people} people at the desk."}]}]
         self.history = history  # the chat the call opened from, as the phone sends it (Call.start)
         self.now = 0.0
+        self.answered_elsewhere: dict[str, tuple[str, float]] = {}  # did -> (the adapter's reason it sent no answer of its own, when)
         self.invented: set[str] = set()  # requests the recording has no Hermes outcome for (outcome())
         self.hermes = {r["did"]: (r["work"], r["answer"]) for r in self.rows if r.get("cost") == "hermes"}
         self.guest_answers = [(r["work"], r["answer"]) for r in self.rows if r.get("cost") == "guest"]  # in order
@@ -447,6 +454,8 @@ class Replay:
                 replay.floor.append((replay.now, ev, data))
             if ev.startswith("lanes.card"):
                 replay.cards.append((replay.now, ev, data))
+            if ev in ANSWERED_ELSEWHERE and data.get("did"):
+                replay.answered_elsewhere.setdefault(data["did"], (ev, replay.now))
             return trace(tr, ev, **data)
 
         class Clock:  # mobile_live's view of time is the recorded clock; the asyncio loop keeps real time
@@ -636,7 +645,7 @@ def report(replay: Replay) -> dict:
     # A run the adapter started on its own (people on the call) has no delegation of the provider's: its start.
     promised = [{"did": did, "said": "".join(x for _, x in heard_)[:160]} for did, began in replay.started.items()
                 for at, heard_, line, unmuted_at in said
-                if created.get(did, began) - 1.5 <= at < {**standin, **own}.get(did, float("inf"))
+                if created.get(did, began) - 1.5 <= at < {**{d: at_ for d, (_, at_) in replay.answered_elsewhere.items()}, **standin, **own}.get(did, float("inf"))
                 and promises(heard_, line, unmuted_at, began)]
     # Unasked: the caller named Tek (as the transcriber hears it: "Hey, Tech, ...", takes 9 and 14) and Tek's own
     # Hermes was not asked between the turn's first words and 15 s after it closed.
@@ -656,7 +665,8 @@ def report(replay: Replay) -> dict:
             "sessions": {"background": len(replay.backgrounded), "chat_turns": len(replay.chat_submits),
                          "group_chats": len({sid for _, sid in replay.topic_submits}),
                          "group_turns": len(replay.topic_submits)},
-            "held": [did for did in replay.started if did not in own and did not in replay.invented],
+            "held": [did for did in replay.started if did not in own and did not in replay.invented
+                     and did not in replay.answered_elsewhere],
             "receipt_s": {did: round(t - replay.started[did], 3) for did, t in receipts.items() if did in replay.started},
             "queued_s": {did: round(t - replay.started[did], 3) for did, t in queued.items() if did in replay.started},
             "answers": answers,  # did -> the first answer the voice got for it (its own words, not a status line)
