@@ -31,8 +31,29 @@ _REACTION_PATTERNS = {
     label: re.compile(rf"(?<!{_REACTION_WORD_CHAR})(?:{'|'.join(markers)})(?!{_REACTION_WORD_CHAR})")
     for label, markers in _REACTION_MARKERS.items()
 }
+# Explicit spoken feedback on the voice's last reply, as one label (first match wins). Unlike the reaction markers these
+# name what was wrong, so a triage pass can sort "too slow" from "you cut me off" without reading the transcript.
+_FEEDBACK = (
+    ("cut_off", re.compile(r"\byou (?:cut me off|interrupted me|talked over me|keep interrupting)\b"
+                           r"|\b(?:let me finish|stop interrupting|i wasn't (?:done|finished))\b")),
+    ("slow", re.compile(r"\b(?:that|this|you|it)(?:'s| was| is| are|'re)? (?:(?:way|so|too|really) )*(?:slow|taking forever)\b"
+                        r"|\btook (?:forever|too long|so long)\b|\bwhy (?:is|was) (?:this|that|it) so slow\b"
+                        r"|\b(?:faster|quicker) please\b")),
+    ("verbose", re.compile(r"\b(?:that's|that was|you're|too) (?:way )?too (?:long|wordy)\b"
+                           r"|\b(?:stop rambling|keep it short(?:er)?|shorter answers?|less detail)\b")),
+    ("wrong", re.compile(r"^(?:no,? )?(?:that(?:'s| was| is)|you(?:'re| are| got that| were)) "
+                         r"(?:(?:just|totally|completely) )?(?:wrong|incorrect|not right|not correct)\b"
+                         r"|\byou got (?:that|it) wrong\b|\bthat's not what i (?:asked|said|meant|wanted)\b")),
+)
 TOKENS = re.compile(r"\b\w+(?:'\w+)*\b")
 RATE = 16000
+
+
+def feedback_label(normalized):
+    """"cut_off" | "slow" | "verbose" | "wrong" for explicit feedback on the last reply, else None.
+
+    *normalized* is casefolded with straight apostrophes and single spaces, as Trace.finish_turn builds it."""
+    return next((label for label, pattern in _FEEDBACK if pattern.search(normalized)), None)
 
 
 def private_file(path, flags):
@@ -110,6 +131,7 @@ class Trace:
         self.previous.append(tokens)
         reaction_text = unicodedata.normalize("NFC", normalized)
         self("user.reaction", turn_id=self.turn_id, barge_in=self.barge_in, repeat=repeat,
+             feedback=feedback_label(normalized),
              **{label: bool(pattern.search(reaction_text)) for label, pattern in _REACTION_PATTERNS.items()})
         self.turn_open = self.barge_in = False
 

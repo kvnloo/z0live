@@ -14,6 +14,12 @@ CLAIM = re.compile(r"\b(i'?ll\s+(start|kick|run|launch|get\s+(that|it)\s+going)|
 COMPLAIN = re.compile(r"\b(i\s+(already|just)\s+(said|told|asked)|i\s+said|again\b|that'?s\s+(not|wrong)|you\s+(didn'?t|never|forgot|keep)|"
                       r"didn'?t\s+(start|work|run|happen)|nothing\s+(happened|started)|how\s+many\s+times|stop\s+(saying|giving|telling)|"
                       r"still\s+(not|no|nothing))", re.I)
+# A deflection: the voice offers to hand a request off (or says it can't reach/do it) instead of handing it off.
+# The talker should delegate and say so, never ask permission to delegate or claim it lacks access.
+DEFLECT = re.compile(r"\b(want|would\s+you\s+like|do\s+you\s+want|should\s+i|shall\s+i)\b[^.?!]*"
+                     r"\b(hand|pass|ask|have|check|look)\b[^.?!]*\?|"
+                     r"\bi\s+(don'?t|do\s+not)\s+have\s+access\b|\bi\s+(can'?t|cannot)\s+(access|reach|look\s+that\s+up)\b|"
+                     r"\b(outside|beyond)\s+(my|what\s+i\s+can)\b", re.I)
 
 
 CARRY_S = 6.0  # reply audio this long before a user turn.done still belongs to that turn (provider finalizes late)
@@ -121,9 +127,12 @@ def score_call(path):
     dropped = count("floor.delegation_dropped") + count("delegation.refused") + count("delegation.failed")
     # unproven claims: assistant text claims an action, but no delegation/lane/receipt within 90 s after it
     proof_w = [e["wall"] for e in ev if e.get("ev") in ("delegation.start", "delegation.background", "delegation.receipt", "lanes.tier")]
-    claims = unproven = 0
+    claims = unproven = deflections = 0
     for a in assist:
         t = a["event"]["turn"].get("transcript") or ""
+        # an offer that a delegation follows within 15 s was acted on anyway; only an offer left hanging deflects
+        if DEFLECT.search(t) and not any(a["wall"] - 5 <= w <= a["wall"] + 15 for w in proof_w):
+            deflections += 1
         if CLAIM.search(t):
             claims += 1
             if not any(a["wall"] - 15 <= w <= a["wall"] + 90 for w in proof_w):
@@ -153,6 +162,7 @@ def score_call(path):
         "dropped": dropped, "claims": claims, "unproven_claims": unproven,
         "repeats": repeats, "complaints": complaints, "react_repeat": flag("repeat"),
         "react_correction": flag("correction"), "react_frustration": flag("frustration"),
+        "react_feedback": flag("feedback"), "deflections": deflections,
         "barge_in": barge, "barge_per_min": round(barge / mins, 2),
     }
 
@@ -182,6 +192,9 @@ def aggregate(calls):
         "complaints_per_100_turns": round(100 * n("complaints") / turns, 1),
         "reaction_flags_per_100_turns": round(100 * (n("react_repeat") + n("react_correction") + n("react_frustration")) / turns, 1),
         "barge_in_per_min": round(n("barge_in") / mins, 2),
+        # Diagnostics, not TARGETS: named spoken feedback ("too slow", "you cut me off") and offers left hanging.
+        "feedback_flags_per_100_turns": round(100 * n("react_feedback") / turns, 1),
+        "deflections_per_100_turns": round(100 * n("deflections") / turns, 1),
     }
 
 
