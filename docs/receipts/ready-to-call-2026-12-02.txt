@@ -1,0 +1,9 @@
+ready-to-call receipt 2026-12-02 (Studio, card t_fe512ef1)
+main head: 20ecbf3e1f9c92892e6ec57288104f860f4ca2d8 (includes #263 1c8a5e6 and #264 20ecbf3 from t_ea8fb640)
+no call open before restart: 0 files under voice-traces modified in last 10 min (newest trace 15:09, restart 22:44)
+release: deploy/macos/release.sh 20ecbf3, rolling restart 22:44:49; slot 9168 active (release-9168 -> releases/20ecbf3), old slot 9169 retired (keeps 026f9e2 for rollback)
+latency gate vs 026f9e2: stub login PASS, real login PASS (all axes ok)
+post-roll watcher running (watch.jsonl: watching 20ecbf3); rolls back on first real call if slower
+/_z0live/ready on 9168: HTTP 200
+test_call_regressions at 20ecbf3: Ran 66 tests in 325.175s OK
+known-bad: 53 of 61 recorded calls are solo with no floor, holding 129 of 134 lost answers (#265, Kevin's call); floor-call residual #266
