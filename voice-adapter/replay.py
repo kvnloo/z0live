@@ -454,7 +454,7 @@ class Replay:
         def floor_trace(tr, ev, **data):
             if ev.startswith("floor."):
                 replay.floor.append((replay.now, ev, data))
-            if ev.startswith("lanes.card"):
+            if ev.startswith("lanes.card") or ev == "delegation.spoken":
                 replay.cards.append((replay.now, ev, data))
             if ev in ANSWERED_ELSEWHERE and data.get("did"):
                 replay.answered_elsewhere.setdefault(data["did"], (ev, replay.now))
