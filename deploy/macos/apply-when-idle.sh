@@ -17,6 +17,9 @@ AGENTS=$HOME/Library/LaunchAgents
 LOGS=$HOME/Library/Logs/z0live
 LOG=$HOME/.local/share/z0live/deploy.log
 OPEN_S=${OPEN_S:-120}
+MAX_IDLE_WAIT_SECONDS=${MAX_IDLE_WAIT_SECONDS:-1800}
+IDLE_POLL_SECONDS=${IDLE_POLL_SECONDS:-10}
+IDLE_CONFIRM_SECONDS=${IDLE_CONFIRM_SECONDS:-5}
 D="gui/$(id -u)"
 say() { echo "$(date '+%F %T') apply-when-idle: $*" | tee -a "$LOG"; }
 
@@ -44,13 +47,40 @@ if [ "${1:-}" = "--check" ]; then
 fi
 
 wait_idle() {
-  say "waiting for no open call"
+  local deadline=$(( $(date +%s) + MAX_IDLE_WAIT_SECONDS ))
+  say "waiting for no open call (max ${MAX_IDLE_WAIT_SECONDS}s)"
   while :; do
-    while [ -n "$(open_calls)" ]; do sleep 10; done
-    sleep 5; [ -z "$(open_calls)" ] && return   # idle twice in a row: no call started in the gap
+    while [ -n "$(open_calls)" ]; do
+      if [ "$(date +%s)" -ge "$deadline" ]; then
+        say "FAILED: timed out waiting for open calls to close after ${MAX_IDLE_WAIT_SECONDS}s"
+        return 1
+      fi
+      sleep "$IDLE_POLL_SECONDS"
+    done
+    if [ "$IDLE_CONFIRM_SECONDS" -gt 0 ]; then
+      sleep "$IDLE_CONFIRM_SECONDS"
+    fi
+    [ -z "$(open_calls)" ] && return 0   # idle twice in a row: no call started in the gap
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      say "FAILED: timed out waiting for open calls to close after ${MAX_IDLE_WAIT_SECONDS}s"
+      return 1
+    fi
   done
 }
-wait_idle
+
+write_tiers_atomic() {
+  local src="$1"
+  local dir tmp
+  dir=$(dirname "$TIERS")
+  mkdir -p "$dir"
+  tmp=$(mktemp "$dir/.tiers.XXXXXX")
+  if cp "$src" "$tmp" && mv "$tmp" "$TIERS"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+wait_idle || exit 1
 
 # 1. Rolling restart.
 if [ -f "$ROUTE" ] && [ -f "$AGENTS/com.zer0.z0live.voice-next.plist" ]; then
@@ -76,19 +106,22 @@ curl -sf -m2 http://127.0.0.1:8650/v1/models >/dev/null || { say "FAILED: Gemma 
 say "Gemma serving on :8650"
 
 # 3. Lane server reload (in-flight lane requests would fail, so re-check idle first).
-[ -n "$(open_calls)" ] && wait_idle
+if [ -n "$(open_calls)" ]; then
+  wait_idle || exit 1
+fi
 launchctl kickstart -k "$D/com.zer0.z0live.lanes"
 for _ in $(seq 60); do lsof -nP -iTCP:8646 -sTCP:LISTEN >/dev/null 2>&1 && break; sleep 1; done
+lsof -nP -iTCP:8646 -sTCP:LISTEN >/dev/null 2>&1 || { say "FAILED: lane server not listening on :8646"; exit 1; }
 
 # 4. Opt in, then prove the local lane answers through the lane server.
 backup=""
 [ -f "$TIERS" ] && { backup="$TIERS.bak-$(date +%Y%m%d-%H%M%S)"; cp "$TIERS" "$backup"; }
-cp "$REPO/docs/examples/tiers-gemma.json" "$TIERS"
+write_tiers_atomic "$REPO/docs/examples/tiers-gemma.json" || { say "FAILED: could not write $TIERS"; exit 1; }
 reply=$(curl -s -m30 http://127.0.0.1:8646/v1/ask -H 'Content-Type: application/json' \
   -d '{"provider": "local", "model": "gemma4-e4b", "system": "Answer in one short sentence.", "user": "What is two plus two?", "max_tokens": 40, "timeout": 20}')
 if printf '%s' "$reply" | grep -q '"text": *"[^"]'; then
   say "Gemma fast lane on: $reply (tiers backup: ${backup:-none})"
 else
-  if [ -n "$backup" ]; then cp "$backup" "$TIERS"; else rm -f "$TIERS"; fi
+  if [ -n "$backup" ]; then write_tiers_atomic "$backup" || cp "$backup" "$TIERS"; else rm -f "$TIERS"; fi
   say "FAILED: local lane check returned '$reply'; tiers.json restored"; exit 1
 fi

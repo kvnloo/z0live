@@ -634,5 +634,100 @@ class DelegatorTests(StoreCase):
         self.assertIn("spoken aloud", text)
 
 
+class LiveCallHardeningTests(StoreCase):
+    def test_connect_racing_close_closes_socket_and_does_not_leak(self):
+        entered = threading.Event()
+        release = threading.Event()
+        closed_sockets = []
+
+        class SlowWS:
+            def __iter__(self):
+                return iter(())
+            def send(self, _msg):
+                pass
+            def close(self):
+                closed_sockets.append(self)
+
+        def connector(_url, _headers):
+            entered.set()
+            release.wait(2.0)
+            return SlowWS()
+
+        call = live.LiveCall(self.store, self.sid, self.device, "rtc_race", fake_token(), "s", "r",
+                             RecordingDelegator(), connector=connector, attempts=1, sleep=lambda _: None)
+        result = []
+        t = threading.Thread(target=lambda: result.append(call.connect()))
+        t.start()
+        self.assertTrue(entered.wait(2.0))
+        call.close()
+        release.set()
+        t.join(timeout=2.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(result, [False], "connect() racing close() must return False")
+        self.assertEqual(len(closed_sockets), 1, "socket returned after close() must be closed immediately")
+        self.assertIsNone(call.ws, "call.ws must remain None after close()")
+
+    def test_new_user_turn_cancels_stale_recovery_timer(self):
+        delegator = RecordingDelegator()
+        call = live.LiveCall(self.store, self.sid, self.device, "rtc_rec", fake_token(), "s", "r",
+                             delegator, connector=lambda *a: None, attempts=1, sleep=lambda _: None)
+        self.addCleanup(call.close)
+        with patch("z0live_desktop.live.RECOVERY_GRACE_SECONDS", 0.08):
+            call.receive(json.dumps({"type": "turn.done", "turn": {"id": "u1", "role": "user", "transcript": "Check CI status"}}))
+            call.receive(json.dumps({"type": "turn.done", "turn": {"id": "a1", "role": "assistant", "transcript": "On it."}}))
+            call.receive(json.dumps({"type": "turn.done", "turn": {"id": "u2", "role": "user", "transcript": "Never mind, tell me a joke"}}))
+            time.sleep(0.18)
+        self.assertEqual(delegator.delegations, [], "stale recovery timer from Turn 1 must not fire during Turn 2")
+
+    def test_concurrent_open_rejects_second_caller_without_orphaning_first(self):
+        entered = threading.Event()
+        release = threading.Event()
+        signal_calls = []
+
+        class DummyWS:
+            def __iter__(self):
+                return iter(())
+            def send(self, _msg):
+                pass
+            def close(self):
+                pass
+
+        def slow_signaler(offer, instructions, voice_name, access, scoped, realtime):
+            signal_calls.append((scoped, realtime))
+            entered.set()
+            release.wait(2.0)
+            return "v=0 answer", f"call-{len(signal_calls)}"
+
+        calls = live.LiveCalls(
+            self.store,
+            delegator=RecordingDelegator(),
+            connector=lambda *a: DummyWS(),
+            signaler=slow_signaler,
+            access=fake_token,
+        )
+        self.addCleanup(lambda: calls.close(self.sid))
+        errors = []
+        results = []
+
+        def worker():
+            try:
+                results.append(calls.open(self.device, {"session_id": self.sid, "sdp": "v=0 offer"}))
+            except Exception as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=worker)
+        t1.start()
+        self.assertTrue(entered.wait(2.0))
+        t2 = threading.Thread(target=worker)
+        t2.start()
+        t2.join(timeout=1.0)
+        release.set()
+        t1.join(timeout=2.0)
+        self.assertEqual(len(signal_calls), 1, "concurrent open() must not invoke signaler twice")
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], ValueError)
+
+
 if __name__ == "__main__":
     unittest.main()

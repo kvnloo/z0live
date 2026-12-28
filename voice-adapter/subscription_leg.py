@@ -135,9 +135,14 @@ class SubscriptionLeg:
             self.drain.cancel()
         if self.input:
             self.input.stop()
-        if self.channel.readyState == "open":
-            self.channel.send(json.dumps({"type": "session.close"}))
-        await self.peer.close()
+        try:
+            if self.channel.readyState == "open":
+                try:
+                    self.channel.send(json.dumps({"type": "session.close"}))
+                except Exception:  # noqa: BLE001 - half-closed channel must not leak RTCPeerConnection
+                    pass
+        finally:
+            await self.peer.close()
 
     def deadline(self, cap):
         return min(self.created + cap, self.expires or float("inf"))

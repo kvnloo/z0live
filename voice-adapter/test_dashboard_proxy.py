@@ -149,6 +149,32 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
             await sock.send_str("hi")
             self.assertEqual((await asyncio.wait_for(sock.receive(), 2)).data, "echo:hi")
 
+    async def test_websocket_unreachable_upstream_returns_502(self):
+        with patch.object(proxy, "UPSTREAM_HOST", "127.0.0.1:9"):
+            async with self.http.get(
+                self.url("/api/ws"),
+                headers={
+                    "Connection": "Upgrade",
+                    "Upgrade": "websocket",
+                    "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+                    "Sec-WebSocket-Version": "13",
+                },
+            ) as response:
+                self.assertEqual(response.status, 502)
+
+    async def test_websocket_stalled_handshake_returns_504(self):
+        with patch.object(proxy, "HEADER_TIMEOUT", 0.15):
+            async with self.http.get(
+                self.url("/api/status"),
+                headers={
+                    "Connection": "Upgrade",
+                    "Upgrade": "websocket",
+                    "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+                    "Sec-WebSocket-Version": "13",
+                },
+            ) as response:
+                self.assertEqual(response.status, 504)
+
 
 class DashboardRouteTests(unittest.IsolatedAsyncioTestCase):
     """Blue/green: the proxy follows dashboard-slots/route.json and fails safe to the static upstream."""

@@ -337,18 +337,45 @@ class LiveCall:
         else:
             self.jobs.put(job)
 
+    def _close_ws(self):
+        with self.lock:
+            ws, self.ws = self.ws, None
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+
+    def _cancel_recovery(self):
+        with self.lock:
+            timer, self.recovery_timer = self.recovery_timer, None
+        if timer is not None:
+            timer.cancel()
+
     def connect(self):
         failure = None
         for attempt in range(self.attempts):
             if self.closed.is_set():
                 return False
             try:
-                self.ws = self.connector(
+                ws = self.connector(
                     bp.sideband_url(self.call_id),
                     bp.headers(self.access, self.scoped, self.realtime),
                 )
-                self.opened.set()
-                return True
+                with self.lock:
+                    if self.closed.is_set():
+                        old_ws = ws
+                        accepted = False
+                    else:
+                        old_ws, self.ws = self.ws, ws
+                        self.opened.set()
+                        accepted = True
+                if old_ws is not None:
+                    try:
+                        old_ws.close()
+                    except Exception:
+                        pass
+                return accepted
             except Exception as exc:  # network/handshake: retry with backoff like OMP
                 failure = type(exc).__name__
                 if attempt + 1 < self.attempts:
@@ -375,6 +402,7 @@ class LiveCall:
                     LOG.warning("sideband dropped session=%s error=%s", self.sid, type(exc).__name__)
                     self.stats["errors"].append("sideband_dropped:" + type(exc).__name__)
                 # The provider can keep the call alive across a dropped sideband: reattach once.
+                self._close_ws()
                 if self.closed.is_set() or self.stats.get("reconnects", 0) >= 3:
                     break
                 self.stats["reconnects"] = self.stats.get("reconnects", 0) + 1
@@ -385,7 +413,9 @@ class LiveCall:
             if not self.closed.is_set():
                 LOG.warning("sideband ended session=%s error=%s", self.sid, type(exc).__name__)
         finally:
+            self._cancel_recovery()
             self.closed.set()
+            self._close_ws()
             self.jobs.put(None)
             self.delegator.call_closed(self)
 
@@ -416,6 +446,7 @@ class LiveCall:
                     self.degenerate(wire)
         if kind == "delegation.created":
             # Delegations can arrive before the user's turn.done: key them by user turn id.
+            self._cancel_recovery()
             self.delegated_since_user = True
             if event["user_turn_id"]:
                 self.delegated_turns.add(event["user_turn_id"])
@@ -433,6 +464,7 @@ class LiveCall:
                 kind = "user_transcript" if event["role"] == "user" else "assistant_transcript"
                 self.later(lambda: self.record(kind, transcript, {"source": "bidi.turn.done"}))
                 if event["role"] == "user":
+                    self._cancel_recovery()
                     self.last_user, self.last_user_turn = transcript, event["id"]
                     self.delegated_since_user = event["id"] in self.delegated_turns
                     self.later(lambda: self.delegator.user_turn(self, transcript))
@@ -454,17 +486,34 @@ class LiveCall:
 
     def schedule_recovery(self, request):
         """The voice acknowledged an action but created no delegation: run it anyway."""
+        turn_id = self.last_user_turn
+        timer_box = []
+
         def recover():
-            if self.closed.is_set() or self.delegated():
-                return
-            self.delegated_since_user = True
-            self.stats["recovered"] = self.stats.get("recovered", 0) + 1
+            with self.lock:
+                if (
+                    self.closed.is_set()
+                    or self.delegated()
+                    or self.last_user_turn != turn_id
+                    or (timer_box and self.recovery_timer is not timer_box[0])
+                ):
+                    return
+                self.recovery_timer = None
+                self.delegated_since_user = True
+                self.stats["recovered"] = self.stats.get("recovered", 0) + 1
             LOG.warning("missed delegation recovered session=%s", self.sid)
             self.delegator.delegate(self, "recovered-" + uuid.uuid4().hex, request)
 
-        self.recovery_timer = threading.Timer(RECOVERY_GRACE_SECONDS, recover)
-        self.recovery_timer.daemon = True
-        self.recovery_timer.start()
+        timer = threading.Timer(RECOVERY_GRACE_SECONDS, recover)
+        timer.daemon = True
+        timer_box.append(timer)
+        with self.lock:
+            if self.closed.is_set():
+                return
+            prev, self.recovery_timer = self.recovery_timer, timer
+        if prev is not None:
+            prev.cancel()
+        timer.start()
 
     def record(self, kind, text, data=None):
         try:
@@ -500,19 +549,13 @@ class LiveCall:
         return ok
 
     def close(self):
-        if self.recovery_timer is not None:
-            self.recovery_timer.cancel()
+        self._cancel_recovery()
         if self.closed.is_set():
+            self._close_ws()
             return
         self.send(bp.session_close())
         self.closed.set()
-        with self.lock:
-            ws, self.ws = self.ws, None
-        if ws is not None:
-            try:
-                ws.close()
-            except Exception:
-                pass
+        self._close_ws()
 
 
 class LiveCalls:
@@ -522,6 +565,7 @@ class LiveCalls:
                  access=codex_access):
         self.store = store
         self.calls: dict[str, LiveCall] = {}
+        self._opening: set[str] = set()
         self.lock = threading.Lock()
         if delegator is None:
             from .delegation import Delegator
@@ -544,25 +588,30 @@ class LiveCalls:
             tools = json.loads(row["tools"])
             session_ctx = json.loads(row["context"] or "{}")
         with self.lock:
-            if sid in self.calls and not self.calls[sid].closed.is_set():
+            if sid in self._opening or (sid in self.calls and not self.calls[sid].closed.is_set()):
                 raise ValueError("session already has a live call")
-        access = self.access()
-        scoped, realtime = str(uuid.uuid4()), str(uuid.uuid4())
-        started = time.monotonic()
-        # Follow Me: what is focused on Ripple / Elements right now grounds an unnamed "this".
-        from .surface_sync import focus_line
-        extra_context = "\n".join(
-            x for x in (grounding(), focus_line(self.store), handoff_context(),
-                        session_context_block(session_ctx), ripple_room.context_block()) if x
-        )
-        answer, call_id = self.signaler(offer, persona(tools, extra_context), voice(), access,
-                                        scoped, realtime)
-        call = LiveCall(self.store, sid, device, call_id, access, scoped, realtime,
-                        self.delegator, connector=self.connector)
-        call.marks["signaled_ms"] = round((time.monotonic() - started) * 1000)
-        with self.lock:
-            self.calls[sid] = call
-        call.start()
+            self._opening.add(sid)
+        try:
+            access = self.access()
+            scoped, realtime = str(uuid.uuid4()), str(uuid.uuid4())
+            started = time.monotonic()
+            # Follow Me: what is focused on Ripple / Elements right now grounds an unnamed "this".
+            from .surface_sync import focus_line
+            extra_context = "\n".join(
+                x for x in (grounding(), focus_line(self.store), handoff_context(),
+                            session_context_block(session_ctx), ripple_room.context_block()) if x
+            )
+            answer, call_id = self.signaler(offer, persona(tools, extra_context), voice(), access,
+                                            scoped, realtime)
+            call = LiveCall(self.store, sid, device, call_id, access, scoped, realtime,
+                            self.delegator, connector=self.connector)
+            call.marks["signaled_ms"] = round((time.monotonic() - started) * 1000)
+            with self.lock:
+                self.calls[sid] = call
+            call.start()
+        finally:
+            with self.lock:
+                self._opening.discard(sid)
         LOG.info("live call session=%s signaled_ms=%s", sid, call.marks["signaled_ms"])
         return {"sdp": answer, "call_id": call_id, "model": bp.LIVE_MODEL,
                 "voice": voice(), "instructions_version": PERSONA_VERSION}

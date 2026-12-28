@@ -95,6 +95,41 @@ class GrokLegTests(unittest.IsolatedAsyncioTestCase):
                          [("input_audio_buffer.speech_stopped", None, 4200), ("response.created", "r1", None),
                           ("response.output_audio.delta", "r1", None)])
 
+    async def test_reader_survives_malformed_json_frame_and_continues(self):
+        import aiohttp
+
+        class FakeWS:
+            def __init__(self, messages):
+                self._messages = messages
+            def __aiter__(self):
+                return self
+            async def __anext__(self):
+                if not self._messages:
+                    raise StopAsyncIteration
+                return self._messages.pop(0)
+
+        leg = Leg()
+        leg.ws = FakeWS([
+            SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data="{not valid json"),
+            SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data="[]"),
+            SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps({"type": "session.updated"})),
+        ])
+        await leg.reader()
+        kinds = [e["type"] for e in leg.call.got]
+        self.assertIn("session.started", kinds, "malformed frame must not abort reader before valid frames")
+
+    async def test_completed_background_tasks_are_pruned(self):
+        leg = Leg()
+        for i in range(15):
+            leg.outbound({
+                "type": "session.context.append",
+                "channel": "developer",
+                "content": [{"type": "input_text", "text": f"note {i}"}],
+            })
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(leg.tasks), 0, "finished tasks must be pruned instead of growing unboundedly")
+
+
 
 class Mic:
     """A phone track: N 20 ms 48 kHz stereo frames of a deterministic ramp, then the track ends."""

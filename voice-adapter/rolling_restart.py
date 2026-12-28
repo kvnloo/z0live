@@ -14,21 +14,28 @@ from pathlib import Path
 from voice_slots import Route, Slots
 
 
+LAUNCHCTL_TIMEOUT = 30
+
+
 class LaunchAgents:
     def __init__(self):
         domain = f"gui/{os.getuid()}"
         self.targets = {9168: f"{domain}/com.zer0.z0live.voice", 9169: f"{domain}/com.zer0.z0live.voice-next"}
 
     def pid(self, port):
-        result = subprocess.check_output(["/bin/launchctl", "print", self.targets[port]], text=True)
+        result = subprocess.check_output(
+            ["/bin/launchctl", "print", self.targets[port]], text=True, timeout=LAUNCHCTL_TIMEOUT
+        )
         match = re.search(r"^\s*pid = (\d+)$", result, re.MULTILINE)
         return int(match[1]) if match else None
 
     def start(self, port):
-        subprocess.run(["/bin/launchctl", "kickstart", self.targets[port]], check=True)
+        subprocess.run(["/bin/launchctl", "kickstart", self.targets[port]], check=True, timeout=LAUNCHCTL_TIMEOUT)
 
     def stop(self, port):
-        result = subprocess.run(["/bin/launchctl", "kill", "SIGTERM", self.targets[port]])
+        result = subprocess.run(
+            ["/bin/launchctl", "kill", "SIGTERM", self.targets[port]], timeout=LAUNCHCTL_TIMEOUT
+        )
         if result.returncode and self.pid(port) is not None:
             result.check_returncode()
 
@@ -198,5 +205,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (BlockingIOError, OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+    except (BlockingIOError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         sys.exit(str(exc))

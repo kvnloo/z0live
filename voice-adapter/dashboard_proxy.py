@@ -118,12 +118,19 @@ async def websocket_proxy(request: web.Request) -> web.StreamResponse:
     upstream_url = f"ws://{host}{request.rel_url}"
     session: ClientSession = request.app["client"]
     try:
-        upstream = await session.ws_connect(
-            upstream_url, headers=headers, protocols=protocols,
-            autoping=True, heartbeat=30,
-        )
+        async with asyncio.timeout(HEADER_TIMEOUT):
+            upstream = await session.ws_connect(
+                upstream_url, headers=headers, protocols=protocols,
+                autoping=True, heartbeat=30,
+            )
     except WSServerHandshakeError as exc:
         return web.Response(status=exc.status, text="WebSocket upstream rejected the connection")
+    except TimeoutError:
+        LOG.warning("websocket upstream %s timed out after %ss", request.path, HEADER_TIMEOUT)
+        return web.Response(status=504, text="WebSocket upstream timed out")
+    except (ClientConnectionError, OSError) as exc:
+        LOG.warning("websocket upstream %s unreachable: %s", request.path, exc)
+        return web.Response(status=502, text="WebSocket upstream unavailable")
     async with upstream:
         downstream = web.WebSocketResponse(
             protocols=(upstream.protocol,) if upstream.protocol else (),
@@ -152,10 +159,14 @@ async def websocket_proxy(request: web.Request) -> web.StreamResponse:
             asyncio.create_task(downstream_to_upstream()),
             asyncio.create_task(upstream_to_downstream()),
         ]
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*done, *pending, return_exceptions=True)
+        try:
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*done, *pending, return_exceptions=True)
+        finally:
+            if not downstream.closed:
+                await downstream.close()
     return downstream
 
 

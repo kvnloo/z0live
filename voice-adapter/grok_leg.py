@@ -132,11 +132,27 @@ class GrokLeg:
                 "tools": [TOOL], "audio": {"input": {"format": {"type": "audio/pcm", "rate": RATE_IN}},
                                            "output": {"format": {"type": "audio/pcm", "rate": RATE_IN}}}}
 
+    def _spawn(self, coro):
+        task = asyncio.create_task(coro)
+        self.tasks.append(task)
+        task.add_done_callback(self._reap_task)
+        return task
+
+    def _reap_task(self, task: asyncio.Task):
+        try:
+            self.tasks.remove(task)
+        except ValueError:
+            pass
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                LOG.warning("grok background task failed: %s: %s", type(exc).__name__, exc)
+
     async def start(self):
         self.ws = await self.call.manager.http.ws_connect(self.url, headers=await self.headers(),
                                                           max_msg_size=4 * 1024 * 1024, heartbeat=20)
         await self.raw({"type": "session.update", "session": self.session()})
-        self.tasks.append(asyncio.create_task(self.reader()))
+        self._spawn(self.reader())
 
     @property
     def model(self) -> str | None:
@@ -155,13 +171,13 @@ class GrokLeg:
         self.persona = persona
         if self.ws is None or self.ws.closed:
             return False
-        self.tasks.append(asyncio.create_task(self.raw({"type": "session.update",
-                                                        "session": {"instructions": persona}})))
+        self._spawn(self.raw({"type": "session.update",
+                              "session": {"instructions": persona}}))
         return True
 
     def attach(self, track):
         """The phone's microphone track: resample and stream to Grok."""
-        self.tasks.append(asyncio.create_task(self.pump(track)))
+        self._spawn(self.pump(track))
 
     async def raw(self, event: dict, *, turn_id=0, did=None):
         if self.ws is not None and not self.ws.closed:
@@ -196,7 +212,15 @@ class GrokLeg:
         try:
             async for msg in self.ws:
                 if msg.type == aiohttp.WSMsgType.TEXT:
-                    self.on_event(json.loads(msg.data))
+                    try:
+                        ev = json.loads(msg.data)
+                    except (ValueError, TypeError):
+                        LOG.warning("grok malformed json frame ignored")
+                        continue
+                    if not isinstance(ev, dict):
+                        LOG.warning("grok non-object json frame ignored")
+                        continue
+                    self.on_event(ev)
                 elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
                     break
         except Exception as exc:  # noqa: BLE001
@@ -246,17 +270,17 @@ class GrokLeg:
         ty = event.get("type")
         text = "".join(c.get("text", "") for c in event.get("content") or [] if isinstance(c, dict))
         if ty == "session.close":
-            self.tasks.append(asyncio.create_task(self.close()))
+            self._spawn(self.close())
         elif ty in ("session.context.append", "delegation.context.append") and text:
             did = event.get("delegation_item_id") or ""
             if event.get("channel") == "speakable":
                 if did not in self.pending:  # chunks of one answer arrive in the same tick
                     self.pending[did] = []
                     asyncio.get_running_loop().call_soon(
-                        lambda: self.tasks.append(asyncio.create_task(self.answer(did, turn_id))))
+                        lambda: self._spawn(self.answer(did, turn_id)))
                 self.pending[did].append(text)
             else:
-                self.tasks.append(asyncio.create_task(self.note(text, turn_id, did)))
+                self._spawn(self.note(text, turn_id, did))
 
     async def note(self, text: str, turn_id=0, did=None):
         await self.raw({"type": "conversation.item.create", "item": {
@@ -275,9 +299,11 @@ class GrokLeg:
         await self.raw({"type": "response.create"})
 
     async def close(self):
-        for task in self.tasks:
+        tasks = list(self.tasks)
+        self.tasks.clear()
+        for task in tasks:
             if task is not asyncio.current_task():
                 task.cancel()
-        if self.ws is not None:
-            await self.ws.close()
-            self.ws = None
+        ws, self.ws = self.ws, None
+        if ws is not None:
+            await ws.close()
